@@ -1,0 +1,152 @@
+namespace sanguis
+
+priv const BLOCK_BASE: u64 = 0xc0001000
+priv const BLOCK_IRQ: u32 = 5
+priv const BLOCK_FLUSH: u32 = 1 << 9
+
+@derive(std.Json)
+priv struct BlockStats {
+    mmio: u64 = 0,
+    kicks: u64 = 0,
+    interrupts: u64 = 0,
+    acknowledgements: u64 = 0,
+    reads: u64 = 0,
+    writes: u64 = 0,
+    flushes: u64 = 0,
+    read_bytes: u64 = 0,
+    written_bytes: u64 = 0,
+}
+
+priv struct BlockDevice {
+    status: u32 = 0,
+    device_word: u32 = 0,
+    driver_word: u32 = 0,
+    version: u32 = 0,
+    features: u32 = 0,
+    selected: u32 = 0,
+    queue: SplitQueue = SplitQueue {},
+    irq: bool = false,
+    io: BlockStats = BlockStats {},
+}
+
+priv fn check_block_ready(dev: BlockDevice) fails { Problem } {
+    if dev.status != 15 || !dev.queue.ready {
+        fail problem("kvm_disk", "guest reached READY without an active virtio block queue")
+    }
+}
+
+priv fn block_register(event: KvmExit) -> u64 fails { Problem } {
+    if event.reason != KVM_EXIT_MMIO || event.direction > 1 || event.count != 4
+        || event.offset < BLOCK_BASE || event.offset >= BLOCK_BASE + 4096 || event.offset % 4 != 0 {
+        fail problem("kvm_mmio", "unexpected MMIO address ${event.offset} or size ${event.count}")
+    }
+    event.offset - BLOCK_BASE
+}
+
+priv fn read_block(dev: BlockDevice, reg: u64) -> u32 fails { Problem } {
+    match reg {
+        0x000 => 0x74726976,
+        0x004 => 2,
+        0x008 => 2,
+        0x00c => 0x5347,
+        0x010 => match dev.device_word { 0 => BLOCK_FLUSH, 1 => 1, _ => 0 },
+        0x034 => if dev.selected == 0 { QUEUE_MAX.to_u32() } else { 0 },
+        0x044 => if dev.selected == 0 && dev.queue.ready { 1 } else { 0 },
+        0x060 => if dev.irq { 1 } else { 0 },
+        0x070 => dev.status,
+        0x0fc => 0,
+        0x100 => (DISK_BYTES / 512).to_u32(),
+        0x104 => 0,
+        _ => fail problem("kvm_mmio", "unsupported block register read $reg"),
+    }
+}
+
+priv fn block_status(mut dev: BlockDevice, value: u32) fails { Problem } {
+    if value == 0 {
+        dev = BlockDevice { io: dev.io.clone() }
+        return
+    }
+    if value == dev.status { return }
+    let valid = match dev.status {
+        0 => value == 1,
+        1 => value == 3,
+        3 => value == 11 && dev.version == 1 && dev.features == BLOCK_FLUSH,
+        11 => value == 15 && dev.queue.ready,
+        _ => false,
+    }
+    if !valid { fail problem("kvm_mmio", "unsupported virtio status transition ${dev.status} to $value") }
+    dev.status = value
+}
+
+priv fn queue_register(mut q: SplitQueue, reg: u64, value: u32) fails { Problem } {
+    if reg == 0x044 && value == 0 {
+        q.ready = false
+        return
+    }
+    if q.ready { fail problem("kvm_queue", "cannot reconfigure a live split queue") }
+    match reg {
+        0x038 => q.size = value.to_u64(),
+        0x080 => q.desc = value.to_u64(),
+        0x090 => q.avail = value.to_u64(),
+        0x0a0 => q.used = value.to_u64(),
+        0x084 | 0x094 | 0x0a4 => {
+            if value != 0 { fail problem("kvm_queue", "queue address outside guest RAM") }
+        },
+        0x044 => {
+            if value != 1 { fail problem("kvm_queue", "invalid queue ready bit") }
+            let _ = queue_layout(q)?
+            q.ready = true
+        },
+        _ => fail problem("kvm_mmio", "unsupported block register write $reg"),
+    }
+}
+
+priv fn write_block(mut dev: BlockDevice, reg: u64, value: u32) fails { Problem } {
+    match reg {
+        0x014 => dev.device_word = value,
+        0x024 => dev.driver_word = value,
+        0x020 => {
+            if dev.status != 3 { fail problem("kvm_mmio", "driver features outside negotiation") }
+            if dev.driver_word == 0 && (value & BLOCK_FLUSH) == value {
+                dev.features = value
+            } else if dev.driver_word == 1 && value == 1 {
+                dev.version = value
+            } else {
+                fail problem("kvm_mmio", "unsupported driver features ${dev.driver_word}:$value")
+            }
+        },
+        0x030 => dev.selected = value,
+        0x064 => {
+            if value != 1 || !dev.irq { fail problem("kvm_mmio", "unexpected interrupt acknowledgement $value") }
+            dev.irq = false
+            dev.io.acknowledgements += 1
+        },
+        0x070 => block_status(mut dev, value)?,
+        _ => {
+            if dev.selected != 0 || dev.status < 11 { fail problem("kvm_queue", "invalid queue selection or state") }
+            queue_register(mut dev.queue, reg, value)?
+        },
+    }
+}
+
+priv fn block_mmio(vm: i32, run: i64, ram: i64, disk: std.os.BorrowedFd, mut dev: BlockDevice, event: KvmExit)
+    needs { Kvm, std.os.Libc } fails { Problem, std.os.Errno } {
+    let reg = block_register(event)?
+    dev.io.mmio += 1
+    if event.direction == 0 {
+        let _ = Kvm.mmio_reply(run, read_block(dev, reg)?)?
+        return
+    }
+    let pending = dev.irq
+    if reg == 0x050 {
+        if dev.status != 15 || event.value != 0 { fail problem("kvm_queue", "invalid queue notification") }
+        dev.io.kicks += 1
+        if service_queue(ram, disk, mut dev.queue, mut dev.io)? { dev.irq = true }
+    } else {
+        write_block(mut dev, reg, event.value)?
+    }
+    if pending != dev.irq {
+        let _ = Kvm.irq(vm, BLOCK_IRQ, if dev.irq { 1 } else { 0 })?
+        if dev.irq { dev.io.interrupts += 1 }
+    }
+}

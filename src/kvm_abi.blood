@@ -8,6 +8,7 @@ priv const KVM_CAP_PIT2: i32 = 33
 priv const KVM_CAP_IMMEDIATE_EXIT: i32 = 136
 priv const KVM_EXIT_IO: u32 = 2
 priv const KVM_EXIT_HLT: u32 = 5
+priv const KVM_EXIT_MMIO: u32 = 6
 priv const KVM_PIO_START: u64 = 4096
 priv const KVM_PIO_END: u64 = 8192
 priv const SREG_BYTES: u64 = 312
@@ -41,6 +42,7 @@ priv struct KvmExit {
     offset: u64 = 0,
     reason: u32 = 0,
     count: u32 = 0,
+    value: u32 = 0,
     port: u16 = 0,
     direction: u8 = 0,
     width: u8 = 0,
@@ -62,6 +64,10 @@ priv extern service Kvm {
     fn map(fd: i32, size: u64) -> i64 fails { std.os.Errno } = "sanguis_kvm_map";
     fn unmap(ptr: i64, size: u64) -> i32 fails { std.os.Errno } = "sanguis_kvm_unmap";
     fn load(ptr: i64, size: u64, at: u64, data: [u8], offset: u64, copied: u64, total: u64) -> i32 fails { std.os.Errno } = "sanguis_kvm_load";
+    fn read(ptr: i64, size: u64, at: u64, mut data: [u8]) -> i32 fails { std.os.Errno } = "sanguis_kvm_read";
+    fn mmio_reply(ptr: i64, value: u32) -> i32 fails { std.os.Errno } = "sanguis_kvm_mmio_reply";
+    fn memfd(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create";
+    fn flush(fd: i32) -> i32 fails { std.os.Errno } = "fsync";
     fn slot(vm: i32, ptr: i64, size: u64) -> i32 fails { std.os.Errno } = "sanguis_kvm_slot";
     fn page(ptr: i64, mut data: [u8], upload: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_page";
     fn regs(cpu: i32, mut regs: KvmRegs, set: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_regs";

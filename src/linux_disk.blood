@@ -1,0 +1,209 @@
+namespace sanguis
+
+@derive(std.Json)
+priv struct DiskBoot {
+    branch: str,
+    reboot: bool,
+    serial: str,
+    replies: Vec<str>,
+    host_value: str,
+    stop_bytes: u64,
+    exit: str,
+    runs: u64,
+    io: BlockStats,
+    ready_ns: u64,
+    shutdown_ns: u64,
+    duration_ns: u64,
+}
+
+@derive(std.Json)
+priv struct DiskProof {
+    schema_version: u64 = 1,
+    operation: str = "kvm-disk",
+    ok: bool = true,
+    experimental: bool = true,
+    architecture: str = "x86_64",
+    vcpus: u64 = 1,
+    memory_mib: u64 = LINUX_MIB,
+    disk_bytes: u64 = DISK_BYTES,
+    kernel_sha256: str,
+    initrd_sha256: str,
+    command_line: str,
+    original_sha256: str,
+    original_after_sha256: str,
+    left_sha256: str,
+    right_sha256: str,
+    boots: Vec<DiskBoot>,
+    duration_ns: u64 = 0,
+}
+
+priv fn tiny_source() -> str {
+    let source = "#define STRINGIFY_(x) #x\n#define STRINGIFY(x) STRINGIFY_(x)\nvoid _start(void) {\n"
+    source.push("    __asm__(\"mov $$60, %rax\\nmov $$\" STRINGIFY(VALUE) \", %rdi\\nsyscall\");\n}\n")
+    source
+}
+
+priv fn marker(value: u64) -> str { "sanguis-disk-value=$value\n" }
+
+priv fn tar_octal(mut archive: Vec<u8>, start: u64, digits: u64, value: u64) {
+    let number = value
+    for i in 0..digits {
+        archive[start + digits - 1 - i] = '0' + (number % 8).to_u8()
+        number = number / 8
+    }
+}
+
+priv fn fixture_entry(mut archive: Vec<u8>, pos: u64, name: str, kind: u8, data: str) {
+    archive.copy_from_str(pos, name, 0, name.len())
+    tar_octal(mut archive, pos + 100, 7, if kind == '5' { 493 } else { 420 })
+    tar_octal(mut archive, pos + 124, 11, data.len())
+    archive[pos + 156] = kind
+    archive.copy_from_str(pos + 257, "ustar\000", 0, 8)
+    let sum: u64 = 8 * 32
+    for i in pos..(pos + 512) { sum += archive[i].to_u64() }
+    tar_octal(mut archive, pos + 148, 6, sum)
+    archive[pos + 155] = ' '
+    archive.copy_from_str(pos + 512, data, 0, data.len())
+}
+
+priv fn private_file() -> std.os.Fd needs { Kvm } fails { Problem } {
+    let raw = Kvm.memfd(c"sanguis-disk", 1) catch {
+        error => fail problem("kvm_unavailable", "memfd_create: ${error.name()}"),
+    }
+    std.os.from_raw(raw)
+}
+
+priv fn format_fixture(program: str, source: str, disk: str) needs { std.sys.Process } fails { Problem } {
+    let mkfs = mkfs_command(program, source, disk)
+    mkfs.timeout_ns = 3_000_000_000
+    let output = std.sys.Process.run_status(mkfs) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail problem("kvm_timeout", "host mkfs timed out"),
+        std.sys.IoError { kind, .. } => {
+            let reason = if kind is .Other(code) { "errno $code" } else { std.text.show(kind) }
+            let hint = "check execute permission, the dynamic loader and runtime dependencies"
+            fail problem("kvm_unavailable", "cannot run verified mkfs on the host ($reason); $hint")
+        },
+    }
+    if output.timed_out { fail problem("kvm_timeout", "host mkfs timed out") }
+    let code = status(output.status)
+    if code != 0 {
+        let message = "host mkfs failed with status $code"
+        let detail = output.stderr.trim()
+        if !detail.is_empty() { message.push(": $detail") }
+        fail problem("tool", message)
+    }
+}
+
+priv fn disk_fixture(dir: str) -> Vec<u8>
+    needs { Kvm, std.sys.Fs, std.sys.Process, std.os.Libc } fails { Problem, std.os.Errno, std.sys.IoError } {
+    let path = "$dir/mkfs"
+    let info = std.sys.Fs.lstat(path)?
+    if !(info.kind is .File) || info.nlink != 1 || info.len == 0 || info.len > 1048576 || (info.mode & 64) == 0 {
+        fail problem("invalid_image", "expected a regular executable mkfs")
+    }
+    let mkfs = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move mkfs)
+    if std.sys.Fs.stat_fd(mkfs)? != info
+        || std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read_exact_at(mkfs, 0, info.len)?)) != mkfs_pin() {
+        fail problem("invalid_image", "unexpected mkfs executable")
+    }
+    let archive = Vec.zeroed_u8(7 * 512)
+    fixture_entry(mut archive, 0, "workspace/", '5', "")
+    fixture_entry(mut archive, 512, "workspace/value", '0', marker(41))
+    fixture_entry(mut archive, 1536, "workspace/tiny.c", '0', tiny_source())
+    let seed = private_file()?
+    defer std.os.close_quiet(move seed)
+    std.os.write_all(seed, archive)?
+    let base = private_file()?
+    defer std.os.close_quiet(move base)
+    let fds = "/proc/${std.os.current_pid()}/fd"
+    format_fixture("$fds/${mkfs.borrow().raw_fd()}", "$fds/${seed.borrow().raw_fd()}", "$fds/${base.borrow().raw_fd()}")?
+    if std.sys.Fs.stat_fd(base)?.len != DISK_BYTES { fail problem("kvm_disk", "wrong formatted image size") }
+    std.sys.Fs.read_exact_at(base, 0, DISK_BYTES)?
+}
+
+priv fn disk_command(id: str, script: str, expected: str) -> SerialCommand needs { std.sys.Random } fails { Problem } {
+    let nonce = fresh_id()?
+    let frame = guest_request(nonce, id, ["sh", "-ec", script.clone()])?
+    SerialCommand { nonce, frame, expected: expected.clone() }
+}
+
+priv fn witness_serial(value: u64, reboot: bool) -> BootSerial needs { std.sys.Random } fails { Problem } {
+    let id = fresh_id()?
+    let commands: Vec<SerialCommand> = []
+    if !reboot {
+        let compile = "test ! -e tiny\ncat /proc/cmdline value\nsha256sum tiny.c\ntcc -nostdlib -static -DVALUE=$value tiny.c -o tiny\n"
+        compile.push("printf 'sanguis-disk-value=$value\\n' | dd of=value conv=notrunc 2>/dev/null")
+        let expected = "${linux_arguments(true)}\n${marker(41)}${fingerprint(tiny_source())}  tiny.c\n"
+        commands.push(disk_command(id, compile, expected)?)
+    }
+    let probe = "cat value\nresult=0\n./tiny || result=$$?\nprintf 'result=%s\\n' \"$$result\""
+    commands.push(disk_command(id, probe, "${marker(value)}result=$value\n")?)
+    BootSerial { instance: id, commands }
+}
+
+priv fn check_block_io(io: BlockStats, pending: bool) fails { Problem } {
+    if io.reads == 0 || io.writes == 0 || io.flushes == 0 || io.interrupts == 0
+        || io.interrupts != io.acknowledgements || pending {
+        fail problem("kvm_disk", "incomplete block transfer, flush or interrupt acknowledgement")
+    }
+}
+
+priv fn disk_boot(kvm: i32, dir: str, disk: std.os.Fd, at: u64, branch: str, value: u64, reboot: bool) -> DiskBoot
+    needs { Kvm, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+    fails { Problem, std.os.Errno, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let session = LinuxSession { uart: witness_serial(value, reboot)? }
+    let boot = boot_pinned(kvm, dir, .Some(disk.borrow()), mut session)?
+    check_block_io(session.block.io, session.block.irq)?
+    let bytes = std.sys.Fs.read_exact_at(disk, at, marker(value).len())?
+    let host_value = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail problem("kvm_disk", "invalid marker bytes on $branch disk"),
+    }
+    if host_value != marker(value) { fail problem("kvm_disk", "guest write missing from $branch disk") }
+    DiskBoot {
+        branch: branch.clone(), reboot, serial: boot.serial, replies: session.uart.replies,
+        host_value, stop_bytes: boot.stop_bytes, exit: boot.exit,
+        runs: boot.runs, io: session.block.io, ready_ns: boot.ready_ns, shutdown_ns: boot.shutdown_ns,
+        duration_ns: std.sys.Clock.now() - start,
+    }
+}
+
+priv fn image_hash(disk: std.os.Fd) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read_exact_at(disk, 0, DISK_BYTES)?))
+}
+
+priv fn disk_witness(kvm: i32, dir: str) -> DiskProof
+    needs { Kvm, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.os.Libc }
+    fails { Problem, std.os.Errno, std.sys.IoError } {
+    let base = disk_fixture(dir)?
+    let initial = marker(41)
+    let at = std.bytes.find(base, 0, DISK_BYTES, initial)
+    if at == DISK_BYTES || std.bytes.find(base, at + 1, DISK_BYTES, initial) != DISK_BYTES {
+        fail problem("kvm_disk", "expected a unique marker in the original image")
+    }
+    let original = std.enc.hex_32(std.crypto.sha256(base))
+    let left = private_file()?
+    defer std.os.close_quiet(move left)
+    let right = private_file()?
+    defer std.os.close_quiet(move right)
+    std.os.write_all(left, base)?
+    std.os.write_all(right, base)?
+    let boots: Vec<DiskBoot> = []
+    boots.push(disk_boot(kvm, dir, left, at, "left", 42, false)?)
+    boots.push(disk_boot(kvm, dir, left, at, "left", 42, true)?)
+    let left_hash = image_hash(left)?
+    if image_hash(right)? != original { fail problem("kvm_disk", "untouched sibling changed") }
+    boots.push(disk_boot(kvm, dir, right, at, "right", 43, false)?)
+    boots.push(disk_boot(kvm, dir, right, at, "right", 43, true)?)
+    let right_hash = image_hash(right)?
+    let after = std.enc.hex_32(std.crypto.sha256(base))
+    if original != after || left_hash != image_hash(left)? || left_hash == right_hash
+        || left_hash == original || right_hash == original {
+        fail problem("kvm_disk", "private disk isolation failed")
+    }
+    DiskProof {
+        kernel_sha256: kernel_pin(), initrd_sha256: initrd_pin(), command_line: linux_arguments(true),
+        original_sha256: original, original_after_sha256: after, left_sha256: left_hash, right_sha256: right_hash, boots,
+    }
+}

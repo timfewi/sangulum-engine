@@ -68,21 +68,24 @@ against both backends. These checks are opt-in.
 
 ## Experimental direct KVM diagnostics
 
-[Blood bindings](../src/kvm_abi.blood) use a Linux-only [ABI shim](../native/kvm.c)
-for typed ioctls and memory. Arm64 and headerless builds report unavailable.
-The [real-mode self-test](../src/kvm.blood) drains I/O before capturing
-registers and RAM, then restores two independent serial guests.
-[Unit tests](../src/kvm_tests.blood) check bounds and invalid state;
-`just test-kvm` runs [hardware checks](../tests/kvm.py).
+[Blood](../src/kvm_abi.blood) binds [ioctls and memory](../native/kvm.c).
+Arm64 and headerless builds report unavailable. The [self-test](../src/kvm.blood)
+drains I/O before two independent restores. [Bounds](../src/kvm_tests.blood)
+and [hardware](../tests/kvm.py) tests cover it.
 
-The [Linux diagnostic](../docs/cli-v1.md#experimental-direct-linux-boot)
-is separate from backends and snapshots. Its [worker](../src/linux_boot.blood)
-owns watchdogs and teardown. The [loader](../src/linux_loader.blood) uses
-[bundle pins](../src/vm.blood), physical ELF ranges and a bounded initramfs.
-[CPU setup](../src/linux_cpu.blood) enters long mode. [COM1](../src/linux_serial.blood)
-gates STOP on guest readiness and checks restart before reset.
-[Boot tests](../src/linux_tests.blood) cover layout and framing;
-`just test-kvm-boot` runs [launch and interruption tests](../tests/kvm_boot.py).
+The [Linux worker](../src/linux_boot.blood) owns watchdogs and teardown.
+The [loader](../src/linux_loader.blood) checks [pins](../src/vm.blood) and
+physical ranges. [CPU setup](../src/linux_cpu.blood) enters long mode.
+[COM1](../src/linux_serial.blood) checks READY, replies and reset.
+[Boot tests](../src/linux_tests.blood) and [live checks](../tests/kvm_boot.py)
+cover framing and cancellation.
+
+The [disk witness](../src/linux_disk.blood) distinguishes pinned host `mkfs`
+launch and format failures. Fixed SG1 commands check private disks across
+cold boots. [MMIO](../src/virtio_mmio.blood) owns negotiation
+and IRQs; the [split queue](../src/virtio_queue.blood) checks DMA and sectors.
+[Unit tests](../src/virtio_tests.blood) reject malformed requests.
+`just test-kvm-disk` [checks writes](../tests/kvm_disk.py) outside the guest.
 
 ## Checkpoints and replay
 

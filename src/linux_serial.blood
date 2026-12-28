@@ -1,5 +1,11 @@
 namespace sanguis
 
+priv struct SerialCommand {
+    nonce: str,
+    frame: str,
+    expected: str,
+}
+
 priv struct BootSerial {
     divisor: u8 = 1,
     divisor_high: u8 = 0,
@@ -13,8 +19,42 @@ priv struct BootSerial {
     line: Vec<u8> = [],
     bytes: u64 = 0,
     ready_at: u64 = 0,
+    stop_at: u64 = 0,
+    instance: str = "",
+    commands: Vec<SerialCommand> = [],
+    replies: Vec<str> = [],
+    input: str = "",
     consumed: u64 = 0,
     restarting: bool = false,
+}
+
+priv fn serial_next(mut uart: BootSerial, now: u64) {
+    uart.consumed = 0
+    if uart.replies.len() == uart.commands.len() {
+        uart.input = "STOP\n"
+        uart.stop_at = now
+    } else {
+        uart.input = uart.commands[uart.replies.len()].frame.clone()
+    }
+}
+
+priv fn serial_reply(mut uart: BootSerial, now: u64) fails { Problem } {
+    let i = uart.replies.len()
+    if uart.ready_at == 0 || uart.consumed != uart.input.len() || i >= uart.commands.len() {
+        fail problem("kvm_serial", "unexpected guest control frame")
+    }
+    let line = std.text.from_utf8_slice(uart.line) catch {
+        std.Malformed { .. } => fail problem("guest_protocol", "invalid serial encoding"),
+    }
+    let reply = guest_reply(line, uart.commands[i].nonce, uart.instance, i + 1)?
+    let output = std.text.from_utf8_slice(reply.out) catch {
+        std.Malformed { .. } => fail problem("guest_protocol", "invalid witness output encoding"),
+    }
+    if reply.code != 0 || !reply.err.is_empty() || output != uart.commands[i].expected {
+        fail problem("guest_command", "disk command ${i + 1} returned ${reply.code} or unexpected output")
+    }
+    uart.replies.push(output)
+    serial_next(mut uart, now)
 }
 
 priv fn boot_output(mut uart: BootSerial, byte: u8, now: u64) fails { Problem } {
@@ -24,10 +64,11 @@ priv fn boot_output(mut uart: BootSerial, byte: u8, now: u64) fails { Problem } 
         if uart.line == std.bytes.of_str("SG1 READY") {
             if uart.ready_at != 0 { fail problem("kvm_serial", "duplicate guest readiness") }
             uart.ready_at = now
+            serial_next(mut uart, now)
         } else if std.bytes.starts_with(uart.line, "SG1 ") {
-            fail problem("kvm_serial", "unexpected guest control frame")
+            serial_reply(mut uart, now)?
         } else if std.bytes.ends_with(uart.line, "reboot: Restarting system\r") {
-            if uart.ready_at == 0 || uart.consumed != "STOP\n".len() {
+            if uart.stop_at == 0 || uart.consumed != "STOP\n".len() {
                 fail problem("kvm_boot", "Linux restarted before consuming STOP")
             }
             uart.restarting = true
@@ -40,7 +81,7 @@ priv fn boot_output(mut uart: BootSerial, byte: u8, now: u64) fails { Problem } 
 }
 
 priv fn boot_rx(uart: BootSerial) -> bool {
-    uart.ready_at != 0 && uart.consumed < "STOP\n".len()
+    uart.ready_at != 0 && uart.consumed < uart.input.len()
 }
 
 priv fn uart_cause(uart: BootSerial) -> u8 {
@@ -56,7 +97,7 @@ priv fn uart_read(mut uart: BootSerial, reg: u16) -> u8 {
     }
     if reg == 0 {
         if !boot_rx(uart) { return 0 }
-        let byte = "STOP\n".byte(uart.consumed)
+        let byte = uart.input.byte(uart.consumed)
         uart.consumed += 1
         return byte
     }

@@ -71,6 +71,11 @@ test-kvm *args:
 test-kvm-boot *args:
     @python3 -B tests/kvm_boot.py "$@"
 
+# Verify private virtio block writes and fixed guest commands across cold boots.
+[group('Development')]
+test-kvm-disk *args:
+    @python3 -B tests/kvm_disk.py "$@"
+
 # Compare observed, concurrent and cached builds using the compiled CLI.
 [group('Development')]
 measure:

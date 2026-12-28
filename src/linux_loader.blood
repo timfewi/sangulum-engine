@@ -74,7 +74,7 @@ priv fn initrd_address(size: u64) -> u64 fails { Problem } {
     (LINUX_RAM - size) / 4096 * 4096
 }
 
-priv fn boot_memory(initrd_size: u64) -> std.bytes.Bytes fails { Problem } {
+priv fn boot_memory(initrd_size: u64, disk: bool = false) -> std.bytes.Bytes fails { Problem } {
     let initrd = initrd_address(initrd_size)?
     let low = std.bytes.Bytes.zeroed(BOOT_CMD + 4096)
     low.put_u64_le(BOOT_GDT + 16, 0x00af9b000000ffff)
@@ -84,7 +84,7 @@ priv fn boot_memory(initrd_size: u64) -> std.bytes.Bytes fails { Problem } {
     for i in 0..(LINUX_RAM / 0x200000) {
         low.put_u64_le(0xb000 + i * 8, i * 0x200000 + 0x83)
     }
-    let args = linux_arguments()
+    let args = linux_arguments(disk)
     if args.is_empty() || args.len() >= 2048 || args.contains("\0") {
         fail problem("kvm_boot", "invalid Linux command line")
     }
@@ -111,13 +111,13 @@ priv fn boot_memory(initrd_size: u64) -> std.bytes.Bytes fails { Problem } {
     low
 }
 
-priv fn load_linux(ram: i64, dir: str) needs { Kvm, std.sys.Fs }
+priv fn load_linux(ram: i64, dir: str, disk: bool) needs { Kvm, std.sys.Fs }
     fails { Problem, std.sys.IoError, std.os.Errno } {
     let kernel = pinned_bytes("$dir/kernel", 39232192, kernel_pin())?
     let initrd = pinned_bytes("$dir/initrd", 1868800, initrd_pin())?
     let loads = linux_segments(kernel)?
     let address = initrd_address(initrd.len())?
-    let low = boot_memory(initrd.len())?
+    let low = boot_memory(initrd.len(), disk)?
     let _ = Kvm.load(ram, LINUX_RAM, 0, low.view_of(), 0, low.len(), low.len())?
     for part in loads {
         let _ = Kvm.load(ram, LINUX_RAM, part.address, kernel, part.offset, part.file_size, part.memory_size)?

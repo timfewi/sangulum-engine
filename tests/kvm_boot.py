@@ -14,7 +14,10 @@ import unittest
 from clients import CLI
 
 
-class LinuxBoot(unittest.TestCase):
+class LinuxClient(unittest.TestCase):
+    operation = "kvm-boot"
+    timeout = 15
+
     def setUp(self):
         self.bundle = Path(os.environ["SANGUIS_VM_DIR"])
         tmp = tempfile.TemporaryDirectory(prefix="sanguis-boot-")
@@ -24,7 +27,7 @@ class LinuxBoot(unittest.TestCase):
     def start(self, *args, bundle=None):
         env = {} if bundle is None else {"SANGUIS_VM_DIR": str(bundle)}
         proc = subprocess.Popen(
-            [CLI, "--json", "kvm-boot", *args], env=env, cwd=self.root,
+            [CLI, "--json", self.operation, *args], env=env, cwd=self.root,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         self.addCleanup(self.stop, proc)
@@ -37,16 +40,47 @@ class LinuxBoot(unittest.TestCase):
             proc.communicate(timeout=3)
 
     def result(self, proc, code=0):
-        out, err = proc.communicate(timeout=15)
+        out, err = proc.communicate(timeout=self.timeout)
         self.assertEqual(proc.returncode, code, (out, err))
         self.assertEqual(err, b"")
         data = json.loads(out)
         self.assertIs(type(data["schema_version"]), int)
         self.assertEqual(data["schema_version"], 1)
-        self.assertEqual(data["operation"], "kvm-boot")
+        self.assertEqual(data["operation"], self.operation)
         self.assertIs(data["ok"], code == 0)
         return data
 
+    def live_machine(self):
+        parent = self.start(bundle=self.bundle)
+        children = Path(f"/proc/{parent.pid}/task/{parent.pid}/children")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and parent.poll() is None:
+            ids = children.read_text().split()
+            if ids:
+                self.assertEqual(len(ids), 1)
+                worker = Path("/proc") / ids[0]
+                if "kvm-vcpu" in (worker / "maps").read_text():
+                    self.assertTrue((worker / "exe").samefile(CLI))
+                    targets = [os.readlink(fd) for fd in (worker / "fd").iterdir()]
+                    self.assertIn("/dev/kvm", targets)
+                    self.assertEqual(sum("kvm-vcpu" in fd for fd in targets), 1)
+                    self.assertEqual(sum("kvm-vm" in fd for fd in targets), 1)
+                    self.assertFalse((worker / f"task/{worker.name}/children").read_text().strip())
+                    return parent, worker
+            time.sleep(0.005)
+        self.fail("no direct KVM worker observed")
+
+    def cancel(self, parent, worker):
+        parent.kill()
+        self.assertEqual(parent.communicate(timeout=2), (b"", b""))
+        deadline = time.monotonic() + 2
+        while worker.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(worker.exists())
+        self.assertEqual(list(self.root.iterdir()), [])
+
+
+class LinuxBoot(LinuxClient):
     def test_guest_readiness_and_shutdown(self):
         start = time.monotonic_ns()
         data = self.result(self.start(bundle=self.bundle))
@@ -87,35 +121,8 @@ class LinuxBoot(unittest.TestCase):
         self.assertEqual(failure["error"]["code"], "invalid_image")
         self.assertIn("initrd", failure["error"]["message"])
 
-    def live_machine(self):
-        parent = self.start(bundle=self.bundle)
-        children = Path(f"/proc/{parent.pid}/task/{parent.pid}/children")
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and parent.poll() is None:
-            ids = children.read_text().split()
-            if ids:
-                self.assertEqual(len(ids), 1)
-                worker = Path("/proc") / ids[0]
-                if "kvm-vcpu" in (worker / "maps").read_text():
-                    self.assertTrue((worker / "exe").samefile(CLI))
-                    targets = [os.readlink(fd) for fd in (worker / "fd").iterdir()]
-                    self.assertIn("/dev/kvm", targets)
-                    self.assertEqual(sum("kvm-vcpu" in fd for fd in targets), 1)
-                    self.assertEqual(sum("kvm-vm" in fd for fd in targets), 1)
-                    self.assertFalse((worker / f"task/{worker.name}/children").read_text().strip())
-                    return parent, worker
-            time.sleep(0.005)
-        self.fail("no direct KVM worker observed")
-
     def test_client_loss_stops_worker(self):
-        parent, worker = self.live_machine()
-        parent.kill()
-        self.assertEqual(parent.communicate(timeout=2), (b"", b""))
-        deadline = time.monotonic() + 2
-        while worker.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertFalse(worker.exists())
-        self.assertEqual(list(self.root.iterdir()), [])
+        self.cancel(*self.live_machine())
 
     def test_stalled_worker_is_reaped(self):
         parent, worker = self.live_machine()

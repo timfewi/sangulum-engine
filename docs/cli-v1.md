@@ -32,6 +32,7 @@ and opaque IDs for comparisons. Unknown options and invalid names fail.
   can report `available: false`. Check it before selecting a backend.
 - `kvm-selftest [--hold-ms N] --json` is a separate [experimental diagnostic](#experimental-direct-kvm-self-test).
 - `kvm-boot --json` checks [direct Linux boot and shutdown](#experimental-direct-linux-boot).
+- `kvm-disk --json` runs a fixed [private disk witness](#experimental-direct-disk-witness).
 - `prepare` and `capabilities` default to `directory`. `fork`, `checkpoint`,
   `exec`, `inspect` and `drop` inherit the named object's backend. On these
   operations `--backend` asserts a match (`backend_mismatch` otherwise).
@@ -215,6 +216,69 @@ Expect exit 1 with `kvm_timeout` on timeout, `kvm_unavailable` for unsupported
 hosts, `vm_unavailable` for an unset bundle, `invalid_image` for a digest
 mismatch or `io` for unreadable files. There is no fallback. Operands and
 image overrides are usage errors (exit 2).
+
+## Experimental direct disk witness
+
+`sanguis kvm-disk --json` uses the [direct Linux boot](#experimental-direct-linux-boot)
+prerequisites and the pinned `mkfs` executable in `SANGUIS_VM_DIR`. It needs
+Linux `memfd_create` and permission to execute the verified formatter and
+access anonymous files through `/proc/PID/fd`. It takes no operands, disk
+paths, images or user commands. It uses no state home, external VMM or
+network device. `just test-kvm-disk` exercises this diagnostic on real KVM.
+
+The host runs `mkfs` through the same file descriptor used to verify its
+digest. The host must provide that executable's dynamic loader and runtime
+libraries, including the Nix runtime paths used by the pinned build. A
+missing loader can yield “No such file or directory” even when the file
+exists. Failure to launch returns `kvm_unavailable`; a nonzero formatter
+status returns `tool` with the status and any stderr. The three-second
+formatter timeout returns `kvm_timeout`. The engine never substitutes a
+system formatter.
+
+The engine builds a 32 MiB ext4 fixture from an in-memory archive. Its
+workspace contains a marker with value 41 and the C source from the
+[TinyCC fixture](../fixtures/tiny/build.sh). The original bytes stay outside
+the VM. Two independent anonymous files start with those bytes. The engine
+boots one vCPU with 96 MiB of fresh RAM each time, using the shared arguments
+plus `virtio_mmio.device=4K@0xc0001000:5`.
+
+1. On each copy, require `SG1 READY` and an active block queue. Verify the
+   guest command line, initial marker and source digest. Compile the program
+   with value 42 on the left or 43 on the right, and update the marker.
+2. Send a second command in the same VM to read the marker and execute the
+   binary. Check the reply checksum, request, instance, sequence, status and
+   exact output before sending `STOP`. Require the restart and reset sequence.
+3. Read the marker directly from the backing file at the original offset.
+   Cold boot again on that file and repeat the probe without rebuilding.
+   Check the untouched sibling before use, the left disk after running the
+   right and the original image by SHA-256. No CPU or RAM state is restored.
+
+The monitor implements a restricted [virtio 1.2](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)
+device (sections 2, 4.2 and 5.2): modern MMIO, ID 2, one split queue of up
+to 128 descriptors, `VERSION_1` and `FLUSH` only. It accepts direct chains
+with a 16-byte header, direction-checked data and a one-byte status. Reads
+and writes use 512-byte sectors, at most 1 MiB per request and 256 MiB per
+boot. It validates each batch before transfer and completes flushes only
+after `fsync`. These files survive guest restarts within the operation,
+not worker exit or host power loss. This is a fixed diagnostic, not general
+virtio conformance or a selectable backend.
+
+JSON v1 reports `operation: "kvm-disk"`, `experimental: true`, guest sizing,
+image hashes, `command_line`, `original_sha256`, `original_after_sha256`,
+`left_sha256`, `right_sha256` and total `duration_ns`. Each of the four
+`boots` records identifies the `branch` and whether it is the second cold
+boot (`reboot`). It includes `serial`, ordered command outputs in `replies`,
+the independently read `host_value`, `stop_bytes`, `exit`, `runs` and `io`
+(MMIO exits, queue kicks, interrupts, acknowledgements, reads, writes,
+flushes and byte counts). `ready_ns` measures first run to READY,
+`shutdown_ns` last reply to reset, and `duration_ns` includes setup,
+teardown and marker verification for that boot.
+
+Each boot retains the direct run limits. The worker has a 30-second alarm
+and the client a 32-second timeout. Invalid MMIO, queue and block requests
+abort with `kvm_mmio`, `kvm_queue` or `kvm_block`. Missing disk evidence,
+unexpected command results and failed I/O return `kvm_disk`, `guest_command`
+or `kvm_io` (exit 1). The client never retries through another backend.
 
 ## Checkpoints and replay (additive v1 operations)
 

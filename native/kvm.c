@@ -7,12 +7,14 @@
 
 struct sanguis_exit {
     uint64_t offset;
-    uint32_t reason, count;
+    uint32_t reason, count, value;
     uint16_t port;
     uint8_t direction, width;
 };
 
-#if defined(KVM_CAP_IMMEDIATE_EXIT) && defined(KVM_SET_TSS_ADDR)
+#if defined(KVM_CAP_IMMEDIATE_EXIT) && defined(KVM_SET_TSS_ADDR) && defined(KVM_EXIT_MMIO) && \
+    defined(KVM_CREATE_IRQCHIP) && defined(KVM_IRQ_LINE) && defined(KVM_CREATE_PIT2) && \
+    defined(KVM_GET_SUPPORTED_CPUID) && defined(KVM_SET_CPUID2) && defined(KVM_GET_LAPIC)
 #include <errno.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -95,6 +97,12 @@ int sanguis_kvm_slot(int vm, int64_t ptr, size_t size) {
     return ioctl(vm, KVM_SET_USER_MEMORY_REGION, &slot);
 }
 
+int sanguis_kvm_read(int64_t ptr, size_t size, size_t at, uint8_t *bytes, size_t len) {
+    if (at > size || len > size - at) { errno = EINVAL; return -1; }
+    memcpy(bytes, (uint8_t *)(intptr_t)ptr + at, len);
+    return 0;
+}
+
 int sanguis_kvm_page(int64_t ptr, uint8_t *bytes, size_t len, int upload) {
     if (len != 4096) { errno = EINVAL; return -1; }
     void *ram = (void *)(intptr_t)ptr;
@@ -136,8 +144,22 @@ int sanguis_kvm_run(int cpu, int64_t ptr, int immediate, struct sanguis_exit *ou
         out->port = run->io.port;
         out->direction = run->io.direction;
         out->width = run->io.size;
+    } else if (out->reason == KVM_EXIT_MMIO) {
+        out->offset = run->mmio.phys_addr;
+        out->direction = run->mmio.is_write;
+        out->count = run->mmio.len;
+        if (out->direction && out->count == sizeof(out->value))
+            memcpy(&out->value, run->mmio.data, sizeof(out->value));
     }
     return rc;
+}
+
+int sanguis_kvm_mmio_reply(int64_t ptr, uint32_t value) {
+    struct kvm_run *run = (void *)(intptr_t)ptr;
+    if (run->exit_reason != KVM_EXIT_MMIO || run->mmio.is_write ||
+        run->mmio.len != sizeof(value)) { errno = EINVAL; return -1; }
+    memcpy(run->mmio.data, &value, sizeof(value));
+    return 0;
 }
 
 int sanguis_kvm_byte(int64_t ptr, size_t len, uint64_t offset, int input) {
@@ -168,6 +190,8 @@ int sanguis_kvm_unmap(int64_t ptr, size_t size) { return -1; }
 int sanguis_kvm_load(int64_t ptr, size_t size, size_t at, const uint8_t *data, size_t len,
                      size_t offset, size_t copied, size_t total) { return -1; }
 int sanguis_kvm_slot(int vm, int64_t ptr, size_t size) { return -1; }
+int sanguis_kvm_read(int64_t ptr, size_t size, size_t at, uint8_t *bytes, size_t len) { return -1; }
+int sanguis_kvm_mmio_reply(int64_t ptr, uint32_t value) { return -1; }
 int sanguis_kvm_page(int64_t ptr, uint8_t *bytes, size_t len, int upload) { return -1; }
 int sanguis_kvm_regs(int cpu, void *regs, int set) { return -1; }
 int sanguis_kvm_sregs(int cpu, uint8_t *bytes, size_t len, int set) { return -1; }

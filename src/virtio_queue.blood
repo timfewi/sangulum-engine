@@ -1,0 +1,206 @@
+namespace sanguis
+
+priv const QUEUE_MAX: u64 = 128
+priv const DISK_BYTES: u64 = 32 * 1024 * 1024
+priv const REQUEST_MAX: u64 = 1024 * 1024
+
+@derive(Copy)
+priv struct SplitQueue {
+    size: u64 = 0,
+    desc: u64 = LINUX_RAM,
+    avail: u64 = LINUX_RAM,
+    used: u64 = LINUX_RAM,
+    ready: bool = false,
+    index: u64 = 0,
+}
+
+@derive(Copy)
+priv struct DmaRange {
+    at: u64,
+    size: u64,
+    writable: bool = false,
+}
+
+priv fn reserve_dma(mut ranges: Vec<DmaRange>, span: DmaRange, alignment: u64) fails { Problem } {
+    if span.at % alignment != 0 || span.size == 0 || span.at >= LINUX_RAM || span.size > LINUX_RAM - span.at {
+        fail problem("kvm_queue", "unaligned or invalid DMA range ${span.at}+${span.size}")
+    }
+    for other in ranges {
+        if span.at < other.at + other.size && other.at < span.at + span.size {
+            fail problem("kvm_queue", "overlapping queue or request buffers")
+        }
+    }
+    ranges.push(span)
+}
+
+priv fn queue_layout(q: SplitQueue) -> Vec<DmaRange> fails { Problem } {
+    if q.size < 4 || q.size > QUEUE_MAX || (q.size & (q.size - 1)) != 0 {
+        fail problem("kvm_queue", "invalid split queue size ${q.size}")
+    }
+    let ranges: Vec<DmaRange> = []
+    reserve_dma(mut ranges, DmaRange { at: q.desc, size: q.size * 16 }, 16)?
+    reserve_dma(mut ranges, DmaRange { at: q.avail, size: 6 + q.size * 2 }, 2)?
+    reserve_dma(mut ranges, DmaRange { at: q.used, size: 6 + q.size * 8 }, 4)?
+    ranges
+}
+
+priv fn available_count(q: SplitQueue, available: u16, used: u16) -> u64 fails { Problem } {
+    let current = q.index % 65536
+    let count = (available.to_u64() + 65536 - current) % 65536
+    if !q.ready || used.to_u64() != current || count > q.size {
+        fail problem("kvm_queue", "invalid queue progress: available $available, used $used, expected $current")
+    }
+    count
+}
+
+priv fn descriptor_chain(table: [u8], head: u64, mut ranges: Vec<DmaRange>, mut seen: Vec<u8>)
+    -> Vec<DmaRange> fails { Problem } {
+    let chain: Vec<DmaRange> = []
+    let index = head
+    loop {
+        if index >= seen.len() || seen[index] != 0 || table.len != seen.len() * 16 {
+            fail problem("kvm_queue", "invalid or repeated descriptor $index")
+        }
+        seen[index] = 1
+        let pos = index * 16
+        let flags = std.bytes.load_u16_le(table, pos + 12)
+        if flags > 3 { fail problem("kvm_queue", "indirect or unknown descriptor flags $flags") }
+        let span = DmaRange {
+            at: std.bytes.load_u64_le(table, pos),
+            size: std.bytes.load_u32_le(table, pos + 8).to_u64(),
+            writable: (flags & 2) != 0,
+        }
+        reserve_dma(mut ranges, span, 1)?
+        chain.push(span)
+        if (flags & 1) == 0 { break }
+        index = std.bytes.load_u16_le(table, pos + 14).to_u64()
+    }
+    if chain.is_empty() || chain[0].writable || chain[0].size != 16 {
+        fail problem("kvm_queue", "expected a readable block header")
+    }
+    chain
+}
+
+priv struct BlockRequest {
+    head: u64,
+    kind: u32,
+    offset: u64,
+    length: u64,
+    chain: Vec<DmaRange>,
+}
+
+priv fn block_request(head: u64, kind: u32, sector: u64, move chain: Vec<DmaRange>) -> BlockRequest fails { Problem } {
+    if chain.len() < 2 || !chain[chain.len() - 1].writable || chain[chain.len() - 1].size != 1 {
+        fail problem("kvm_queue", "expected a writable block status byte")
+    }
+    let length: u64 = 0
+    for i in 1..(chain.len() - 1) {
+        let span = chain[i]
+        if span.writable != (kind == 0) || span.size > REQUEST_MAX - length {
+            fail problem("kvm_block", "wrong block data direction or request too large")
+        }
+        length += span.size
+    }
+    if kind == 4 {
+        if length != 0 || sector != 0 { fail problem("kvm_block", "invalid flush request") }
+    } else if kind == 0 || kind == 1 {
+        if length == 0 || length % 512 != 0 || sector >= DISK_BYTES / 512 || length > DISK_BYTES - sector * 512 {
+            fail problem("kvm_block", "invalid sector $sector or transfer length $length")
+        }
+    } else {
+        fail problem("kvm_block", "unsupported block request $kind")
+    }
+    BlockRequest { head, kind, offset: sector * 512, length, chain: move chain }
+}
+
+priv fn guest_read(ram: i64, at: u64, size: u64) -> Vec<u8> needs { Kvm } fails { Problem, std.os.Errno } {
+    if size > REQUEST_MAX || at >= LINUX_RAM || size > LINUX_RAM - at {
+        fail problem("kvm_bounds", "invalid guest read")
+    }
+    let bytes = Vec.zeroed_u8(size)
+    let _ = Kvm.read(ram, LINUX_RAM, at, mut bytes.items.slice_mut(0, size))?
+    bytes
+}
+
+priv fn guest_write(ram: i64, at: u64, data: [u8]) needs { Kvm } fails { Problem, std.os.Errno } {
+    if at >= LINUX_RAM || data.len > LINUX_RAM - at { fail problem("kvm_bounds", "invalid guest write") }
+    let _ = Kvm.load(ram, LINUX_RAM, at, data, 0, data.len, data.len)?
+}
+
+priv fn pending_requests(ram: i64, q: SplitQueue, avail: [u8]) -> Vec<BlockRequest>
+    needs { Kvm } fails { Problem, std.os.Errno } {
+    let ranges = queue_layout(q)?
+    let used = guest_read(ram, q.used, 4)?
+    let count = available_count(q, std.bytes.load_u16_le(avail, 2), std.bytes.load_u16_le(used, 2))?
+    let table = guest_read(ram, q.desc, q.size * 16)?
+    let seen = Vec.zeroed_u8(q.size)
+    let requests: Vec<BlockRequest> = []
+    for i in 0..count {
+        let head = std.bytes.load_u16_le(avail, 4 + 2 * ((q.index + i) % q.size)).to_u64()
+        let chain = descriptor_chain(table, head, mut ranges, mut seen)?
+        let header = guest_read(ram, chain[0].at, 16)?
+        requests.push(block_request(head, std.bytes.load_u32_le(header, 0), std.bytes.load_u64_le(header, 8), move chain)?)
+    }
+    requests
+}
+
+priv fn transfer_block(ram: i64, disk: std.os.BorrowedFd, req: BlockRequest, mut io: BlockStats)
+    needs { Kvm, std.os.Libc } fails { Problem, std.os.Errno } {
+    if io.read_bytes + io.written_bytes + req.length > 256 * 1048576 {
+        fail problem("kvm_block", "block transfer budget exceeded")
+    }
+    let offset = req.offset
+    for i in 1..(req.chain.len() - 1) {
+        let span = req.chain[i]
+        if req.kind == 0 {
+            let data = Vec.zeroed_u8(span.size)
+            if disk.pread(mut data.items.slice_mut(0, span.size), offset)? != span.size {
+                fail problem("kvm_block", "short private disk read")
+            }
+            guest_write(ram, span.at, data)?
+        } else {
+            let data = guest_read(ram, span.at, span.size)?
+            if disk.pwrite(data, offset)? != span.size { fail problem("kvm_block", "short private disk write") }
+        }
+        offset += span.size
+    }
+    if req.kind == 4 {
+        let _ = Kvm.flush(disk.raw_fd()) catch {
+            error => fail boot_error("private block flush", error),
+        }
+        io.flushes += 1
+    } else if req.kind == 0 {
+        io.reads += 1
+        io.read_bytes += req.length
+    } else {
+        io.writes += 1
+        io.written_bytes += req.length
+    }
+}
+
+priv fn used_entry(req: BlockRequest) -> Vec<u8> {
+    let entry = Vec.zeroed_u8(8)
+    entry.put_u32_le(0, req.head.to_u32())
+    entry.put_u32_le(4, if req.kind == 0 { req.length.to_u32() + 1 } else { 1 })
+    entry
+}
+
+priv fn service_queue(ram: i64, disk: std.os.BorrowedFd, mut q: SplitQueue, mut io: BlockStats) -> bool
+    needs { Kvm, std.os.Libc } fails { Problem, std.os.Errno } {
+    if !q.ready { fail problem("kvm_queue", "queue notification before activation") }
+    let avail = guest_read(ram, q.avail, 4 + 2 * q.size)?
+    let flags = std.bytes.load_u16_le(avail, 0)
+    if flags > 1 { fail problem("kvm_queue", "invalid available ring flags") }
+    let requests = pending_requests(ram, q, avail)?
+    if requests.is_empty() { return false }
+    for req in requests {
+        transfer_block(ram, disk, req, mut io)?
+        guest_write(ram, req.chain[req.chain.len() - 1].at, "\0")?
+        guest_write(ram, q.used + 4 + 8 * (q.index % q.size), used_entry(req))?
+        q.index += 1
+    }
+    let index = Vec.zeroed_u8(2)
+    index.put_u16_le(0, (q.index % 65536).to_u16())
+    guest_write(ram, q.used + 2, index)?
+    flags == 0
+}

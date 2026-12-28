@@ -1,0 +1,196 @@
+namespace sanguis
+
+test "modern MMIO negotiation gates queue activation and interrupt acknowledgement" {
+    let dev = BlockDevice {}
+    assert read_block(dev, 0)? == 0x74726976 && read_block(dev, 4)? == 2 && read_block(dev, 8)? == 2
+    assert read_block(dev, 0x100)? == 65536 && read_block(dev, 0x104)? == 0
+    assert read_block(dev, 0x10)? == 512
+    write_block(mut dev, 0x14, 1)?
+    assert read_block(dev, 0x10)? == 1
+    assert (try write_block(mut dev, 0x70, 15)).is_err()
+    assert (try write_block(mut dev, 0x44, 1)).is_err()
+    write_block(mut dev, 0x70, 1)?
+    write_block(mut dev, 0x70, 3)?
+    assert (try write_block(mut dev, 0x20, 1 << 28)).is_err()
+    write_block(mut dev, 0x20, 512)?
+    assert (try write_block(mut dev, 0x70, 11)).is_err()
+    write_block(mut dev, 0x24, 1)?
+    write_block(mut dev, 0x20, 1)?
+    write_block(mut dev, 0x70, 11)?
+    assert (try write_block(mut dev, 0x20, 1)).is_err()
+    assert (try write_block(mut dev, 0x70, 15)).is_err()
+    write_block(mut dev, 0x30, 1)?
+    assert read_block(dev, 0x34)? == 0
+    assert (try write_block(mut dev, 0x38, 8)).is_err()
+    write_block(mut dev, 0x30, 0)?
+    write_block(mut dev, 0x38, 8)?
+    assert (try write_block(mut dev, 0x84, 1)).is_err()
+    write_block(mut dev, 0x80, 4096)?
+    write_block(mut dev, 0x90, 8192)?
+    write_block(mut dev, 0xa0, 12288)?
+    write_block(mut dev, 0x44, 1)?
+    write_block(mut dev, 0x70, 15)?
+    check_block_ready(dev)?
+    assert (try write_block(mut dev, 0x80, 8192)).is_err()
+    assert (try write_block(mut dev, 0x64, 1)).is_err()
+    dev.irq = true
+    assert (try write_block(mut dev, 0x64, 3)).is_err()
+    assert read_block(dev, 0x60)? == 1
+    write_block(mut dev, 0x64, 1)?
+    assert read_block(dev, 0x60)? == 0 && dev.io.acknowledgements == 1
+    write_block(mut dev, 0x70, 0)?
+    assert !dev.queue.ready && dev.queue.size == 0 && dev.features == 0
+}
+
+test "MMIO window and split queue ranges reject truncation, aliasing and index overrun" {
+    let event = KvmExit { reason: 6, count: 4, offset: BLOCK_BASE + 0x100 }
+    assert block_register(event)? == 0x100
+    event.count = 8
+    assert (try block_register(event)).is_err()
+    event.count = 4
+    let addresses: Vec<u64> = [0, BLOCK_BASE + 1, BLOCK_BASE + 4096, std.u64.MAX]
+    for address in addresses {
+        event.offset = address
+        assert (try block_register(event)).is_err()
+    }
+    let q = SplitQueue { desc: 4096, avail: 8192, used: 12288, ready: true, index: 65535, size: 8 }
+    assert available_count(q, 1, 65535)? == 2
+    assert (try available_count(q, 8, 65535)).is_err()
+    assert (try available_count(q, 0, 0)).is_err()
+    let sizes: Vec<u64> = [0, 3, 5, 256, std.u64.MAX]
+    for size in sizes {
+        q.size = size
+        assert (try queue_layout(q)).is_err()
+    }
+    q.size = 8
+    let invalid: Vec<u64> = [4096, 8192 + 20, 12289, LINUX_RAM - 68, std.u64.MAX]
+    for address in invalid {
+        q.used = address
+        assert (try queue_layout(q)).is_err()
+    }
+}
+
+priv fn test_table() -> Vec<u8> {
+    let table = Vec.zeroed_u8(64)
+    let sizes: Vec<u32> = [16, 256, 256, 1]
+    for i in 0..4 {
+        table.put_u64_le(i * 16, 16384 + i * 512)
+        table.put_u32_le(i * 16 + 8, sizes[i])
+        table.put_u16_le(i * 16 + 12, if i == 3 { 2 } else { 1 })
+        table.put_u16_le(i * 16 + 14, (i + 1).to_u16())
+    }
+    table
+}
+
+priv fn test_request(table: [u8], kind: u32, sector: u64) -> BlockRequest fails { Problem } {
+    let ranges = queue_layout(SplitQueue { size: 4, desc: 4096, avail: 8192, used: 12288 })?
+    let seen = Vec.zeroed_u8(4)
+    let chain = descriptor_chain(table, 0, mut ranges, mut seen)?
+    block_request(0, kind, sector, move chain)?
+}
+
+test "split chains reject cycles, indirect tables, duplicate heads and out-of-RAM DMA" {
+    let table = test_table()
+    let ranges: Vec<DmaRange> = []
+    let seen = Vec.zeroed_u8(4)
+    let _ = descriptor_chain(table, 0, mut ranges, mut seen)?
+    assert (try descriptor_chain(table, 0, mut ranges, mut seen)).is_err()
+    assert (try descriptor_chain(table, 4, mut ranges, mut seen)).is_err()
+    let offsets: Vec<u64> = [4096, 8192, 12288, 16384, LINUX_RAM - 1, std.u64.MAX]
+    for offset in offsets {
+        let bad = table.clone()
+        bad.put_u64_le(16, offset)
+        assert (try test_request(bad, 1, 0)).is_err()
+    }
+    table.put_u16_le(30, 0)
+    assert (try test_request(table, 1, 0)).is_err()
+    table.put_u16_le(30, 99)
+    assert (try test_request(table, 1, 0)).is_err()
+    table.put_u16_le(30, 2)
+    let flags: Vec<u16> = [0, 3, 4, 8]
+    for flag in flags {
+        table.put_u16_le(12, flag)
+        assert (try test_request(table, 1, 0)).is_err()
+    }
+}
+
+test "block direction, capacity, flush framing and used lengths are exact" {
+    let table = test_table()
+    let last = DISK_BYTES / 512 - 1
+    let write = test_request(table, 1, last)?
+    assert write.offset == DISK_BYTES - 512 && std.bytes.load_u32_le(used_entry(write), 4) == 1
+    assert (try test_request(table, 1, last + 1)).is_err()
+    assert (try test_request(table, 1, std.u64.MAX)).is_err()
+    assert (try test_request(table, 0, 0)).is_err()
+    assert (try test_request(table, 4, 0)).is_err()
+    assert (try test_request(table, 11, 0)).is_err()
+    table.put_u32_le(24, 255)
+    assert (try test_request(table, 1, 0)).is_err()
+    table.put_u32_le(24, 256)
+    table.put_u16_le(28, 3)
+    assert (try test_request(table, 0, 0)).is_err()
+    assert (try test_request(table, 1, 0)).is_err()
+    table.put_u16_le(44, 3)
+    let read = test_request(table, 0, last)?
+    assert std.bytes.load_u32_le(used_entry(read), 4) == 513
+    table.put_u16_le(14, 3)
+    assert (try test_request(table, 4, 1)).is_err()
+    assert (try test_request(table, 0, 0)).is_err()
+    let flush = test_request(table, 4, 0)?
+    assert std.bytes.load_u32_le(used_entry(flush), 4) == 1
+    table.put_u32_le(56, 2)
+    assert (try test_request(table, 4, 0)).is_err()
+    table.put_u32_le(56, 1)
+    table.put_u16_le(60, 0)
+    assert (try test_request(table, 4, 0)).is_err()
+}
+
+test "a READY line alone cannot prove disk I/O or release STOP during a command" {
+    let command = SerialCommand { nonce: "request", frame: "input\n", expected: "ok\n" }
+    let uart = BootSerial { instance: "instance", commands: [command] }
+    feed_boot(mut uart, "SG1 READY\n")?
+    assert uart.stop_at == 0 && uart.input == "input\n"
+    assert (try check_block_ready(BlockDevice {})).is_err()
+    assert (try check_block_io(BlockStats {}, false)).is_err()
+    let io = BlockStats { reads: 1, writes: 1, interrupts: 1, acknowledgements: 1 }
+    assert (try check_block_io(io, false)).is_err()
+    io.flushes = 1
+    assert (try check_block_io(io, true)).is_err()
+    io.acknowledgements = 0
+    assert (try check_block_io(io, false)).is_err()
+    for i in 0..6 { assert uart_read(mut uart, 0) == "input\n".byte(i) }
+    assert !boot_rx(uart)
+    let body = "SG1 request instance 2 0 xb2sK x"
+    assert (try feed_boot(mut uart, "$body ${fingerprint(body)}\n")).is_err()
+    assert uart.stop_at == 0 && uart.replies.is_empty()
+}
+
+priv layer FormatterFailures: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "unavailable" { fail std.sys.io(.NotFound, cmd.program) }
+        if cmd.program == "timeout" { fail std.sys.io(.TimedOut, cmd.program) }
+        std.sys.Output { status: .Code(127), stdout: "", stderr: "format failed\n" }
+    }
+    ..
+}
+
+test "formatter launch errors, timeouts and nonzero exits stay distinct" {
+    provide { std.sys.Process.Test, FormatterFailures } {
+        for (program, expected) in [("unavailable", "kvm_unavailable"), ("timeout", "kvm_timeout"), ("exit", "tool")] {
+            let error = (try format_fixture(program, "archive", "disk")).err() ?? problem("", "")
+            assert error.code == expected
+            if program == "unavailable" { assert error.message.contains("dynamic loader") }
+            if program == "exit" { assert error.message.contains("127: format failed") }
+        }
+    }
+}
+
+test "private disk arguments are fixed and unavailable as an execution backend" {
+    assert parse(["kvm-disk"], false, [])?.operation == "kvm-disk"
+    assert (try parse(["kvm-disk", "--disk", "image"], false, [])).is_err()
+    assert (try parse(["kvm-disk"], true, ["id"])).is_err()
+    assert (try parse(["capabilities", "--backend", "kvm-disk"], false, [])).is_err()
+    let low = boot_memory(4097, true)?
+    let expected = "${linux_arguments()} virtio_mmio.device=4K@0xc0001000:5\0"
+    assert std.bytes.starts_with(low.view_of()[BOOT_CMD..low.len()], expected)
+}

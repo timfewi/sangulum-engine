@@ -36,10 +36,14 @@ priv struct LinuxBoot {
     duration_ns: u64 = 0,
 }
 
-priv fn boot_loop(vm: i32, cpu: KvmCpu) -> LinuxBoot
-    needs { Kvm, std.sys.Clock } fails { Problem, std.os.Errno } {
+priv struct LinuxSession {
+    uart: BootSerial = BootSerial {},
+    block: BlockDevice = BlockDevice {},
+}
+
+priv fn boot_loop(vm: i32, cpu: KvmCpu, ram: i64, disk: Option<std.os.BorrowedFd>, mut session: LinuxSession) -> LinuxBoot
+    needs { Kvm, std.sys.Clock, std.os.Libc } fails { Problem, std.os.Errno } {
     let start = std.sys.Clock.now()
-    let uart = BootSerial {}
     let runs: u64 = 0
     loop {
         let event = KvmExit {}
@@ -49,24 +53,34 @@ priv fn boot_loop(vm: i32, cpu: KvmCpu) -> LinuxBoot
         runs += 1
         let now = std.sys.Clock.now()
         if runs > 200000 || now - start > 6_000_000_000 {
-            fail problem("kvm_timeout", "Linux exceeded its boot budget: $runs exits, ${uart.bytes} serial bytes, ${uart.consumed} STOP bytes")
+            fail problem("kvm_timeout", "Linux exceeded its budget: $runs exits, ${session.uart.bytes} serial bytes, ${session.uart.replies.len()} replies")
+        }
+        if event.reason == KVM_EXIT_MMIO {
+            let .Some(fd) = disk else { fail problem("kvm_mmio", "no device for MMIO access") }
+            block_mmio(vm, cpu.run, ram, fd, mut session.block, event)?
+            continue
         }
         if event.reason != KVM_EXIT_IO {
             let regs = KvmRegs {}
             let _ = Kvm.regs(cpu.fd, mut regs, 0)?
-            fail problem("kvm_exit", "Linux exit ${event.reason} at RIP ${regs.rip} after $runs runs, ${uart.bytes} serial bytes")
+            fail problem("kvm_exit", "Linux exit ${event.reason} at RIP ${regs.rip} after $runs runs, ${session.uart.bytes} serial bytes")
         }
-        if linux_port(vm, cpu, event, mut uart, now)? {
+        let waiting = session.uart.ready_at == 0
+        let reset = linux_port(vm, cpu, event, mut session.uart, now)?
+        if waiting && session.uart.ready_at != 0 && !session.uart.commands.is_empty() {
+            check_block_ready(session.block)?
+        }
+        if reset {
             return LinuxBoot {
-                kernel_sha256: kernel_pin(), initrd_sha256: initrd_pin(), command_line: linux_arguments(),
-                serial: "SG1 READY", serial_bytes: uart.bytes, stop_bytes: uart.consumed,
-                exit: "i8042_reset", runs, ready_ns: uart.ready_at - start, shutdown_ns: now - uart.ready_at,
+                kernel_sha256: kernel_pin(), initrd_sha256: initrd_pin(), command_line: linux_arguments(disk.is_some()),
+                serial: "SG1 READY", serial_bytes: session.uart.bytes, stop_bytes: session.uart.consumed,
+                exit: "i8042_reset", runs, ready_ns: session.uart.ready_at - start, shutdown_ns: now - session.uart.stop_at,
             }
         }
     }
 }
 
-priv fn boot_machine(kvm: i32, ram: i64, size: u64) -> LinuxBoot
+priv fn boot_machine(kvm: i32, ram: i64, size: u64, disk: Option<std.os.BorrowedFd>, mut session: LinuxSession) -> LinuxBoot
     needs { Kvm, std.os.Libc, std.sys.Clock } fails { Problem, std.os.Errno } {
     let vm = std.os.from_raw(Kvm.create_vm(kvm) catch {
         error => fail boot_error("KVM_CREATE_VM", error),
@@ -87,7 +101,7 @@ priv fn boot_machine(kvm: i32, ram: i64, size: u64) -> LinuxBoot
         error => fail error,
     }
     let run = Kvm.map(cpu, size)?
-    let proof = boot_loop(fd, KvmCpu { fd: cpu, run, size }) catch {
+    let proof = boot_loop(fd, KvmCpu { fd: cpu, run, size }, ram, disk, mut session) catch {
         error => {
             let _ = Kvm.unmap(run, size)?
             fail error
@@ -97,7 +111,7 @@ priv fn boot_machine(kvm: i32, ram: i64, size: u64) -> LinuxBoot
     proof
 }
 
-priv fn boot_pinned(kvm: i32, dir: str) -> LinuxBoot
+priv fn boot_pinned(kvm: i32, dir: str, disk: Option<std.os.BorrowedFd>, mut session: LinuxSession) -> LinuxBoot
     needs { Kvm, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Problem, std.os.Errno, std.sys.IoError } {
     let _ = check_kvm_api(kvm)?
     linux_extensions(Kvm.cap(kvm, KVM_CAP_IRQCHIP)?, Kvm.cap(kvm, KVM_CAP_PIT2)?, Kvm.cap(kvm, KVM_CAP_EXT_CPUID)?)?
@@ -105,8 +119,8 @@ priv fn boot_pinned(kvm: i32, dir: str) -> LinuxBoot
     check_run_size(size)?
     let ram = Kvm.map(-1, LINUX_RAM)?
     let proof = try {
-        load_linux(ram, dir)?
-        boot_machine(kvm, ram, size)?
+        load_linux(ram, dir, disk.is_some())?
+        boot_machine(kvm, ram, size, disk, mut session)?
     } catch {
         error => {
             let _ = Kvm.unmap(ram, LINUX_RAM)?
@@ -117,11 +131,11 @@ priv fn boot_pinned(kvm: i32, dir: str) -> LinuxBoot
     proof
 }
 
-priv fn linux_worker(parent: str) -> u8
-    needs { Kvm, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+priv fn linux_worker(parent: str, op: str) -> u8
+    needs { Kvm, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let proof = try {
         check_kvm_host()?
-        arm_watchdog(10)?
+        arm_watchdog(if op == "kvm-disk" { 30 } else { 10 })?
         defer cancel_alarm()
         let _ = Kvm.prctl(PR_SET_PDEATHSIG, std.sys.SIGKILL.to_u64()) catch {
             error => fail problem("kvm_unavailable", "cannot bind boot worker to client: ${error.name()}"),
@@ -130,21 +144,26 @@ priv fn linux_worker(parent: str) -> u8
         let device = kvm_device()?
         defer std.sys.Fs.close_quiet(move device)
         let dir = boot_directory()?
-        boot_pinned(device.borrow().raw_fd(), dir)?
+        let kvm = device.borrow().raw_fd()
+        if op == "kvm-disk" {
+            std.json.encode(disk_witness(kvm, dir)?)
+        } else {
+            let session = LinuxSession {}
+            std.json.encode(boot_pinned(kvm, dir, .None, mut session)?)
+        }
     } catch {
-        Problem { code, message } => return reject("kvm-boot", true, Problem { code, message }),
-        std.sys.IoError { path, kind } => return reject("kvm-boot", true, problem("io", "$path: ${std.text.show(kind)}")),
-        std.os.Errno { code } => return reject("kvm-boot", true, problem("kvm_io", "Linux KVM setup or run failed (errno $code)")),
+        Problem { code, message } => return reject(op, true, Problem { code, message }),
+        std.sys.IoError { path, kind } => return reject(op, true, problem("io", "$path: ${std.text.show(kind)}")),
+        std.os.Errno { code } => return reject(op, true, problem("kvm_io", "Linux KVM setup or run failed (errno $code)")),
     }
-    std.sys.Stdio.write_out(std.json.encode(proof)) catch { std.sys.IoError { .. } => return 1 }
+    std.sys.Stdio.write_out(proof) catch { std.sys.IoError { .. } => return 1 }
     0
 }
 
-priv fn kvm_boot() -> LinuxBoot needs { std.sys.Process, std.sys.Clock } fails { Problem, std.sys.IoError } {
-    let start = std.sys.Clock.now()
+priv fn linux_operation(op: str) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
     let cmd = std.sys.command("/proc/self/exe")
-    cmd.args = ["__kvm_boot", "${std.os.current_pid()}"]
-    cmd.timeout_ns = 12_000_000_000
+    cmd.args = [if op == "kvm-disk" { "__kvm_disk" } else { "__kvm_boot" }, "${std.os.current_pid()}"]
+    cmd.timeout_ns = if op == "kvm-disk" { 32_000_000_000 } else { 12_000_000_000 }
     let result = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { kind: .TimedOut, .. } => fail problem("kvm_timeout", "Linux boot worker timed out"),
         error => fail error,
@@ -159,7 +178,13 @@ priv fn kvm_boot() -> LinuxBoot needs { std.sys.Process, std.sys.Clock } fails {
         }
         fail failure.error
     }
-    let report = std.json.decode<LinuxBoot>(result.stdout) catch {
+    result.stdout
+}
+
+priv fn kvm_boot() -> LinuxBoot needs { std.sys.Process, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let result = linux_operation("kvm-boot")?
+    let report = std.json.decode<LinuxBoot>(result) catch {
         std.json.Bad { .. } => fail problem("kvm_boot", "invalid Linux boot worker response"),
     }
     report.duration_ns = std.sys.Clock.now() - start

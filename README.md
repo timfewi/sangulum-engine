@@ -64,8 +64,16 @@ For the [Linux boot check](docs/cli-v1.md#experimental-direct-linux-boot),
 set `SANGUIS_VM_DIR` to the private [local bundle](docs/firecracker.md#local-setup).
 Only `kernel` and `initrd` are read. Run `sanguis kvm-boot --json` or
 `just test-kvm-boot` to boot the pinned guest directly, wait for its serial
-handshake and shut it down. Neither diagnostic runs user commands or
-provides an execution backend. Neither requires `SANGUIS_HOME`.
+handshake and shut it down.
+
+The [private disk check](docs/cli-v1.md#experimental-direct-disk-witness)
+also needs the bundle's `mkfs`, Linux `memfd_create` and access to `/proc`
+file descriptors. Run `sanguis kvm-disk --json` or `just test-kvm-disk`.
+The guest builds and runs a fixed TinyCC program on two independent disks
+and runs it again after cold boots. All disks are temporary.
+
+These diagnostics accept no user commands, provide no execution backend
+and require no `SANGUIS_HOME`.
 Directory builds and tests require neither KVM headers nor a KVM device.
 
 ## Shared builds
