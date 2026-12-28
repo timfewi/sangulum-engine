@@ -78,18 +78,22 @@ priv fn write_patch(home: str, left: Report, right: Report, output: str) -> str
 }
 
 priv fn compare(home: str, req: Request, mut result: Query)
-    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { Problem, std.sys.IoError } {
-    let right_lock = read_lock(home, req.name)?
-    defer std.sys.Fs.Lock.release(move right_lock)
+    let catalog_lock = inherited_lock(home, .SharedNonBlocking, "catalog")?
+    defer std.sys.Fs.close_quiet(move catalog_lock)
+    let right_lock = name_lease(home, req.name, .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move right_lock)
+    wait_runner(home, req.name)?
     let right = load(home, req.name)?
     if right.backend != "directory" {
         fail problem("unsupported", "VM snapshots cannot be compared as host directories")
     }
     result.right = right.name.clone()
     result.left = if req.base.is_empty() { parent_name(home, right.parent_id)? } else { req.base.clone() }
-    let left_lock = read_lock(home, result.left)?
-    defer std.sys.Fs.Lock.release(move left_lock)
+    let left_lock = name_lease(home, result.left, .SharedNonBlocking)?
+    defer std.sys.Fs.close_quiet(move left_lock)
+    wait_runner(home, result.left)?
     let left = load(home, result.left)?
     if left.backend != "directory" {
         fail problem("unsupported", "VM snapshots cannot be compared as host directories")

@@ -877,6 +877,78 @@ for root in [Path.cwd(), Path(os.environ["SANGULUM_OUTPUT_DIR"])]:
         self.assertFalse((Path(self.call("inspect", "trial")["workspace_path"]) / "ran").exists())
         self.call("drop", "trial")
 
+    def interrupt_comparison(self, tool, flag, *args):
+        tools = self.root / flag.lstrip("-")
+        tools.mkdir()
+        gate = tools / "release"
+        wrapper = tools / tool
+        wrapper.write_text(f"""#!{sys.executable}
+import os, sys, time
+from pathlib import Path
+
+if {flag!r} in sys.argv:
+    gate = Path({str(gate)!r})
+    gate.with_suffix(".ready").touch()
+    deadline = time.monotonic() + 10
+    while not gate.exists():
+        if time.monotonic() >= deadline:
+            sys.exit(124)
+        time.sleep(0.01)
+os.execv({shutil.which(tool)!r}, sys.argv)
+""")
+        wrapper.chmod(0o700)
+        path = self.env["PATH"]
+        self.env["PATH"] = f"{tools}:{path}"
+        try:
+            proc = self.start("--json", *args)
+            self.wait_for(gate.with_suffix(".ready"), proc)
+            pid, helper = self.child(proc.pid, sys.executable)
+            signal.pidfd_send_signal(self.pidfd(proc.pid), signal.SIGKILL)
+            self.assertEqual(proc.wait(timeout=3), -signal.SIGKILL)
+            self.counters(0, 0, 0, 0)
+            for operation in (("gc", "--dry-run"), ("gc", "--collect"), ("drop", "left"), ("drop", "right")):
+                self.assertEqual(self.call(*operation, code=1)["error"]["code"], "busy", operation)
+            self.assertFalse(self.exited(helper))
+        finally:
+            self.env["PATH"] = path
+            gate.touch()
+        self.assertTrue(self.exited(helper, 3000))
+        os.waitpid(pid, 0)
+
+    def test_comparison_helpers_keep_leases_after_cli_death(self):
+        self.adopt_orphans()
+        self.call(*self.limit_args(workers=1))
+        self.call(*self.prepare)
+        self.call("fork", "base", "--name", "left")
+        right = self.call("fork", "base", "--name", "right")
+        (Path(right["workspace_path"]) / "added").write_text("change\n")
+        inventory = self.call("list")["objects"]
+        self.assertEqual(self.call("gc", "--dry-run")["candidates"], [])
+        patch = self.root / "review.patch"
+        export = ("export", "left", "right", "--output", patch)
+        diff = ("diff", "left", "right")
+        for tool, flag, command in (
+            ("git", "--binary", export),
+            ("cp", "--no-preserve=links", export),
+            ("git", "--name-status", diff),
+        ):
+            with self.subTest(helper=tool, flag=flag):
+                self.interrupt_comparison(tool, flag, *command)
+                self.assertFalse(patch.exists())
+                self.assertEqual(self.call("list")["objects"], inventory)
+                ids = self.call("gc", "--dry-run")["candidates"]
+                self.assertEqual(len(ids), 1 if command == export else 0)
+                collected = self.call("gc", "--collect")
+                self.assertEqual(collected["candidates"], ids)
+                self.assertEqual(collected["collected"], ids)
+                self.assertEqual(self.call("gc", "--dry-run")["candidates"], [])
+                self.assertEqual(self.call("list")["objects"], inventory)
+        self.assertEqual(self.call(*diff)["changes"], self.call(*export)["changes"])
+        self.assertTrue(patch.is_file())
+        self.assertEqual(self.call("gc", "--dry-run")["candidates"], [])
+        self.call("drop", "left")
+        self.call("drop", "right")
+
     def test_diff_and_explicit_patch(self):
         base = self.call(*self.prepare)
         branch = self.call("fork", "base", "--name", "edit")

@@ -630,6 +630,12 @@ and error envelope. All paths in file changes are workspace-relative.
   Nothing is applied automatically. Neither operation exports private roots.
   Git compares file bytes, symlinks and executable bits, not empty directories
   or general filesystem metadata. An empty comparison writes an empty file.
+  `diff` and `export` take no admission slot. Their helpers inherit shared
+  leases on the catalog and both endpoints. If the CLI dies, both GC modes
+  and conflicting operations such as `drop` return `busy` until the last
+  helper releases its leases. Then `gc --dry-run` can list an abandoned
+  export stage and `gc --collect` can remove it. GC leaves the external
+  patch untouched. File existence alone does not confirm export success.
 - `exec` captures a private copy **before** launching the command, including
   direct edits and all declared roots. `run.changes` describes changes made
   by the command, relative to its input, not to the base. Check `changes_error`

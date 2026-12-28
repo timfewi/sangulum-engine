@@ -95,6 +95,9 @@ name and runner leases and check the recorded transition before reporting a
 stale generation. Ordinary operations hold shared catalog leases.
 
 [Workspace comparisons](../src/storage/diff.blood) use NUL-delimited Git name status.
+Git and copy helpers inherit shared catalog and endpoint leases. Close without
+unlocking so CLI loss keeps both GC modes and conflicting writes blocked until
+the last helper exits. GC can then reclaim abandoned export stages.
 Explicit export stages workspace copies with short prefixes, then publishes
 a binary-capable patch outside state without replacing an existing file.
 
