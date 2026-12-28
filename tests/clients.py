@@ -1668,16 +1668,25 @@ class Sharing(ClientCase):
             output = Path(result["env"]["SANGULUM_OUTPUT_DIR"]) / "program"
             self.assertEqual(hashlib.sha256(output.read_bytes()).hexdigest(), result["work"]["artifact_sha256"])
 
-    def test_damaged_entries_cannot_be_evicted_as_misses(self):
+    INVALID_METADATA_CASES = ("missing_record", "record_link", "record_fifo", "metadata")
+
+    def test_damaged_programs_cannot_be_evicted_as_misses(self):
+        self.check_damaged_entries(("missing_program", "directory", "fifo", "digest"))
+
+    def test_cache_aliases_cannot_be_evicted_as_misses(self):
+        self.check_damaged_entries(("dangling", "link", "entry_link", "hardlink"))
+
+    def test_damaged_records_cannot_be_evicted_as_misses(self):
+        self.check_damaged_entries(self.INVALID_METADATA_CASES)
+
+    def check_damaged_entries(self, damages):
         seed = self.call(*self.recipe("seed"))["work"]
         original = self.home / "v1/work/cache" / seed["key"]
         outside = self.root / "outside"
         shutil.copytree(original, outside)
         payload = (outside / "program").read_bytes()
         self.env["SANGULUM_CACHE_BYTES"] = "1"
-        invalid_metadata = ("missing_record", "record_link", "record_fifo", "metadata")
-        for damage in ("missing_program", "directory", "fifo", "dangling", "link", "entry_link", "hardlink",
-                       "digest", *invalid_metadata):
+        for damage in damages:
             with self.subTest(damage=damage):
                 home = self.root / damage
                 self.env["SANGULUM_HOME"] = str(home)
@@ -1688,7 +1697,7 @@ class Sharing(ClientCase):
                     entry.symlink_to(outside, target_is_directory=True)
                 else:
                     shutil.copytree(original, entry)
-                    if damage in invalid_metadata:
+                    if damage in self.INVALID_METADATA_CASES:
                         path = entry / "record"
                     else:
                         path = entry / "program"
@@ -1709,7 +1718,7 @@ class Sharing(ClientCase):
                         path.write_bytes(bytes([payload[0] ^ 1]) + payload[1:])
                         path.chmod(0o500)
                 result = self.call(*self.recipe("detect"))["work"]
-                reason = "invalid_metadata" if damage in invalid_metadata else "corrupt_artifact"
+                reason = "invalid_metadata" if damage in self.INVALID_METADATA_CASES else "corrupt_artifact"
                 self.assertEqual((result["status"], result["reason"]), ("mismatch", reason))
                 self.assertTrue(result["executed"])
                 self.assertEqual(result["cache_bytes"], 0)
