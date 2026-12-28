@@ -14,12 +14,13 @@ def report(label: str, ready: bool, *, optional: bool = False) -> bool:
 
 def main() -> int:
     ok = True
-    for tool in ("git", "just", "husky", "project-check"):
+    for tool in ("git", "just", "husky", "project-check", "blood", "clang"):
         ok &= report(tool, shutil.which(tool) is not None)
     for name in (
         ".project-scaffold",
         ".project-checks.json",
         "devenv.nix",
+        "package.blood",
         "secretspec.toml",
     ):
         ok &= report(name, Path(name).is_file())

@@ -1,0 +1,152 @@
+namespace sanguis
+
+@derive(std.Json)
+priv struct Entry {
+    name: str,
+    id: str,
+    kind: str,
+    parent_id: str,
+    source_id: str,
+    source_run_id: str,
+    replay_of: str,
+    workspace_path: str,
+    run_ids: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct Query {
+    schema_version: u64 = 1,
+    operation: str,
+    ok: bool = true,
+    objects: Vec<Entry> = [],
+    candidates: Vec<str> = [],
+    collected: Vec<str> = [],
+    dry_run: bool = false,
+    left: str = "",
+    right: str = "",
+    changes: Vec<Change> = [],
+    patch_path: str = "",
+}
+
+priv fn catalog(home: str) -> Vec<Entry> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list("$home/names")? {
+        if valid_name(entry.name) {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    let objects: Vec<Entry> = []
+    for name in names {
+        let item = load(home, name)?
+        objects.push(Entry {
+            name: name.clone(), id: item.id.clone(), kind: item.kind.clone(), parent_id: item.parent_id.clone(),
+            source_id: item.source_id.clone(), source_run_id: item.source_run_id.clone(),
+            replay_of: item.replay_of.clone(), workspace_path: item.workspace_path.clone(), run_ids: item.run_ids.clone(),
+        })
+    }
+    objects
+}
+
+priv fn parent_name(home: str, id: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    for item in catalog(home)? {
+        if item.kind == "base" && item.id == id {
+            return item.name.clone()
+        }
+    }
+    fail problem("no_parent", "no retained parent base; use two explicit endpoints for diff or export")
+}
+
+priv fn collect(home: str, req: Request, mut result: Query)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let objects = catalog(home)?
+    let keep: Set<str> = Set.new()
+    let retiring = ""
+    for item in objects {
+        if item.name == req.expire {
+            if item.kind != "base" {
+                fail problem("not_base", "use drop to retire a branch")
+            }
+            retiring = item.id.clone()
+            continue
+        }
+        let _ = keep.insert(item.parent_id.clone())
+        let _ = keep.insert(item.replay_of.clone())
+        let _ = keep.insert(item.source_run_id.clone())
+        for id in item.run_ids {
+            let _ = keep.insert(id.clone())
+        }
+    }
+    if !req.expire.is_empty() {
+        if retiring.is_empty() {
+            fail problem("not_found", "unknown base: ${req.expire}")
+        }
+        if keep.contains(retiring) {
+            fail problem("referenced", "base ${req.expire} still has descendants")
+        }
+        result.candidates.push(retiring.clone())
+    }
+    let garbage: Vec<str> = []
+    for dir in ["inputs", "exports"] {
+        for entry in std.sys.Fs.list("$home/$dir")? {
+            if valid_id(entry.name) && !keep.contains(entry.name) {
+                result.candidates.push(entry.name.clone())
+                garbage.push("$home/$dir/${entry.name}")
+            }
+        }
+    }
+    result.candidates.sort()
+    result.dry_run = !req.collect
+    if !req.collect {
+        return
+    }
+    if !retiring.is_empty() {
+        let .Some(lock) = std.sys.Fs.try_lock_path("$home/locks/${req.expire}")? else {
+            fail problem("busy", "active operation on ${req.expire}")
+        }
+        defer std.sys.Fs.Lock.release(move lock)
+        retire(home, load(home, req.expire)?)?
+    }
+    for path in garbage {
+        remove_object(path)?
+    }
+    result.collected = result.candidates.clone()
+}
+
+priv fn query(home: str, req: Request) -> Query
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { Problem, std.sys.IoError } {
+    let result = Query { operation: req.operation.clone() }
+    if req.operation == "list" {
+        result.objects = catalog(home)?
+    } else if req.operation == "gc" {
+        collect(home, req, mut result)?
+    } else {
+        compare(home, req, mut result)?
+    }
+    result
+}
+
+priv fn describe(result: Query) -> str {
+    let lines: Vec<str> = []
+    if result.operation == "gc" {
+        let action = if result.dry_run { "would collect" } else { "collected" }
+        lines.push("$action ${result.candidates.len()} object(s)")
+        for id in result.candidates {
+            lines.push(id.clone())
+        }
+    } else if result.operation == "list" {
+        for item in result.objects {
+            lines.push("${item.kind} ${item.name} (${item.id}): ${item.workspace_path}")
+        }
+    } else {
+        lines.push("${result.left} -> ${result.right}: ${result.changes.len()} change(s)")
+        for change in result.changes {
+            lines.push("${change.status} ${change.path}")
+        }
+        if !result.patch_path.is_empty() {
+            lines.push("patch: ${result.patch_path}")
+        }
+    }
+    std.text.join(lines, "\n")
+}

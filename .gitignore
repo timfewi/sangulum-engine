@@ -1,5 +1,6 @@
 .devenv/
 .direnv/
+/build/
 /.env
 /secrets.enc.yaml
 /.tabula/state.json

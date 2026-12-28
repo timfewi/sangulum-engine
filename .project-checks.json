@@ -4,7 +4,15 @@
     {
       "name": "format",
       "argv": ["just", "fmt-check"],
-      "requires": ["just", "python3", "rg", "nixfmt", "shfmt", "biome"],
+      "requires": [
+        "just",
+        "python3",
+        "rg",
+        "nixfmt",
+        "shfmt",
+        "biome",
+        "editorconfig-checker"
+      ],
       "timeout_seconds": 120,
       "profiles": ["fast", "full"]
     },
@@ -23,12 +31,69 @@
       "profiles": ["fast", "full"]
     },
     {
+      "name": "blood-check",
+      "argv": ["blood", "--frozen", "check"],
+      "requires": ["blood"],
+      "timeout_seconds": 120,
+      "profiles": ["fast", "full"]
+    },
+    {
+      "name": "blood-lint",
+      "argv": ["blood", "--frozen", "lint"],
+      "requires": ["blood"],
+      "timeout_seconds": 120,
+      "profiles": ["fast", "full"]
+    },
+    {
+      "name": "test",
+      "argv": ["just", "test"],
+      "requires": ["just", "blood", "clang"],
+      "timeout_seconds": 120,
+      "profiles": ["fast", "full"]
+    },
+    {
+      "name": "build",
+      "argv": ["just", "build"],
+      "requires": ["just", "blood", "clang", "mkdir", "mktemp", "mv", "rm"],
+      "timeout_seconds": 300,
+      "profiles": ["full"]
+    },
+    {
+      "name": "test-clients",
+      "argv": ["just", "test-clients"],
+      "requires": [
+        "just",
+        "python3",
+        "git",
+        "blood",
+        "clang",
+        "tar",
+        "cp",
+        "chmod",
+        "sha256sum",
+        "sh",
+        "find"
+      ],
+      "timeout_seconds": 90,
+      "profiles": ["full"]
+    },
+    {
       "name": "flake-check",
-      "argv": ["nix", "flake", "check", "--no-write-lock-file", "."],
+      "argv": [
+        "nix",
+        "flake",
+        "check",
+        "--all-systems",
+        "--no-write-lock-file",
+        "--option",
+        "warn-dirty",
+        "false",
+        "."
+      ],
       "requires": ["nix"],
       "timeout_seconds": 900,
       "profiles": ["full"]
     }
   ],
-  "watch_ignore": [".devenv", ".direnv", "result", "result-*"]
+  "watch_ignore": [".devenv", ".direnv", "build", "result", "result-*"]
 }

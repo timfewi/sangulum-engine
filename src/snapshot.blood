@@ -1,0 +1,187 @@
+namespace sanguis
+
+priv fn tool(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let output = std.sys.Process.run_status(cmd)?
+    if status(output.status) != 0 {
+        fail problem("tool", "${cmd.program}: ${output.stderr.trim()}")
+    }
+    output.stdout.trim()
+}
+
+priv fn permissions(path: str, mode: str) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let cmd = std.sys.command("chmod")
+    cmd.args = ["-R", mode.clone(), "--", path.clone()]
+    let _ = tool(cmd)?
+}
+
+priv fn remove_object(root: str) needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    if std.sys.Fs.exists(root)? {
+        require_dir(root)?
+        let cmd = std.sys.command("find")
+        cmd.args = ["-P", root.clone(), "-type", "d", "-exec", "chmod", "u+rwx", "--", "{}", "+"]
+        let _ = tool(cmd)?
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+priv fn require_roots(root: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    require_dir("$root/logs")?
+    require_dir("$root/data")?
+    require_dir("$root/data/workspace")?
+    paths("$root/data").for_each { _, path =>
+        require_dir(path)?
+    }
+}
+
+priv fn validate_tree(root: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let dirs: Vec<str> = [root.clone()]
+    while !dirs.is_empty() {
+        let dir = dirs.pop() ?? ""
+        let listing = std.sys.Fs.list_lossless(dir)?
+        if !listing.invalid.is_empty() {
+            fail problem("unsafe_path", "non-UTF-8 filename in $dir")
+        }
+        for item in listing.entries {
+            let path = "$dir/${item.name}"
+            let info = std.sys.Fs.lstat(path)?
+            match info.kind {
+                .Dir => dirs.push(path),
+                .File => {
+                    if info.nlink > 1 {
+                        fail problem("unsafe_path", "hard-linked file in prepared state: $path")
+                    }
+                },
+                .Symlink => {
+                    let target = std.sys.Fs.read_link(path)?
+                    if target.starts_with("/") || !std.sys.Fs.resolve(path)?.starts_with("$root/") {
+                        fail problem("unsafe_path", "absolute or escaping symlink: $path")
+                    }
+                },
+                .Other => fail problem("unsafe_path", "special file in prepared state: $path"),
+            }
+        }
+    }
+}
+
+priv fn digest(path: str) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let cmd = std.sys.command("sha256sum")
+    cmd.args = ["--zero", "--", path.clone()]
+    let line = tool(cmd)?
+    if line.len() < 64 {
+        fail problem("tool", "sha256sum returned no digest for $path")
+    }
+    line[0..64].clone()
+}
+
+priv fn git_command(cwd: str) -> std.sys.Command needs { std.sys.Env } {
+    let git = std.sys.command("git")
+    git.cwd = cwd.clone()
+    let env = environment(Map.new(), cwd)
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_NO_LAZY_FETCH=1")
+    env.push("GIT_ALLOW_PROTOCOL=")
+    env.push("GIT_NO_REPLACE_OBJECTS=1")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    git.env = .Some(env)
+    git
+}
+
+priv fn import_commit(req: Request, root: str, mut report: Report)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let git = git_command(std.sys.Fs.resolve(req.source)?)
+    git.args = ["rev-parse", "--verify", "--end-of-options", "${req.rev}^{commit}"]
+    report.revision = tool(git)?
+    let archive = "$root/commit.tar"
+    git.args = ["archive", "--format=tar", "--output=$archive", report.revision.clone()]
+    let _ = tool(git)?
+    report.archive_sha256 = digest(archive)?
+    let tar = std.sys.command("tar")
+    tar.env = .Some(environment(Map.new(), root))
+    tar.cwd = root.clone()
+    tar.args = ["--extract", "--force-local", "--no-same-owner", "--file", archive.clone(), "--directory", "$root/data/workspace"]
+    let _ = tool(tar)?
+    std.sys.Fs.remove(archive)?
+    validate_tree("$root/data/workspace")?
+}
+
+priv fn copy_tree(from: str, to: str, force_full: bool) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let cmd = std.sys.command("cp")
+    if !force_full {
+        cmd.args = ["-a", "--no-preserve=links", "--reflink=always", "--", from.clone(), to.clone()]
+        if status(std.sys.Process.run_status(cmd)?.status) == 0 {
+            return "reflink"
+        }
+        remove_object(to)?
+    }
+    cmd.args = ["-a", "--no-preserve=links", "--reflink=never", "--", from.clone(), to.clone()]
+    let _ = tool(cmd)?
+    "full"
+}
+
+priv fn create(home: str, id: str, req: Request) -> Report
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random }
+    fails { Problem, std.sys.IoError } {
+    let root = object_path(home, req.name, id)
+    let data = "$root/data"
+    std.sys.Fs.create_dir_mode(root, 448)?
+    std.sys.Fs.create_dir_mode("$root/logs", 448)?
+    let report = Report {
+        name: req.name.clone(), id: id.clone(), kind: "base", operation: req.operation.clone(),
+        revision: "", workspace_path: "$data/workspace", copy_mode: "import", env: paths(data),
+    }
+    if req.operation == "replay" {
+        replay(home, req.base, data, mut report)?
+        return report
+    }
+    if req.operation == "fork" || req.operation == "checkpoint" {
+        let lock = read_lock(home, req.base)?
+        defer std.sys.Fs.Lock.release(move lock)
+        let parent = load(home, req.base)?
+        let source = object_path(home, parent.name, parent.id)
+        require_roots(source)?
+        report.revision = parent.revision.clone()
+        report.archive_sha256 = parent.archive_sha256.clone()
+        if req.operation == "checkpoint" {
+            if parent.kind != "branch" {
+                fail problem("not_branch", "checkpoint requires a writable branch")
+            }
+            wait_runner(home, parent.name)?
+            report.parent_id = parent.parent_id.clone()
+            report.source_id = parent.id.clone()
+            if parent.run is .Some(run) {
+                report.source_run_id = run.run_id.clone()
+            }
+            validate_tree("$source/data")?
+            report.copy_mode = copy_tree("$source/data", data, false)?
+            permissions(data, "a-w")?
+            return report
+        }
+        if parent.kind != "base" {
+            fail problem("not_base", "fork requires a prepared base")
+        }
+        report.kind = "branch"
+        report.parent_id = parent.id.clone()
+        report.copy_mode = copy_tree("$source/data", data, req.copy == "full")?
+        permissions(data, "u+rwX")?
+        return report
+    }
+    std.sys.Fs.create_dir_mode(data, 448)?
+    std.sys.Fs.create_dir_mode(report.workspace_path, 448)?
+    report.env.for_each { _, path =>
+        std.sys.Fs.create_dir_mode(path, 448)?
+    }
+    import_commit(req, root, mut report)?
+    if !req.argv.is_empty() {
+        execute(home, mut report, req.argv)?
+        if !report.ok {
+            report.state = "failed"
+            return report
+        }
+    }
+    require_roots(root)?
+    validate_tree(data)?
+    permissions(data, "a-w")?
+    report
+}

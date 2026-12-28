@@ -1,0 +1,77 @@
+namespace sanguis
+
+priv fn hash_file(path: str, info: std.sys.Stat, mut hash: std.crypto.Sha256, mut buffer: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)? != info {
+        fail problem("evidence", "file changed before reading: $path")
+    }
+    let total: u64 = 0
+    loop {
+        buffer.clear()
+        let count = std.sys.Fs.read_some(fd, mut buffer)?
+        if count == 0 {
+            break
+        }
+        total += count
+        hash.update(buffer.view_of())
+    }
+    if total != info.len || std.sys.Fs.stat_fd(fd)? != info {
+        fail problem("evidence", "file changed while reading: $path")
+    }
+}
+
+priv fn tree_digest(root: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    require_dir(root)?
+    let hash = std.crypto.Sha256.new()
+    hash.update("sanguis-tree-v1\0")
+    let buffer = std.bytes.Bytes.with_capacity(65536)
+    let pending: Vec<str> = [""]
+    while !pending.is_empty() {
+        let relative = pending.pop() ?? ""
+        let path = std.path.join(root, relative)
+        let info = std.sys.Fs.lstat(path)?
+        hash.update("${relative.len()}:$relative${info.mode}:")
+        match info.kind {
+            .Dir => {
+                hash.update("0:")
+                let listing = std.sys.Fs.list_lossless(path)?
+                if !listing.invalid.is_empty() {
+                    fail problem("evidence", "non-UTF-8 filename in $path")
+                }
+                let names: Vec<str> = []
+                for entry in listing.entries {
+                    names.push(entry.name.clone())
+                }
+                names.sort()
+                for i in 0..names.len() {
+                    pending.push(std.path.join(relative, names[names.len() - 1 - i]))
+                }
+            },
+            .File => {
+                hash.update("${info.len}:")
+                hash_file(path, info, mut hash, mut buffer)?
+            },
+            .Symlink => {
+                let target = std.sys.Fs.read_link(path)?
+                hash.update("${target.len()}:$target")
+            },
+            .Other => fail problem("evidence", "unsupported file type: $path"),
+        }
+    }
+    let result = ""
+    std.enc.push_hex(mut result, hash.finish(), 32)
+    result
+}
+
+priv fn record_evidence(data: str, mut run: Run) needs { std.sys.Fs } {
+    try {
+        require_dir(data)?
+        run.workspace_sha256 = tree_digest("$data/workspace")?
+        run.output_sha256 = tree_digest("$data/output")?
+    } catch {
+        Problem { message, .. } => run.evidence_error = message,
+        std.sys.IoError { path, kind } => run.evidence_error = "$path: ${std.text.show(kind)}",
+    }
+}

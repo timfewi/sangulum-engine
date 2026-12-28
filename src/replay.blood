@@ -1,0 +1,77 @@
+namespace sanguis
+
+@derive(std.Json)
+priv struct Capture {
+    run: Run,
+    source_id: str,
+    parent_id: str,
+    revision: str,
+    archive_sha256: str,
+    data: str,
+}
+
+priv fn has_evidence(run: Run) -> bool {
+    run.changes_error.is_empty() && run.evidence_error.is_empty()
+        && run.workspace_sha256.len() == 64 && run.output_sha256.len() == 64
+        && run.stdout_sha256.len() == 64 && run.stderr_sha256.len() == 64
+}
+
+priv fn outcome(expected: Run, actual: Run) -> str {
+    if actual.launch_failed {
+        return "missing_environment"
+    }
+    if !has_evidence(expected) || !has_evidence(actual) {
+        return "insufficient_evidence"
+    }
+    if expected.launch_failed || expected.exit_code != actual.exit_code
+        || expected.stdout_sha256 != actual.stdout_sha256 || expected.stderr_sha256 != actual.stderr_sha256
+        || expected.workspace_sha256 != actual.workspace_sha256 || expected.output_sha256 != actual.output_sha256
+        || expected.changes != actual.changes {
+        return "changed_outcome"
+    }
+    if actual.result == "failed" { "reproduced_failure" } else { "reproduced_success" }
+}
+
+priv fn relocate(arg: str, original: str, fresh: str) -> str {
+    if arg == original || arg.starts_with("$original/") {
+        return "$fresh${arg[original.len()..arg.len()]}"
+    }
+    arg.clone()
+}
+
+priv fn replay(home: str, id: str, data: str, mut report: Report)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random }
+    fails { Problem, std.sys.IoError } {
+    let input = "$home/inputs/$id"
+    if !std.sys.Fs.exists("$input/record")? {
+        fail problem("input_unavailable", "no complete input for run $id; check the ID and retention")
+    }
+    require_dir(input)?
+    require_dir("$input/data")?
+    let text = read_text("$input/record")?
+    let record = std.json.decode<Capture>(text) catch {
+        std.json.Bad { .. } => fail problem("invalid_state", "unreadable recipe for run $id"),
+    }
+    if record.run.run_id != id || record.run.input_id != id || record.run.argv.is_empty()
+        || record.run.exit_code.is_none() || !valid_id(record.parent_id) || !valid_id(record.source_id)
+        || !record.data.starts_with("$home/objects/") || !record.data.ends_with(".${record.source_id}/data") {
+        fail problem("invalid_state", "inconsistent recipe for run $id")
+    }
+    let _ = parent_name(home, record.parent_id)?
+    report.kind = "branch"
+    report.parent_id = record.parent_id.clone()
+    report.source_id = record.source_id.clone()
+    report.replay_of = id.clone()
+    report.revision = record.revision.clone()
+    report.archive_sha256 = record.archive_sha256.clone()
+    report.copy_mode = copy_tree("$input/data", data, false)?
+    require_roots(object_path(home, report.name, report.id))?
+    let argv: Vec<str> = []
+    for arg in record.run.argv {
+        argv.push(relocate(arg, record.data, data))
+    }
+    execute(home, mut report, argv)?
+    if report.run is .Some(actual) {
+        report.replay_status = outcome(record.run, actual)
+    }
+}

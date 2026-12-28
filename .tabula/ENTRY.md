@@ -1,18 +1,83 @@
 # Sanguis Engine
 
-The [README](../README.md) describes the planned local execution engine,
-private workspaces, and later VM backends. The current checkout contains
-development tooling and [Blood guidance](../.agents/skills/blood/SKILL.md).
-The vendored examples are not part of an engine implementation.
+The [README](../README.md) covers setup, directory forks and replay. Only trusted
+workloads belong in this backend. There is no VM or process isolation.
+The vendored [Blood guidance](../.agents/skills/blood/SKILL.md)
+and examples are upstream references, not project sources or tests.
+
+## CLI and toolchain
+
+The [manifest](../package.blood) restricts sources to `src` and enables local
+filesystem, environment, standard I/O, clock, random and process services.
+The runner uses `std.os.Libc` for polling its parent pipe. The
+[entry point](../src/main.blood) splits options from literal argv and renders
+one response. The [contract](../src/contract.blood) defines name validation,
+requests and [JSON v1](../docs/cli-v1.md). [CLI tests](../src/main_tests.blood)
+exercise help, version and usage errors with captured output.
+
+[devenv](../devenv.nix) selects a SHA-256-pinned Linux release and keeps its
+`std-store` beside the compiler. Patch the executables only, leaving the
+precompiled runtime intact. `BLOOD_CC` selects Clang from the
+[locked inputs](../devenv.lock). For upgrades, change both archive hashes,
+the compiler version and the manifest's `toolchain` together. Refresh the
+[package lock](../package.lock) with `blood pkg lock` after dependency changes.
+
+## Directory backend
+
+[Storage](../src/storage.blood) uses one writer lock per name and shared
+locks for snapshot and comparison sources. Private data
+starts at its final absolute path so setup never sees a temporary path that
+will be renamed. Only an atomic name manifest makes an object visible.
+Pending markers cover creation and drop. Recovery skips live locks, preserves
+published names and removes unpublished objects. This handles interrupted
+processes, not hardware failures.
+
+[Snapshots](../src/snapshot.blood) record a resolved Git commit and the
+SHA-256 of its Git archive, validate links and seal the resulting data
+read-only. Export attributes apply and gitlinks omit contents. GNU cp
+tries `--reflink=always` or copies with `--reflink=never` into fresh storage.
+Only the fork becomes writable. The [runner](../src/runner.blood) copies
+branch inputs before launch, redirects declared paths and records logs and
+results. A short-lived supervisor holds a second lease and watches a pipe
+from the CLI so even an abrupt client exit cancels the command group.
+
+## Checkpoints and replay
+
+Checkpoint bases record the preceding base and the source branch's ID and
+latest run. [Replay](../src/replay.blood) copies captured data into a fresh
+branch and relocates only leading data-directory prefixes of path operands.
+[Evidence](../src/evidence.blood) streams deterministic SHA-256 digests of
+the workspace and declared output tree after the command timer stops.
+Replay requires matching tree hashes, exit status, log hashes and changed
+paths. Missing evidence, including older captures without tree digests,
+cannot establish reproduction. The original host environment is not stored.
+The [catalog](../src/catalog.blood) lists named objects and computes GC
+retention under an exclusive catalog lease. Only explicit collection can
+expire an unreferenced base. Ordinary operations hold shared catalog leases.
+
+[Workspace comparisons](../src/diff.blood) use NUL-delimited Git name status.
+Explicit export stages workspace copies with short prefixes, then publishes
+a binary-capable patch outside state without replacing an existing file.
+
+[External clients](../tests/clients.py) clone the local HEAD into temporary
+storage and use the public [fixture](../fixtures/hello/package.blood) and its
+[entry point](../fixtures/hello/src/main.blood) as explicit setup inputs.
+Two concurrent edits must produce different binaries without changing the
+base or source. The tests also exercise cancellation, busy names, failed
+commands, symlinks, traversal, nested lineage, archive attributes, patch
+application to a disposable copy, replayed Blood builds, GC retention,
+artifact bytes, permissions, symlink targets and literal argument handling.
 
 ## Source entrypoints
 
 - [Agent instructions](../AGENTS.md): working rules.
-- [Toolchain](../devenv.nix) declares development packages.
 - [Doctor](../.project-doctor.py): setup and prerequisite checks.
-- [Pre-commit](../.husky/pre-commit) runs the fast [checks](../.project-checks.json).
-- [Formatter](../.project-format.py): excludes vendored Blood files from [Biome](../biome.json).
-- [Recipes](../Justfile): `just verify` includes fast checks. Application recipes are placeholders.
+- [Pre-commit](../.husky/pre-commit) runs the fast [checks](../.project-checks.json): formatting, Nix analysis, Blood check, lint and tests.
+- [Formatter](../.project-format.py): excludes the vendored skill and runs [Biome](../biome.json) on supported text formats.
+- [EditorConfig](../.editorconfig): four-space indentation for `.blood` files via `editorconfig-checker` because Blood 0.0.25 lacks `blood fmt`.
+- [Recipes](../Justfile): start, test and build pass arguments to Blood with `--frozen`. Builds publish by rename so concurrent clients see complete binaries. `just verify` adds the release build, client tests and flake check.
+- [Flake](../flake.nix): evaluate both Linux formatters, suppressing only the dirty-tree notice during local verification. Blood builds target the current host.
+- [Build output](../.gitignore): the shell adds the ignored `build/` directory to `PATH` for the compiled `sanguis` binary.
 
 ## Local table
 

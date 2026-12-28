@@ -1,0 +1,200 @@
+namespace sanguis
+
+@derive(std.Json)
+priv struct Problem {
+    code: str,
+    message: str,
+}
+
+priv fn problem(code: str, message: str) -> Problem {
+    Problem { code: code.clone(), message: message.clone() }
+}
+
+@derive(std.Json)
+priv struct Failure {
+    schema_version: u64 = 1,
+    operation: str,
+    ok: bool = false,
+    error: Problem,
+}
+
+@derive(Copy, std.Json)
+priv struct Capabilities {
+    filesystem_snapshot: bool = true,
+    memory_snapshot: bool = false,
+    process_resume: bool = false,
+    hardware_isolation: bool = false,
+}
+
+@derive(Eq, std.Json)
+priv struct Change {
+    status: str,
+    path: str,
+}
+
+@derive(std.Json)
+priv struct Run {
+    run_id: str,
+    argv: Vec<str>,
+    result: str = "interrupted",
+    summary: str = "",
+    exit_code: Option<u8> = .None,
+    started_at_ns: i64,
+    finished_at_ns: i64 = 0,
+    duration_ns: u64 = 0,
+    stdout_path: str,
+    stderr_path: str,
+    changes: Vec<Change> = [],
+    stdout_sha256: str = "",
+    stderr_sha256: str = "",
+    workspace_sha256: str = "",
+    output_sha256: str = "",
+    evidence_error: str = "",
+    launch_failed: bool = false,
+    input_id: str = "",
+    changes_error: str = "",
+}
+
+@derive(std.Json)
+priv struct Report {
+    schema_version: u64 = 1,
+    operation: str,
+    ok: bool = true,
+    name: str,
+    id: str,
+    kind: str,
+    state: str = "ready",
+    parent_id: str = "",
+    revision: str,
+    source_mode: str = "git_archive",
+    source_limits: Vec<str> = ["export-ignore", "export-subst", "no submodule contents"],
+    archive_sha256: str = "",
+    source_id: str = "",
+    source_run_id: str = "",
+    replay_of: str = "",
+    replay_status: str = "",
+    workspace_path: str,
+    copy_mode: str,
+    env: Map<str, str>,
+    run_ids: Vec<str> = [],
+    runs: Vec<Run> = [],
+    run: Option<Run> = .None,
+    duration_ns: u64 = 0,
+    capabilities: Capabilities = Capabilities {},
+    backend: str = "directory",
+    unmanaged_paths: Vec<str> = ["HOME", "PATH", "undeclared host paths"],
+}
+
+priv struct Request {
+    operation: str,
+    name: str = "",
+    base: str = "",
+    source: str = "",
+    rev: str = "",
+    copy: str = "",
+    output: str = "",
+    collect: bool = false,
+    expire: str = "",
+    argv: Vec<str>,
+}
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+            continue
+        }
+        if i == 0 || (c != '-' && c != '_' && c != '.') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Request fails { Problem } {
+    let op = options.get_cloned(0) ?? ""
+    let verbs: Vec<str> = ["prepare", "fork", "exec", "inspect", "drop", "checkpoint", "list", "replay", "gc", "diff", "export"]
+    if !verbs.contains(op) {
+        fail problem("usage", "unknown operation '$op'; see sanguis --help")
+    }
+    if separated && (argv.is_empty() || (op != "exec" && op != "prepare")) {
+        fail problem("usage", "unexpected or empty command")
+    }
+    if op == "exec" && !separated {
+        fail problem("usage", "exec requires -- COMMAND [ARG...]")
+    }
+    let req = Request { operation: op.clone(), argv: move argv }
+    if op == "list" {
+        if options.len() != 1 {
+            fail problem("usage", "list takes no operands")
+        }
+        return req
+    }
+    if op == "gc" {
+        let mode = options.get_cloned(1) ?? ""
+        if mode != "--collect" && mode != "--dry-run" {
+            fail problem("usage", "gc requires --dry-run or --collect")
+        }
+        req.collect = mode == "--collect"
+        if options.len() == 4 && options[2] == "--expire" && valid_name(options[3]) {
+            req.expire = options[3].clone()
+        } else if options.len() != 2 {
+            fail problem("usage", "expected gc MODE [--expire BASE]")
+        }
+        return req
+    }
+    let i: u64 = 1
+    if op != "prepare" {
+        let name = options.get_cloned(i) ?? ""
+        if !valid_name(name) {
+            fail problem("usage", "invalid or missing name")
+        }
+        if op == "replay" && !valid_id(name) {
+            fail problem("usage", "replay requires a run UUID")
+        }
+        if op == "fork" || op == "checkpoint" || op == "replay" {
+            req.base = name
+        } else if (op == "diff" || op == "export") && options.len() > 2 && valid_name(options[2]) {
+            req.base = name
+            req.name = options[2].clone()
+            i += 1
+        } else {
+            req.name = name
+        }
+        i += 1
+    }
+    while i < options.len() {
+        let flag = options[i]
+        let value = options.get_cloned(i + 1) ?? ""
+        if value.is_empty() || value.starts_with("--") {
+            fail problem("usage", "unexpected or incomplete option '$flag'")
+        }
+        if flag == "--name" && req.name.is_empty() {
+            req.name = value
+        } else if op == "prepare" && flag == "--rev" && req.rev.is_empty() {
+            req.rev = value
+        } else if op == "prepare" && flag == "--source" && req.source.is_empty() {
+            req.source = value
+        } else if op == "fork" && flag == "--copy" && req.copy.is_empty() && (value == "auto" || value == "full") {
+            req.copy = value
+        } else if op == "export" && flag == "--output" && req.output.is_empty() {
+            req.output = value
+        } else {
+            fail problem("usage", "invalid or repeated option '$flag'")
+        }
+        i += 2
+    }
+    if !valid_name(req.name) || req.name == req.base {
+        fail problem("usage", "invalid or missing destination name")
+    }
+    if op == "prepare" && (req.source.is_empty() || req.rev.is_empty()) {
+        fail problem("usage", "prepare requires --source DIR --rev REV --name BASE")
+    }
+    if op == "export" && req.output.is_empty() {
+        fail problem("usage", "export requires --output FILE")
+    }
+    req
+}

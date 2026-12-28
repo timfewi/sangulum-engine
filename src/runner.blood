@@ -1,0 +1,139 @@
+namespace sanguis
+
+priv fn paths(data: str) -> Map<str, str> {
+    let env: Map<str, str> = Map.new()
+    let _ = env.insert("BLOOD_DB", "$data/db")
+    let _ = env.insert("BLOOD_CACHE_DIR", "$data/cache")
+    let _ = env.insert("BLOOD_PKG_CACHE", "$data/packages")
+    let _ = env.insert("XDG_CACHE_HOME", "$data/xdg")
+    let _ = env.insert("TMPDIR", "$data/tmp")
+    let _ = env.insert("SANGUIS_OUTPUT_DIR", "$data/output")
+    env
+}
+
+priv fn environment(env: Map<str, str>, cwd: str) -> Vec<str> needs { std.sys.Env } {
+    let vars: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if !env.contains(key) && key != "PWD" && key != "TMP" && key != "TEMP"
+            && key != "TAR_OPTIONS" && !key.starts_with("GIT_") {
+            vars.push("$key=$value")
+        }
+    }
+    env.for_each { key, value =>
+        vars.push("$key=$value")
+    }
+    vars.push("PWD=$cwd")
+    vars
+}
+
+priv fn status(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code(code) => code,
+        .Signal(number) => 128 + number,
+        .Unknown => 1,
+    }
+}
+
+priv fn supervise(home: str, args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    let lease = std.sys.Fs.lock_path("$home/runners/${args[1]}")?
+    defer std.sys.Fs.Lock.release(move lease)
+    if std.os.term_poll(0, 0, 0) != 0 {
+        return 130
+    }
+    let cmd = std.sys.command(args[4])
+    cmd.args = args.slice(5, args.len())
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    }) catch {
+        error => {
+            let root = object_path(home, args[1], args[2])
+            std.sys.Fs.write_atomic("$root/logs/${args[3]}.launch", std.text.show(error.kind))?
+            fail error
+        },
+    }
+    defer std.sys.IoChild.abort(move child)
+    loop {
+        if child.wait_within(20_000_000)? is .Some(exit) {
+            return status(exit)
+        }
+        if std.os.term_poll(0, 0, 0) != 0 {
+            return 130
+        }
+    }
+}
+
+priv fn execute(home: str, mut report: Report, argv: Vec<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, Problem } {
+    let id = fresh_id()?
+    let root = object_path(home, report.name, report.id)
+    let logs = "$root/logs"
+    let input = "$home/inputs/$id"
+    if report.kind == "branch" {
+        validate_tree("$root/data")?
+        std.sys.Fs.create_dir_mode(input, 448)?
+        let _ = copy_tree("$root/data", "$input/data", false)?
+    }
+    let run = Run {
+        run_id: id.clone(), argv: argv.clone(), started_at_ns: std.time.wall_ns(),
+        stdout_path: "$logs/$id.out", stderr_path: "$logs/$id.err",
+    }
+    if report.kind == "branch" {
+        run.input_id = id.clone()
+    }
+    report.run_ids.push(id.clone())
+    report.runs.push(run.clone())
+    report.run = .Some(run.clone())
+    if report.operation == "exec" {
+        save(home, report)?
+    }
+    let cmd = std.sys.command("/proc/self/exe")
+    cmd.args = ["__supervise", report.name.clone(), report.id.clone(), id.clone()]
+    for arg in argv {
+        cmd.args.push(arg.clone())
+    }
+    cmd.cwd = report.workspace_path.clone()
+    cmd.env = .Some(environment(report.env, cmd.cwd))
+    let start = std.sys.Clock.now()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .File { path: run.stdout_path.clone() },
+        stderr: .File { path: run.stderr_path.clone() }, own_group: true, reset_sigpipe: true,
+    })?
+    let code = status(std.sys.IoChild.wait(move child)?)
+    run.duration_ns = std.sys.Clock.now() - start
+    run.finished_at_ns = std.time.wall_ns()
+    run.exit_code = .Some(code)
+    report.ok = code == 0
+    run.result = if report.ok { "success" } else { "failed" }
+    run.summary = "${run.result} (exit $code)"
+    if std.sys.Fs.exists("$logs/$id.launch")? {
+        run.launch_failed = true
+        let reason = read_text("$logs/$id.launch")?
+        run.summary = "cannot launch ${argv[0]}: $reason (exit $code)"
+    }
+    run.stdout_sha256 = digest(run.stdout_path)?
+    run.stderr_sha256 = digest(run.stderr_path)?
+    if report.kind == "branch" {
+        record_evidence("$root/data", mut run)
+        run.changes = changes(home, "$input/data/workspace", report.workspace_path) catch {
+            Problem { message, .. } => {
+                run.changes_error = message
+                []
+            },
+            std.sys.IoError { path, kind } => {
+                run.changes_error = "$path: ${std.text.show(kind)}"
+                []
+            },
+        }
+        let record = Capture {
+            run: run.clone(), source_id: report.id.clone(), parent_id: report.parent_id.clone(),
+            revision: report.revision.clone(), archive_sha256: report.archive_sha256.clone(),
+            data: "$root/data",
+        }
+        std.sys.Fs.write_atomic("$input/record", std.json.encode(record))?
+    }
+    let last = report.runs.len() - 1
+    report.runs[last] = run.clone()
+    report.run = .Some(run)
+}

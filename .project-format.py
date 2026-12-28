@@ -11,7 +11,7 @@ from pathlib import Path
 
 def commands(language: str, check: bool, files: list[str]) -> list[list[str]]:
     groups: dict[str, list[str]] = {
-        name: [] for name in ("nix", "shell", "just", "python", "biome")
+        name: [] for name in ("nix", "shell", "just", "python", "blood", "biome")
     }
     for name in files:
         path = Path(name)
@@ -29,6 +29,8 @@ def commands(language: str, check: bool, files: list[str]) -> list[list[str]]:
             group = "just"
         elif language == "python" and suffix in {".py", ".pyi"}:
             group = "python"
+        elif suffix == ".blood":
+            group = "blood"
         elif suffix in {
             ".js",
             ".jsx",
@@ -61,6 +63,7 @@ def commands(language: str, check: bool, files: list[str]) -> list[list[str]]:
         "nix": ["nixfmt", *(["--check"] if check else [])],
         "shell": ["shfmt", "-ln", "bash", "-i", "2", "-d" if check else "-w"],
         "python": ["ruff", "format", "--no-cache", *(["--check"] if check else [])],
+        "blood": ["editorconfig-checker", *([] if check else ["-fix"])],
         "biome": [
             *(["bun", "run", "biome"] if language == "web" else ["biome"]),
             "format",

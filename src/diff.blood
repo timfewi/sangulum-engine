@@ -1,0 +1,99 @@
+namespace sanguis
+
+priv fn git_diff(cwd: str, left: str, right: str, patch: bool) -> str
+    needs { std.sys.Process, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let git = git_command(cwd)
+    git.args = ["diff", "--no-index", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames"]
+    if patch {
+        git.args.push("--binary")
+        git.args.push("--no-prefix")
+        git.args.push("--output=$cwd/change.patch")
+    } else {
+        git.args.push("--name-status")
+        git.args.push("-z")
+    }
+    git.args.push("--")
+    git.args.push(left.clone())
+    git.args.push(right.clone())
+    let output = std.sys.Process.run_status(git)?
+    if status(output.status) > 1 || !output.stderr.is_empty() {
+        fail problem("diff", "git diff: ${output.stderr.trim()}")
+    }
+    output.stdout
+}
+
+priv fn changes(home: str, left: str, right: str) -> Vec<Change>
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    require_dir(left)?
+    require_dir(right)?
+    let fields = git_diff(home, left, right, false)?.split("\0")
+    if fields.len() % 2 != 1 || !fields[fields.len() - 1].is_empty() {
+        fail problem("diff", "incomplete path list returned by git diff")
+    }
+    let result: Vec<Change> = []
+    let before = "$left/"
+    let after = "$right/"
+    let index: u64 = 0
+    while index + 1 < fields.len() {
+        let path = fields[index + 1]
+        let offset = if path.starts_with(before) {
+            before.len()
+        } else if path.starts_with(after) {
+            after.len()
+        } else {
+            fail problem("diff", "unexpected path returned by git diff")
+        }
+        result.push(Change { status: fields[index].clone(), path: path[offset..path.len()].clone() })
+        index += 2
+    }
+    result
+}
+
+priv fn write_patch(home: str, left: Report, right: Report, output: str) -> str
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Problem, std.sys.IoError } {
+    let path = std.sys.Fs.resolve(output)?
+    let root = std.path.parent(home) ?? "/"
+    if path == root || path.starts_with("$root/") {
+        fail problem("unsafe_path", "export outside SANGUIS_HOME")
+    }
+    if std.sys.Fs.exists(output)? {
+        fail problem("exists", "refusing to overwrite $path")
+    }
+    let stage = "$home/exports/${fresh_id()?}"
+    std.sys.Fs.create_dir_mode(stage, 448)?
+    try {
+        let _ = copy_tree(left.workspace_path, "$stage/a", false)?
+        let _ = copy_tree(right.workspace_path, "$stage/b", false)?
+        let _ = git_diff(stage, "a", "b", true)?
+        let opts = std.sys.CopyOptions { overwrite: .FailIfExists }
+        let _ = std.sys.Fs.copy_file_with("$stage/change.patch", path, opts)?
+    } catch {
+        error => {
+            remove_object(stage)?
+            fail error
+        },
+    }
+    remove_object(stage)?
+    path
+}
+
+priv fn compare(home: str, req: Request, mut result: Query)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { Problem, std.sys.IoError } {
+    let right_lock = read_lock(home, req.name)?
+    defer std.sys.Fs.Lock.release(move right_lock)
+    let right = load(home, req.name)?
+    result.right = right.name.clone()
+    result.left = if req.base.is_empty() { parent_name(home, right.parent_id)? } else { req.base.clone() }
+    let left_lock = read_lock(home, result.left)?
+    defer std.sys.Fs.Lock.release(move left_lock)
+    let left = load(home, result.left)?
+    wait_runner(home, left.name)?
+    wait_runner(home, right.name)?
+    require_roots(object_path(home, left.name, left.id))?
+    require_roots(object_path(home, right.name, right.id))?
+    result.changes = changes(home, left.workspace_path, right.workspace_path)?
+    if req.operation == "export" {
+        result.patch_path = write_patch(home, left, right, req.output)?
+    }
+}

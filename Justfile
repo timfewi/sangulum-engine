@@ -35,20 +35,26 @@ tabula-view:
 
 # ── Development ───────────────────────────────────────────────────────────────
 
-# Configure this recipe with the project's actual start command.
+# Run the local CLI with arguments.
 [group('Development')]
 start *args:
-    @printf '%s\n' 'blocked: configure just start with the actual project command.' >&2; exit 2
+    @blood --frozen run -- "$@"
 
-# Configure this recipe with the project's actual test command.
+# Run Blood tests, optionally passing filters or --list.
 [group('Development')]
 test *args:
-    @printf '%s\n' 'blocked: configure just test with the actual project command.' >&2; exit 2
+    @blood --frozen test "$@"
 
-# Configure this recipe with the project's actual build command.
+# Compile the native CLI to build/sanguis.
 [group('Development')]
 build *args:
-    @printf '%s\n' 'blocked: configure just build with the actual project command.' >&2; exit 2
+    @mkdir -p build
+    @stage=$(mktemp -d build/.sanguis.XXXXXXXX); trap 'rm -rf -- "$stage"' EXIT; blood --frozen build -o "$stage/sanguis" "$@"; mv -Tf -- "$stage/sanguis" build/sanguis
+
+# Exercise the compiled CLI with separate clients after just build.
+[group('Development')]
+test-clients *args:
+    @python3 tests/clients.py "$@"
 
 # ── Checks ────────────────────────────────────────────────────────────────────
 

@@ -1,0 +1,153 @@
+namespace sanguis
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() || (args[0].starts_with("-") && !args.contains("--json")) {
+        return help()
+    }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc } {
+        if args.len() >= 5 && args[0] == "__supervise" && valid_name(args[1])
+            && valid_id(args[2]) && valid_id(args[3]) {
+            return try {
+                let home = state_home("")?
+                supervise(home, args)?
+            } catch {
+                Problem { message, .. } => {
+                    std.sys.Stdio.eprintln(message)
+                    return 1
+                },
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("sanguis: $path: ${std.text.show(kind)}")
+                    return 127
+                },
+            }
+        }
+        dispatch(args)
+    }
+}
+
+priv fn help() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let spec = cli.root("sanguis", "Sanguis Engine: local execution environments for coding agents.")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "prepare", "--source DIR --rev REV --name BASE [-- SETUP...]")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "fork", "BASE --name BRANCH [--copy auto|full]")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "exec", "BRANCH -- COMMAND [ARG...]")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "inspect", "NAME")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "drop", "BRANCH")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "checkpoint", "BRANCH --name BASE")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "list", "List named bases and branches")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "diff", "[LEFT] RIGHT")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "export", "[LEFT] RIGHT --output FILE")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "replay", "RUN_ID --name BRANCH")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "gc", "--dry-run|--collect [--expire BASE]")
+    spec = cli.with_after_help(move spec, "Set SANGUIS_HOME to a private absolute directory. Use --json before -- for JSON v1.")
+    let versioned = cli.with_version(move spec, "sanguis 0.1.0")
+    if !std.os.args().is_empty() {
+        let _ = cli.match_env_bytes(versioned.clone()) catch {
+            usage => return cli.report(usage),
+        }
+    }
+    std.sys.Stdio.write_out(cli.help(versioned, cli.ROOT_CMD, .Long)) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+priv fn dispatch(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let start = std.sys.Clock.now()
+    let options: Vec<str> = []
+    let argv: Vec<str> = []
+    let separated = false
+    let json = false
+    for arg in args {
+        if separated {
+            argv.push(arg.clone())
+        } else if arg == "--" {
+            separated = true
+        } else if arg == "--json" {
+            json = true
+        } else {
+            options.push(arg.clone())
+        }
+    }
+    let op = options.get_cloned(0) ?? ""
+    let report = try {
+        let req = parse(options, separated, move argv)?
+        if op == "prepare" || op == "exec" || op == "replay" {
+            for program in ["git", "sha256sum"] {
+                if std.sys.which(program, .AllowScripts).is_none() {
+                    fail problem("missing_tool", "cannot find $program on PATH; enter the development shell")
+                }
+            }
+        }
+        let home = state_home(req.source)?
+        let mode: std.sys.Fs.Lock.Kind = if op == "gc" { .Exclusive } else { .Shared }
+        let .Some(lease) = std.sys.Fs.try_lock_path("$home/catalog", mode)? else {
+            fail problem("busy", "state is in use; retry after active operations finish")
+        }
+        defer std.sys.Fs.Lock.release(move lease)
+        if op != "gc" || req.collect {
+            recover(home)?
+        }
+        if op == "list" || op == "gc" || op == "diff" || op == "export" {
+            let result = query(home, req)?
+            let text = if json { std.json.encode(result) } else { describe(result) }
+            std.sys.Stdio.write_out("$text\n")?
+            return 0
+        }
+        operate(home, req)?
+    } catch {
+        Problem { code, message } => return reject(op, json, Problem { code, message }),
+        std.sys.IoError { path, kind } => return reject(op, json, problem("io", "$path: ${std.text.show(kind)}")),
+    }
+    report.duration_ns = std.sys.Clock.now() - start
+    let text = if json {
+        std.json.encode(report)
+    } else {
+        render(report)
+    }
+    std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => return 1 }
+    if !report.ok && report.run is .Some(run) {
+        return run.exit_code ?? 1
+    }
+    0
+}
+
+priv fn reject(op: str, json: bool, error: Problem) -> u8 needs { std.sys.Stdio } {
+    if json {
+        let text = std.json.encode(Failure { operation: op.clone(), error: error.clone() })
+        std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => return 1 }
+    } else {
+        std.sys.Stdio.eprintln("sanguis: ${error.message}")
+    }
+    if error.code == "usage" { 2 } else { 1 }
+}
+
+priv fn render(report: Report) -> str {
+    if report.state == "dropped" {
+        return "dropped ${report.name}"
+    }
+    let text = "${report.kind} ${report.name} (${report.id}) ${report.state}: ${report.workspace_path}"
+    if report.operation == "prepare" {
+        text.push("\nGit archive ${report.revision}: export attributes apply; submodule contents excluded")
+    }
+    if !report.replay_of.is_empty() {
+        text.push("\nreplay ${report.replay_of}: ${report.replay_status}")
+    }
+    if report.run is .Some(run) {
+        let summary = if run.summary.is_empty() { run.result.clone() } else { run.summary.clone() }
+        text.push("\n${run.run_id}: $summary (${run.duration_ns} ns)")
+        if report.state == "failed" {
+            text.push("\nsetup failed; unpublished workspace and logs removed")
+        } else {
+            text.push("\nstdout: ${run.stdout_path}\nstderr: ${run.stderr_path}")
+        }
+        if !run.changes_error.is_empty() {
+            text.push("\nfile changes unavailable: ${run.changes_error}")
+        }
+        if !run.evidence_error.is_empty() {
+            text.push("\ncontent evidence unavailable: ${run.evidence_error}")
+        }
+    }
+    text
+}

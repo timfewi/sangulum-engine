@@ -3,31 +3,74 @@
 Forkable local execution environments for coding agents. The project targets
 Linux and uses [Blood](https://github.com/anomalyco/blood).
 
-**Status:** Initial repository setup. The execution engine is in design.
+**Status:** The native Linux CLI prepares Git archives, forks writable
+directories and replays commands from saved inputs. For trusted workloads only:
+directory copies do not isolate processes or access to the host.
 
-## First milestone
+## Local forks
 
-Prepare a project once and let several agents try different changes from the
-same starting point. Each attempt gets its own writable workspace. A run record
-captures the command, inputs, outcome, and resource usage so another agent can
-repeat the experiment.
+After `just build` in the development shell, set `SANGUIS_HOME` to a fresh
+absolute path outside the source checkout. From a Git project:
 
-The first backend will use local directories for trusted workloads. Later
-milestones include shared build artifacts, microVM snapshots, and a KVM-based
-virtual machine monitor. The engine will expose a CLI and versioned JSON
-results independently of any model provider or hosted service.
+```sh
+export SANGUIS_HOME="$(mktemp -d)"
+sanguis prepare --source . --rev HEAD --name dev --json
+sanguis fork dev --name trial --json
+sanguis exec trial --json -- pwd
+sanguis inspect trial --json
+sanguis checkpoint trial --name saved --json
+sanguis list --json
+sanguis drop trial --json
+sanguis gc --dry-run --json
+```
 
-[Sanguis Build Tuner](https://github.com/timfewi/sanguis-build-tuner) is the
-first planned client.
+Edit the branch's `workspace_path` directly. Append `-- COMMAND ...` to
+`prepare` for a one-time setup. Git archive attributes apply, including
+`export-ignore` and `export-subst`; submodule contents are excluded.
+Use `sanguis replay RUN_ID --name fresh --json` to repeat an `exec` from
+its input. `sanguis diff dev saved --json` compares the two workspaces.
+Only `export` writes a patch, and applying it is up to the caller.
+
+Each execution stores a copy of the workspace and private roots. Use
+`gc --collect` to reclaim unreferenced inputs after dropping trials. Named
+bases require explicit expiry. See [CLI v1](docs/cli-v1.md) for replay
+comparisons, retention, private paths, logs and exit codes.
+
+[Sanguis Build Tuner](https://github.com/timfewi/sanguis-build-tuner) uses
+the public CLI to compare compiler settings on fresh workspace forks.
 
 ## Development
 
-Enter `devenv shell` with [devenv](https://devenv.sh/), run `just hooks`
-once per clone, and use `just doctor` to check the setup. The pre-commit
-hook runs the fast checks; use `just check` when not committing. See the
-[project guide](.tabula/ENTRY.md) for tooling and verification.
+Use [devenv 2.4.0](https://devenv.sh/) on Linux (x86-64-v3 or Arm64 with
+dot product support). The shell provides [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25),
+its precompiled standard library, and Clang from the locked nixpkgs.
 
-The development shell does not install the Blood compiler.
+```sh
+devenv shell
+just hooks                 # once per clone
+just doctor
+just start --help          # run from source
+just test                  # use --list to inspect discovery
+just build                 # writes build/sanguis
+just test-clients          # exercise the compiled CLI
+sanguis --version
+sanguis --help
+```
+
+`just fmt` formats supported files. Blood has no native formatter yet, so
+EditorConfig fixes line endings and trailing whitespace and reports incorrect
+indentation. `just fmt-check` checks without writing.
+
+The pre-commit hook runs fast checks, including `blood check`, `blood lint`
+and the tests. Use `just check` when not committing, or `just verify` for the
+same checks plus a native build, parallel client tests and `nix flake check`. See the
+[project guide](.tabula/ENTRY.md) for ownership and pin updates.
+
+## License
+
+Sanguis Engine is licensed under the [Apache License, Version 2.0](LICENSE).
+The project tooling adapted from [repo-scaffold](https://github.com/timfewi/repo-scaffold)
+retains its [MIT license](LICENSE.repo-scaffold).
 
 The [Blood skill](.agents/skills/blood/SKILL.md), examples, and references are
 vendored from [anomalyco/blood at 2b99255](https://github.com/anomalyco/blood/tree/2b99255f1be4559374d97afedc34193628bab921/skills/blood)

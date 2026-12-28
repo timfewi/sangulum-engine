@@ -1,0 +1,196 @@
+namespace sanguis
+
+priv fn fresh_id() -> str needs { std.sys.Random } fails { Problem } {
+    let id = std.Uuid.v4() catch {
+        std.os.Errno { .. } => fail problem("random", "cannot allocate an object ID"),
+    }
+    id.text()
+}
+
+priv fn require_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if !(std.sys.Fs.lstat(path)?.kind is .Dir) {
+        fail problem("unsafe_path", "expected a real directory: $path")
+    }
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    std.sys.Fs.create_dir_mode(path, 448) catch {
+        e => {
+            if !(e.kind is .Exists) {
+                fail e
+            }
+            require_dir(path)?
+        },
+    }
+}
+
+priv fn state_home(source: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Problem } {
+    let root = std.sys.Env.var("SANGUIS_HOME") ?? ""
+    if !root.starts_with("/") || root == "/" || root == (std.sys.Env.var("HOME") ?? "")
+        || std.sys.Fs.resolve(root)? != root {
+        fail problem("home", "set SANGUIS_HOME to a dedicated absolute path without symlinks or traversal")
+    }
+    if !source.is_empty() {
+        let checkout = std.sys.Fs.resolve(source)?
+        if checkout == "/" || root == checkout || root.starts_with("$checkout/") || checkout.starts_with("$root/") {
+            fail problem("home", "source and SANGUIS_HOME must be separate directories")
+        }
+    }
+    let parent = std.path.parent(root) ?? "/"
+    std.sys.Fs.make_dir_all(parent)?
+    ensure_dir(root)?
+    let home = "$root/v1"
+    ensure_dir(home)?
+    if (std.sys.Fs.lstat(home)?.mode & 63) != 0 {
+        fail problem("home", "state must be private: $home")
+    }
+    for dir in ["objects", "names", "locks", "runners", "pending", "inputs", "exports"] {
+        ensure_dir("$home/$dir")?
+    }
+    home
+}
+
+priv fn object_path(home: str, name: str, id: str) -> str {
+    "$home/objects/$name.$id"
+}
+
+priv fn valid_id(id: str) -> bool {
+    let parsed = std.Uuid.parse(id) catch { std.Malformed { .. } => return false }
+    parsed.text() == id
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if !(std.sys.Fs.lstat(path)?.kind is .File) {
+        fail problem("invalid_state", "expected a metadata file: $path")
+    }
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail problem("invalid_state", "invalid UTF-8: $path"),
+        e => fail e,
+    }
+}
+
+priv fn save(home: str, report: Report) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$home/names/${report.name}", std.json.encode(report))?
+}
+
+priv fn load(home: str, name: str) -> Report needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let path = "$home/names/$name"
+    if !std.sys.Fs.exists(path)? {
+        fail problem("not_found", "unknown name: $name")
+    }
+    let text = read_text(path)?
+    let report = std.json.decode<Report>(text) catch {
+        std.json.Bad { .. } => fail problem("invalid_state", "invalid manifest: $name"),
+    }
+    let root = object_path(home, name, report.id)
+    if report.schema_version != 1 || report.name != name || !valid_id(report.id)
+        || report.workspace_path != "$root/data/workspace" || (report.kind != "base" && report.kind != "branch") {
+        fail problem("invalid_state", "inconsistent manifest: $name")
+    }
+    require_dir(root)?
+    report.env = paths("$root/data")
+    if (report.replay_status == "reproduced_success" || report.replay_status == "reproduced_failure")
+        && (report.runs.is_empty() || !has_evidence(report.runs[0])) {
+        report.replay_status = "insufficient_evidence"
+    }
+    report
+}
+
+priv fn finish_pending(home: str, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, Problem } {
+    let marker = "$home/pending/$name"
+    if !std.sys.Fs.exists(marker)? {
+        return
+    }
+    let id = read_text(marker)?
+    if !valid_id(id) {
+        fail problem("invalid_state", "invalid pending object: $name")
+    }
+    if !std.sys.Fs.exists("$home/names/$name")? {
+        wait_runner(home, name)?
+        remove_object(object_path(home, name, id))?
+    }
+    std.sys.Fs.remove(marker)?
+}
+
+priv fn wait_runner(home: str, name: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let lease = std.sys.Fs.lock_path_within("$home/runners/$name", std.time.millis(1000))?
+    std.sys.Fs.Lock.release(move lease)
+}
+
+priv fn read_lock(home: str, name: str) -> std.sys.Fs.Lock needs { std.sys.Fs }
+    fails { std.sys.IoError, Problem } {
+    let .Some(lock) = std.sys.Fs.try_lock_path("$home/locks/$name", .Shared)? else {
+        fail problem("busy", "active operation on $name")
+    }
+    move lock
+}
+
+priv fn recover(home: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    for entry in std.sys.Fs.list("$home/pending")? {
+        if !valid_name(entry.name) {
+            continue
+        }
+        if std.sys.Fs.try_lock_path("$home/locks/${entry.name}")? is .Some(lock) {
+            defer std.sys.Fs.Lock.release(move lock)
+            finish_pending(home, entry.name)?
+        }
+    }
+}
+
+priv fn retire(home: str, report: Report) needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, Problem } {
+    std.sys.Fs.write_atomic("$home/pending/${report.name}", report.id)?
+    std.sys.Fs.remove("$home/names/${report.name}")?
+    finish_pending(home, report.name)?
+}
+
+priv fn operate(home: str, req: Request) -> Report
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, Problem } {
+    let name = req.name
+    let .Some(lock) = std.sys.Fs.try_lock_path("$home/locks/$name")? else {
+        fail problem("busy", "active operation on $name")
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    finish_pending(home, name)?
+    if req.operation == "prepare" || req.operation == "fork" || req.operation == "checkpoint" || req.operation == "replay" {
+        if std.sys.Fs.exists("$home/names/$name")? {
+            fail problem("exists", "name already published: $name")
+        }
+        let id = fresh_id()?
+        std.sys.Fs.write_atomic("$home/pending/$name", id)?
+        let report = create(home, id, req) catch {
+            e => {
+                finish_pending(home, name)?
+                fail e
+            },
+        }
+        if report.ok || req.operation == "replay" {
+            save(home, report)?
+        }
+        finish_pending(home, name)?
+        return report
+    }
+    let report = load(home, name)?
+    report.operation = req.operation.clone()
+    report.ok = true
+    if report.kind == "branch" {
+        wait_runner(home, name)?
+    }
+    if req.operation == "inspect" {
+        return report
+    }
+    if report.kind != "branch" {
+        fail problem("immutable", "cannot ${req.operation} a prepared base")
+    }
+    if req.operation == "drop" {
+        retire(home, report)?
+        report.state = "dropped"
+        return report
+    }
+    require_roots(object_path(home, name, report.id))?
+    execute(home, mut report, req.argv)?
+    save(home, report)?
+    report
+}

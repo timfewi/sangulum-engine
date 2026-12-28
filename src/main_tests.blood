@@ -1,0 +1,38 @@
+namespace sanguis
+
+test "version prints the program name and version" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.push_arg("--version")
+        assert main() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "sanguis 0.1.0\n"
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "help lists the available options" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.push_arg("--help")
+        assert main() == 0
+        let help = std.sys.Stdio.Capture.stdout_text()?
+        assert help.contains("Usage: sanguis")
+        assert help.contains("--help")
+        assert help.contains("--version")
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "no arguments shows usage" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        assert main() == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: sanguis")
+    }
+}
+
+test "unknown options fail on stderr" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.push_arg("--unknown")
+        assert main() == 2
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--unknown")
+    }
+}
