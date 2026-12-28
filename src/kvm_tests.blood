@@ -77,5 +77,5 @@ test "the diagnostic cannot run commands, select a backend or hold indefinitely"
     }
     assert (try parse(["kvm-selftest"], true, ["pwd"])).is_err()
     assert (try parse(["kvm-selftest", "--backend", "directory"], false, [])).is_err()
-    assert (try parse(["capabilities", "--backend", "kvm"], false, [])).is_err()
+    assert (try parse(["capabilities", "--backend", "kvm-selftest"], false, [])).is_err()
 }

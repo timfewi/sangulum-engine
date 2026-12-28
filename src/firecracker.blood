@@ -115,11 +115,9 @@ priv fn check_fc_format(bundle: str, dir: str) needs { std.sys.Process } fails {
     }
 }
 
-priv fn firecracker(stage: VmStage, sequence: u64, argv: Vec<str>, mut report: Report)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc }
+priv fn firecracker(stage: VmStage, sequence: u64, nonce: str, request: str, id: str) -> VmExchange
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
     fails { Problem, std.sys.IoError } {
-    let nonce = fresh_id()?
-    let request = guest_request(nonce, report.id, argv)?
     let dir = stage.dir
     let bundle = stage.bundle
     let directory = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
@@ -127,7 +125,7 @@ priv fn firecracker(stage: VmStage, sequence: u64, argv: Vec<str>, mut report: R
     let socket = "/proc/self/fd/${directory.borrow().raw_fd()}/api.sock"
     let cmd = std.sys.command("$bundle/setpriv")
     cmd.args = ["--no-new-privs", "--pdeathsig=KILL", "--", "$bundle/firecracker",
-        "--api-sock", "api.sock", "--id", report.id.clone(), "--log-path", "vmm.log", "--level", "Warning"]
+        "--api-sock", "api.sock", "--id", id.clone(), "--log-path", "vmm.log", "--level", "Warning"]
     cmd.env = .Some(["LC_ALL=C"])
     cmd.cwd = dir.clone()
     cmd.timeout_ns = 35_000_000_000
@@ -150,7 +148,7 @@ priv fn firecracker(stage: VmStage, sequence: u64, argv: Vec<str>, mut report: R
     child.write_all(request)?
     let response = guest_line(mut child)?
     let duration = std.sys.Clock.now() - start
-    let reply = guest_reply(response, nonce, report.id, sequence)?
+    let reply = guest_reply(response, nonce, id, sequence)?
     let finished = std.time.wall_ns()
     snapshot_vm(socket)?
     child.write_all("STOP\n")?
@@ -161,26 +159,5 @@ priv fn firecracker(stage: VmStage, sequence: u64, argv: Vec<str>, mut report: R
     if std.sys.Fs.exists("$dir/api.sock")? { std.sys.Fs.remove("$dir/api.sock")? }
     std.sys.Fs.remove("$dir/vmm.log")?
     check_fc_format(bundle, dir)?
-    if !argv.is_empty() {
-        let logs = "${stage.root}/logs"
-        let run = Run {
-            run_id: nonce.clone(), argv: argv.clone(), exit_code: .Some(reply.code),
-            started_at_ns: wall, finished_at_ns: finished, duration_ns: duration,
-            stdout_path: "$logs/$nonce.out", stderr_path: "$logs/$nonce.err",
-            stdout_sha256: std.enc.hex_32(std.crypto.sha256(reply.out)),
-            stderr_sha256: std.enc.hex_32(std.crypto.sha256(reply.err)),
-            summary: "guest command (exit ${reply.code})",
-            result: if reply.code == 0 { "success" } else { "failed" },
-            changes_error: "guest filesystem diff unavailable",
-            evidence_error: "guest tree digests unavailable",
-        }
-        std.sys.Fs.write_atomic(run.stdout_path, reply.out)?
-        std.sys.Fs.write_atomic(run.stderr_path, reply.err)?
-        report.ok = reply.code == 0
-        report.run_ids.push(nonce.clone())
-        report.runs.push(run.clone())
-        report.run = .Some(run)
-    } else if reply.code != 0 {
-        fail problem("guest_boot", "guest initialization failed")
-    }
+    VmExchange { reply, started_at_ns: wall, finished_at_ns: finished, duration_ns: duration }
 }

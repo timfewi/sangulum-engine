@@ -1,7 +1,8 @@
 # Sanguis CLI v1
 
-Local Linux directories by default, trusted workloads only. For the opt-in
-KVM backend see [Firecracker setup and commands](firecracker.md).
+Local Linux directories by default, trusted workloads only. The opt-in
+VM backends are [Firecracker](firecracker.md) and
+[experimental direct KVM](#experimental-kvm-backend).
 Set `SANGUIS_HOME` to an absolute, canonical, dedicated private directory
 outside the source checkout.
 Use the same root for all clients. Use a fresh name for each preparation.
@@ -26,7 +27,7 @@ executable. No shell is implied. `prepare` may omit `--` and setup entirely.
 Names match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. Use names for CLI operands
 and opaque IDs for comparisons. Unknown options and invalid names fail.
 
-- `capabilities [--backend directory|firecracker] --json` needs no state home.
+- `capabilities [--backend directory|firecracker|kvm] --json` needs no state home.
   The response has `schema_version: 1`, `operation: "capabilities"`, `ok`,
   `backend`, `available`, `reason` and `capabilities`. A successful query
   can report `available: false`. Check it before selecting a backend.
@@ -38,8 +39,9 @@ and opaque IDs for comparisons. Unknown options and invalid names fail.
   `exec`, `inspect` and `drop` inherit the named object's backend. On these
   operations `--backend` asserts a match (`backend_mismatch` otherwise).
   There is no VM-to-directory fallback. The host path, environment, replay
-  and evidence rules below describe directories. See [VM semantics](firecracker.md)
-  for guest paths, limits, quiescence and recovery.
+  and evidence rules below describe directories. For either VM backend,
+  treat `workspace_path` and paths in `env` as opaque guest paths. Only
+  `run.stdout_path` and `run.stderr_path` locate host logs.
 - `prepare` requires `--source`, `--rev`, `--name`. It imports a local Git
   commit with `git archive`, excluding uncommitted changes and `.git`.
   Archive attributes apply; submodule contents are not fetched (see
@@ -84,7 +86,7 @@ For `prepare`, `fork`, `checkpoint`, `exec`, `replay` and `inspect`, use these t
 | `run_ids`, `runs`                   | Ordered arrays of run IDs and run objects for this object only                                  |
 | `run`                               | Latest run object or `null` if none                                                             |
 | `work`                              | Optional observation or [shared build decision](#optional-shared-builds); otherwise `null`      |
-| `backend`, `vm`                     | `directory` with `null`, or `firecracker` with [snapshot metadata](firecracker.md)              |
+| `backend`, `vm`                     | `directory` with `null`, or `firecracker` / `kvm` with format-specific snapshot metadata        |
 | `duration_ns`                       | Integer monotonic elapsed time of this operation                                                |
 | `capabilities`                      | Boolean flags: `filesystem_snapshot`, `memory_snapshot`, `process_resume`, `hardware_isolation` |
 
@@ -115,6 +117,82 @@ command's process group on client loss, not processes in separate sessions.
 Do not pass secrets in argv. Use relative build outputs or
 `SANGUIS_OUTPUT_DIR`. Copied caches can be path-sensitive; check actual tool
 behavior rather than assuming a warm hit.
+
+## Experimental KVM backend
+
+`--backend kvm` selects the engine's own single-vCPU Linux x86-64 monitor.
+It uses the same pinned kernel, initramfs and host `mkfs` as Firecracker.
+See [setup](../README.md#local-vm-forks). Neither `firecracker` nor `setpriv`
+is needed. No NIC, host share or persistent VM process is configured.
+Use only trusted local state, guest code, Git inputs and foreground commands.
+
+```sh
+sanguis capabilities --backend kvm --json
+sanguis prepare --backend kvm --source . --rev HEAD --name boot --json \
+  -- sh -ec 'echo inherited >/tmp/token'
+sanguis fork boot --name a --json
+sanguis exec a --backend kvm --json -- cat /tmp/token
+sanguis checkpoint a --name saved --json
+sanguis inspect saved --json
+sanguis drop a --json
+sanguis gc --collect --expire saved --json
+sanguis gc --collect --expire boot --json
+```
+
+The capability response adds `experimental: true` and
+`format: "kvm-x86_64-linux-full-v1"`. All four support flags describe
+the backend even when `available` is false. The probe checks the platform,
+headers, device, private pinned files, formatter launch and the host boot
+ID. It creates a temporary VM and vCPU and reads their KVM profile and
+initial state without running guest instructions. Availability does not
+guarantee a successful boot, restore or command. `just test-kvm-backend`
+runs the shared [VM conformance tests](../tests/firecracker.py), including
+real concurrent restores, plus direct state and watchdog checks.
+
+`vm` has the [shared fields](firecracker.md#snapshot-and-execution-contract)
+with `format: "kvm-x86_64-linux-full-v1"` and `host_boot_sha256` (SHA-256
+of the host's canonical boot UUID without newline). Check `backend` **and**
+`vm.format` before using a snapshot. These generations are incompatible
+with Firecracker. `prepare` cold boots and completes sequence 1, even
+without setup. Offline `fork` and `checkpoint` retain the guest boot ID,
+RAM, disk and sequence, assigning fresh object and generation UUIDs.
+`exec` resumes the stopped SG1 worker with the branch ID as hostname and
+`SANGUIS_INSTANCE_ID`; `SANGUIS_SEQUENCE` advances once per completed
+command in that lineage. Guest entropy is duplicated; do not fork secrets.
+
+The [full image contract](#full-image-contract) applies. `inspect`, `fork`,
+`checkpoint` and `exec` check types, sizes, digests, host boot, canonical
+state, sequence, negotiated block features and queue progress. A checkpoint
+without the negotiated segment limit fails with `unsupported_snapshot`;
+prepare a new base from the trusted revision. Execution additionally matches the
+live CPU profile and verifies restored vCPU and device state before running.
+RAM is streamed into private anonymous memory; the disk is a staged
+independent copy. The worker drains the final serial operation and closes
+the VM before writing the new full generation. The CLI checks the result
+against the request and disk, RAM and state hashes before switching the
+name manifest. There is no snapshot import or cold boot fallback.
+
+The literal SG1 argv, guest-only environment, host logs, failure exit
+status and [recovery rules](firecracker.md#recovery) match Firecracker.
+An encoded request over 3,400 bytes or either stream over 8,192 bytes
+fails with `guest_limit` instead of publishing clipped output. A completed
+nonzero command commits on a branch; failed setup publishes nothing.
+`run.duration_ns` measures the SG1 exchange. The run loop checks six seconds
+at guest exits and allows 200,000 runs including the drain. The monitor
+has a ten-second watchdog and a twelve-second parent timeout; `kvm_timeout`
+and other engine errors leave the last committed generation authoritative.
+After losing a client, inspect the last run ID and sequence before retrying.
+The next `exec` prunes abandoned generations; `drop` removes the branch.
+Directory-only recipes, reuse policies, diff and export are unsupported.
+No replay input or guest tree digest is produced.
+
+The disk is 32 MiB including ext4 metadata and the Git archive contents.
+The [block device](#experimental-direct-disk-witness) lets Linux split large
+files into requests of at most 1 MiB. The 256 MiB transfer budget counts
+reads and writes together, including filesystem traffic, per named command.
+Exceeding it is a `kvm_block` engine failure and discards the stage. In
+contrast, if a guest program reports `No space left on device` and exits
+nonzero, a completed exchange commits its partial writes on a branch.
 
 ## Experimental direct KVM self-test
 
@@ -255,12 +333,23 @@ plus `virtio_mmio.device=4K@0xc0001000:5`.
    right and the original image by SHA-256. No CPU or RAM state is restored.
 
 The monitor implements a restricted [virtio 1.2](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)
-device (sections 2, 4.2 and 5.2): modern MMIO, ID 2, one split queue of up
-to 128 descriptors, `VERSION_1` and `FLUSH` only. It accepts direct chains
-with a 16-byte header, direction-checked data and a one-byte status. Reads
-and writes use 512-byte sectors, at most 1 MiB per request and 256 MiB per
-boot. It validates each batch before transfer and completes flushes only
-after `fsync`. These files survive guest restarts within the operation,
+device (sections 2, 4.2 and 5.2): modern MMIO, ID 2 and one split queue
+of up to 128 descriptors. It requires `VERSION_1`, `VIRTIO_BLK_F_FLUSH`
+and `VIRTIO_BLK_F_SIZE_MAX`. The 32-bit `size_max` at configuration offset
+8 (MMIO `0x108`) is 1,048,576 bytes. Without `VIRTIO_BLK_F_SEG_MAX` the
+[pinned Linux driver](https://raw.githubusercontent.com/torvalds/linux/v5.10/drivers/block/virtio_blk.c)
+uses one data segment. Check `max_segment_size` and `max_segments` under
+`/sys/block/vda/queue`; `max_sectors_kb` alone can be higher.
+
+Direct chains use a 16-byte header, direction-checked data and a one-byte
+status. Reads and writes use 512-byte sectors. The monitor independently
+limits the sum of all data descriptors to 1 MiB per request and transfers
+to 256 MiB per diagnostic boot. It validates each batch before transfer
+and completes flushes only after `fsync`. The single vCPU stays stopped
+through completion. Read-only data may reuse the same starting address
+with different lengths; each occurrence counts. Ring, header, status,
+shifted and writable overlaps fail.
+These files survive guest restarts within the operation,
 not worker exit or host power loss. This is a fixed diagnostic, not general
 virtio conformance or a selectable backend.
 
@@ -315,7 +404,8 @@ guest only. It binds a canonical JSON state record (at most 512 KiB) to
 exactly 96 MiB of RAM and 32 MiB of disk via SHA-256. A separate digest
 covers the state record. The monitor verifies lengths and digests before
 restoring. The image contains bytes, not process pointers, mapped addresses
-on the host or open file descriptors. The CLI retains no image after exit.
+on the host or open file descriptors. The diagnostic retains no image
+after exit; named `kvm` objects keep full generations in private storage.
 
 - Require the same host boot ID, kernel and initrd pins, command line,
   single-vCPU CPUID configuration, ordered KVM MSR list, guest TSC
@@ -337,7 +427,7 @@ on the host or open file descriptors. The CLI retains no image after exit.
   The SG1 sequence cannot exceed 2,147,483,647. Each run retains the
   six-second, 200,000-run and 256 MiB transfer budgets. SG1 uses the
   shared 3,400-byte request payload and 8,192-byte per-stream limits.
-  Worker and client timeouts are 30 and 32 seconds.
+  The six-step diagnostic's worker and client timeouts are 30 and 32 seconds.
 
 **Trust boundary:** hashes detect corruption, not malicious replacements.
 There is no snapshot import interface. RAM and disk can contain secrets.

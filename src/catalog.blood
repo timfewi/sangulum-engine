@@ -144,7 +144,7 @@ priv fn describe(result: Query) -> str {
         }
     } else if result.operation == "list" {
         for item in result.objects {
-            let prefix = if item.backend == "firecracker" { "firecracker guest: " } else { "" }
+            let prefix = if vm_backend(item.backend) { "${item.backend} guest: " } else { "" }
             lines.push("${item.kind} ${item.name} (${item.id}): $prefix${item.workspace_path}")
         }
     } else {

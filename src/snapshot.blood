@@ -121,7 +121,7 @@ priv fn copy_tree(from: str, to: str, force_full: bool) -> str
 }
 
 priv fn create(home: str, id: str, req: Request) -> Report
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc }
+    needs { Kvm, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { Problem, std.sys.IoError } {
     let root = object_path(home, req.name, id)
     let data = "$root/data"
@@ -154,7 +154,7 @@ priv fn create(home: str, id: str, req: Request) -> Report
             if parent.run is .Some(run) {
                 report.source_run_id = run.run_id.clone()
             }
-            if parent.backend == "firecracker" {
+            if vm_backend(parent.backend) {
                 copy_vm(home, parent, false, mut report)?
                 return report
             }
@@ -168,7 +168,7 @@ priv fn create(home: str, id: str, req: Request) -> Report
         }
         report.kind = "branch"
         report.parent_id = parent.id.clone()
-        if parent.backend == "firecracker" {
+        if vm_backend(parent.backend) {
             copy_vm(home, parent, req.copy == "full", mut report)?
             return report
         }
@@ -184,7 +184,8 @@ priv fn create(home: str, id: str, req: Request) -> Report
     let start = std.sys.Clock.now()
     import_commit(req, root, mut report)?
     let import_ns = std.sys.Clock.now() - start
-    if req.backend == "firecracker" {
+    if vm_backend(req.backend) {
+        report.backend = req.backend.clone()
         configure_vm(mut report)
         vm_run(home, req, mut report)?
         if !report.ok { report.state = "failed" }

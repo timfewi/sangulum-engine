@@ -4,7 +4,9 @@ test "modern MMIO negotiation gates queue activation and interrupt acknowledgeme
     let dev = BlockDevice {}
     assert read_block(dev, 0)? == 0x74726976 && read_block(dev, 4)? == 2 && read_block(dev, 8)? == 2
     assert read_block(dev, 0x100)? == 65536 && read_block(dev, 0x104)? == 0
-    assert read_block(dev, 0x10)? == 512
+    assert read_block(dev, 0x10)? == 514
+    assert read_block(dev, 0x108)? == 1048576
+    assert (try write_block(mut dev, 0x108, 0)).is_err()
     write_block(mut dev, 0x14, 1)?
     assert read_block(dev, 0x10)? == 1
     assert (try write_block(mut dev, 0x70, 15)).is_err()
@@ -12,10 +14,17 @@ test "modern MMIO negotiation gates queue activation and interrupt acknowledgeme
     write_block(mut dev, 0x70, 1)?
     write_block(mut dev, 0x70, 3)?
     assert (try write_block(mut dev, 0x20, 1 << 28)).is_err()
-    write_block(mut dev, 0x20, 512)?
+    assert (try write_block(mut dev, 0x20, 514 | 4)).is_err()
+    write_block(mut dev, 0x20, 514)?
     assert (try write_block(mut dev, 0x70, 11)).is_err()
     write_block(mut dev, 0x24, 1)?
     write_block(mut dev, 0x20, 1)?
+    write_block(mut dev, 0x24, 0)?
+    for features in [BLOCK_FLUSH, BLOCK_SIZE_MAX] {
+        write_block(mut dev, 0x20, features)?
+        assert (try write_block(mut dev, 0x70, 11)).is_err()
+    }
+    write_block(mut dev, 0x20, 514)?
     write_block(mut dev, 0x70, 11)?
     assert (try write_block(mut dev, 0x20, 1)).is_err()
     assert (try write_block(mut dev, 0x70, 15)).is_err()
@@ -40,6 +49,7 @@ test "modern MMIO negotiation gates queue activation and interrupt acknowledgeme
     assert read_block(dev, 0x60)? == 0 && dev.io.acknowledgements == 1
     write_block(mut dev, 0x70, 0)?
     assert !dev.queue.ready && dev.queue.size == 0 && dev.features == 0
+    assert !block_negotiated(dev) && read_block(dev, 0x108)? == 1048576
 }
 
 test "MMIO window and split queue ranges reject truncation, aliasing and index overrun" {
@@ -114,6 +124,50 @@ test "split chains reject cycles, indirect tables, duplicate heads and out-of-RA
     }
 }
 
+test "repeated immutable block write sources count twice without aliasing DMA destinations" {
+    let table = test_table()
+    table.put_u64_le(16, 20480)
+    table.put_u64_le(32, 20480)
+    table.put_u32_le(24, 4096)
+    table.put_u32_le(40, 4096)
+    let write = test_request(table, 1, 0)?
+    assert write.length == 8192 && write.chain.len() == 4
+    table.put_u32_le(40, 3072)
+    assert test_request(table, 1, 0)?.length == 7168
+    table.put_u64_le(32, 20481)
+    assert (try test_request(table, 1, 0)).is_err()
+    table.put_u64_le(32, 20480)
+    table.put_u64_le(48, 20480)
+    assert (try test_request(table, 1, 0)).is_err()
+    table.put_u64_le(48, 17920)
+    table.put_u16_le(28, 3)
+    table.put_u16_le(44, 3)
+    assert (try test_request(table, 0, 0)).is_err()
+}
+
+test "the advertised segment size is the limit for both single and combined block data" {
+    let table = test_table()
+    let limit = read_block(BlockDevice {}, 0x108)?
+    table.put_u64_le(16, 2097152)
+    table.put_u16_le(30, 3)
+    let kinds: Vec<u32> = [0, 1]
+    for kind in kinds {
+        table.put_u16_le(28, if kind == 0 { 3 } else { 1 })
+        table.put_u32_le(24, limit)
+        assert test_request(table, kind, 0)?.length == 1048576
+        table.put_u32_le(24, limit + 512)
+        assert (try test_request(table, kind, 0)).is_err()
+        table.put_u32_le(24, 1310720)
+        assert (try test_request(table, kind, 0)).is_err()
+    }
+    table.put_u16_le(30, 2)
+    table.put_u32_le(40, 512)
+    table.put_u32_le(24, limit - 512)
+    assert test_request(table, 1, 0)?.length == 1048576
+    table.put_u32_le(24, limit)
+    assert (try test_request(table, 1, 0)).is_err()
+}
+
 test "block direction, capacity, flush framing and used lengths are exact" {
     let table = test_table()
     let last = DISK_BYTES / 512 - 1
@@ -177,7 +231,7 @@ priv layer FormatterFailures: std.sys.Process needs { std.sys.Process } {
 test "formatter launch errors, timeouts and nonzero exits stay distinct" {
     provide { std.sys.Process.Test, FormatterFailures } {
         for (program, expected) in [("unavailable", "kvm_unavailable"), ("timeout", "kvm_timeout"), ("exit", "tool")] {
-            let error = (try format_fixture(program, "archive", "disk")).err() ?? problem("", "")
+            let error = (try format_disk(program, "archive", "disk")).err() ?? problem("", "")
             assert error.code == expected
             if program == "unavailable" { assert error.message.contains("dynamic loader") }
             if program == "exit" { assert error.message.contains("127: format failed") }

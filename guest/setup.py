@@ -43,9 +43,16 @@ def initramfs(busybox, tcc):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--backend", choices=("firecracker", "kvm"), default="firecracker")
+    reference = {"firecracker", "setpriv"}
     for name in PINS:
-        parser.add_argument("--" + name, type=Path, required=True)
+        parser.add_argument("--" + name, type=Path, required=name not in reference)
     args = parser.parse_args()
+    for name in sorted(reference):
+        if args.backend == "firecracker" and getattr(args, name) is None:
+            parser.error(f"--{name} is required for the Firecracker bundle")
+        if args.backend == "kvm" and getattr(args, name) is not None:
+            parser.error(f"--{name} does not apply to the direct KVM bundle")
     out = args.out
     if not out.is_absolute() or out.resolve() != out or out.exists() or out.is_symlink():
         parser.error("use an absent canonical absolute output directory")
@@ -53,6 +60,8 @@ def main():
         parser.error("keep boot files outside the checkout")
     files = {}
     for name, pin in PINS.items():
+        if args.backend == "kvm" and name in reference:
+            continue
         source = getattr(args, name)
         if not source.is_file():
             parser.error(f"not a regular file: {name}")
@@ -61,6 +70,8 @@ def main():
             parser.error(f"unexpected SHA-256: {name}")
         files[name] = data
     files["initrd"] = initramfs(files.pop("busybox"), files["tcc"])
+    if args.backend == "kvm":
+        del files["tcc"]
     stage = Path(tempfile.mkdtemp(dir=out.parent))
     try:
         for name, data in files.items():

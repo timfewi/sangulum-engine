@@ -6,6 +6,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         return help()
     }
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, std.sys.ProcSys, Kvm } {
+        if args.len() == 2 && args[0] == "__kvm_probe" {
+            return linux_worker(args[1], "kvm-probe")
+        }
+        if args.len() == 3 && args[0] == "__kvm_run" {
+            return linux_worker(args[1], "kvm-run", args[2])
+        }
         if args.len() == 2 && args[0] == "__kvm_boot" {
             return linux_worker(args[1], "kvm-boot")
         }
@@ -53,14 +59,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
 
 priv fn help() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let spec = cli.root("sanguis", "Sanguis Engine: local execution environments for coding agents.")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "capabilities", "[--backend directory|firecracker]")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "capabilities", "[--backend directory|firecracker|kvm]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "kvm-selftest", "Experimental x86-64 serial diagnostic [--hold-ms 0..1000]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "kvm-boot", "Experimental x86-64 Linux boot and shutdown diagnostic")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "kvm-disk", "Experimental x86-64 Linux private disk and command diagnostic")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "kvm-restore", "Experimental x86-64 Linux full checkpoint and fork diagnostic")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "prepare", "--source DIR --rev REV --name BASE [--backend directory|firecracker] [--recipe blood-v1 --package DIR --reuse MODE | -- SETUP...]")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "prepare", "--source DIR --rev REV --name BASE [--backend directory|firecracker|kvm] [--recipe blood-v1 --package DIR --reuse MODE | -- SETUP...]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "fork", "BASE --name BRANCH [--copy auto|full] [--backend TYPE]")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "exec", "BRANCH [--backend directory|firecracker] -- COMMAND [ARG...]")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "exec", "BRANCH [--backend directory|firecracker|kvm] -- COMMAND [ARG...]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "inspect", "NAME [--backend TYPE]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "drop", "BRANCH [--backend TYPE]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "checkpoint", "BRANCH --name BASE [--backend TYPE]")
@@ -69,7 +75,7 @@ priv fn help() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "export", "[LEFT] RIGHT --output FILE")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "replay", "RUN_ID --name BRANCH")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "gc", "--dry-run|--collect [--expire BASE]")
-    spec = cli.with_after_help(move spec, "Set SANGUIS_HOME to a private absolute directory. Use --json before -- for JSON v1.")
+    spec = cli.with_after_help(move spec, "Set SANGUIS_HOME to a private absolute directory. Use --json before -- for JSON v1. The kvm backend is experimental.")
     let versioned = cli.with_version(move spec, "sanguis 0.1.0")
     if !std.os.args().is_empty() {
         let _ = cli.match_env_bytes(versioned.clone()) catch {
@@ -207,7 +213,7 @@ priv fn render(report: Report) -> str {
     }
     let text = "${report.kind} ${report.name} (${report.id}) ${report.state}: ${report.workspace_path}"
     if report.vm is .Some(vm) {
-        text.push("\nfirecracker: ${vm.format}, stopped, sequence ${vm.sequence}")
+        text.push("\n${report.backend}: ${vm.format}, stopped, sequence ${vm.sequence}")
     }
     if report.operation == "prepare" {
         text.push("\nGit archive ${report.revision}: export attributes apply; submodule contents excluded")

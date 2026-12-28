@@ -9,6 +9,41 @@ priv struct GuestReply {
     err: Vec<u8>,
 }
 
+@derive(std.Json)
+priv struct VmExchange {
+    reply: GuestReply,
+    started_at_ns: i64,
+    finished_at_ns: i64,
+    duration_ns: u64,
+    state_sha256: str = "",
+}
+
+priv fn record_guest(root: str, nonce: str, argv: Vec<str>, exchange: VmExchange, mut report: Report)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let reply = exchange.reply
+    if argv.is_empty() {
+        if reply.code != 0 { fail problem("guest_boot", "guest initialization failed") }
+        return
+    }
+    let logs = "$root/logs"
+    let run = Run {
+        run_id: nonce.clone(), argv: argv.clone(), exit_code: .Some(reply.code),
+        started_at_ns: exchange.started_at_ns, finished_at_ns: exchange.finished_at_ns, duration_ns: exchange.duration_ns,
+        stdout_path: "$logs/$nonce.out", stderr_path: "$logs/$nonce.err",
+        stdout_sha256: full_digest(reply.out), stderr_sha256: full_digest(reply.err),
+        summary: "guest command (exit ${reply.code})",
+        result: if reply.code == 0 { "success" } else { "failed" },
+        changes_error: "guest filesystem diff unavailable",
+        evidence_error: "guest tree digests unavailable",
+    }
+    std.sys.Fs.write_atomic(run.stdout_path, reply.out)?
+    std.sys.Fs.write_atomic(run.stderr_path, reply.err)?
+    report.ok = reply.code == 0
+    report.run_ids.push(nonce.clone())
+    report.runs.push(run.clone())
+    report.run = .Some(run)
+}
+
 priv fn guest_request(nonce: str, id: str, argv: Vec<str>) -> str fails { Problem } {
     if !argv.is_empty() && (argv[0].is_empty() || argv[0].starts_with("-")) {
         fail problem("usage", "expected a guest program name or path")
@@ -49,6 +84,7 @@ priv fn guest_bytes(field: str) -> Vec<u8> fails { Problem } {
         std.Malformed { .. } => fail problem("guest_protocol", "invalid output encoding"),
     }
     if bytes.len() > 8192 { fail problem("guest_limit", "guest output exceeds 8192 bytes") }
+    if "x${std.enc.base64_str(bytes, .Standard)}" != field { fail problem("guest_protocol", "noncanonical output encoding") }
     bytes
 }
 

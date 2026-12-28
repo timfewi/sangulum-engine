@@ -180,13 +180,22 @@ test "only time registers and the two PIT reload timestamps may advance within b
 
 test "full images bind state, RAM and disk bytes and reject an undrained split queue" {
     let q = SplitQueue { ready: true, size: 8, desc: 4096, avail: 8192, used: 12288 }
-    let block = BlockDevice { status: 15, version: 1, features: BLOCK_FLUSH, queue: q }
+    let block = BlockDevice { status: 15, version: 1, features: BLOCK_FEATURES, queue: q }
     let uart = BootSerial { checkpoint: true, ready_at: 1, sequence: 1 }
     let session = LinuxSession { uart, block, machine: .Some(test_linux_machine()) }
     let ram = Vec.zeroed_u8(LINUX_RAM)
     let disk = Vec.zeroed_u8(DISK_BYTES)
     let image = save_linux(move session, move ram, move disk)?
     let decoded = decode_linux(image)?
+    for features in [BLOCK_FLUSH, BLOCK_SIZE_MAX, BLOCK_FEATURES | 4] {
+        decoded.session.block.features = features
+        let error = (try stopped_queue(decoded.session)).err() ?? problem("", "")
+        assert error.code == "unsupported_snapshot"
+    }
+    decoded.session.block.features = BLOCK_FEATURES
+    decoded.session.block.version = 0
+    assert (try stopped_queue(decoded.session)).is_err()
+    decoded.session.block.version = 1
     image.ram[LINUX_RAM - 1] = 1
     assert (try decode_linux(image)).is_err()
     image.ram[LINUX_RAM - 1] = 0
@@ -229,5 +238,6 @@ test "direct restore accepts neither snapshot input nor a backend selection" {
     assert parse(["kvm-restore"], false, [])?.operation == "kvm-restore"
     assert (try parse(["kvm-restore", "state"], false, [])).is_err()
     assert (try parse(["kvm-restore"], true, ["id"])).is_err()
-    assert (try parse(["capabilities", "--backend", "kvm"], false, [])).is_err()
+    assert (try parse(["kvm-restore", "--backend", "kvm"], false, [])).is_err()
+    assert parse(["capabilities", "--backend", "kvm"], false, [])?.backend == "kvm"
 }

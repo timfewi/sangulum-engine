@@ -56,10 +56,15 @@ build *args:
 test-clients *args:
     @python3 tests/clients.py "$@"
 
-# Exercise the opt-in x86-64 KVM backend with a local boot bundle.
+# Exercise the Firecracker reference backend with a local boot bundle.
 [group('Development')]
 test-firecracker *args:
     @python3 -B tests/firecracker.py "$@"
+
+# Exercise the experimental direct Linux backend with the same VM fixtures.
+[group('Development')]
+test-kvm-backend *args:
+    @python3 -B tests/firecracker.py --kvm "$@"
 
 # Exercise the experimental direct serial diagnostic on real x86-64 KVM.
 [group('Development')]

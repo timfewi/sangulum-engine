@@ -19,6 +19,7 @@ priv struct DmaRange {
     at: u64,
     size: u64,
     writable: bool = false,
+    shared_source: bool = false,
 }
 
 priv fn reserve_dma(mut ranges: Vec<DmaRange>, span: DmaRange, alignment: u64) fails { Problem } {
@@ -27,6 +28,9 @@ priv fn reserve_dma(mut ranges: Vec<DmaRange>, span: DmaRange, alignment: u64) f
     }
     for other in ranges {
         if span.at < other.at + other.size && other.at < span.at + span.size {
+            if span.shared_source && other.shared_source && span.at == other.at {
+                continue
+            }
             fail problem("kvm_queue", "overlapping queue or request buffers")
         }
     }
@@ -69,6 +73,7 @@ priv fn descriptor_chain(table: [u8], head: u64, mut ranges: Vec<DmaRange>, mut 
             at: std.bytes.load_u64_le(table, pos),
             size: std.bytes.load_u32_le(table, pos + 8).to_u64(),
             writable: (flags & 2) != 0,
+            shared_source: !chain.is_empty() && flags == 1,
         }
         reserve_dma(mut ranges, span, 1)?
         chain.push(span)

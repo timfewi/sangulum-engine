@@ -192,7 +192,7 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
         if value.is_empty() || value.starts_with("--") {
             fail problem("usage", "unexpected or incomplete option '$flag'")
         }
-        if flag == "--backend" && req.backend.is_empty() && (value == "directory" || value == "firecracker")
+        if flag == "--backend" && req.backend.is_empty() && (value == "directory" || vm_backend(value))
             && op != "diff" && op != "export" && op != "replay" {
             req.backend = value
         } else if flag == "--name" && req.name.is_empty() && op != "capabilities" {
@@ -236,7 +236,7 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
     if op == "export" && req.output.is_empty() {
         fail problem("usage", "export requires --output FILE")
     }
-    if req.backend == "firecracker" && (!req.recipe.is_empty() || !req.reuse.is_empty()) {
+    if vm_backend(req.backend) && (!req.recipe.is_empty() || !req.reuse.is_empty()) {
         fail problem("unsupported", "build policies require the directory backend")
     }
     if !req.recipe.is_empty() {

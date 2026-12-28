@@ -73,8 +73,7 @@ priv fn private_file() -> std.os.Fd needs { Kvm } fails { Problem } {
     std.os.from_raw(raw)
 }
 
-priv fn format_fixture(program: str, source: str, disk: str) needs { std.sys.Process } fails { Problem } {
-    let mkfs = mkfs_command(program, source, disk)
+priv fn run_formatter(move mkfs: std.sys.Command) needs { std.sys.Process } fails { Problem } {
     mkfs.timeout_ns = 3_000_000_000
     let output = std.sys.Process.run_status(mkfs) catch {
         std.sys.IoError { kind: .TimedOut, .. } => fail problem("kvm_timeout", "host mkfs timed out"),
@@ -94,19 +93,33 @@ priv fn format_fixture(program: str, source: str, disk: str) needs { std.sys.Pro
     }
 }
 
-priv fn disk_fixture(dir: str) -> Vec<u8>
-    needs { Kvm, std.sys.Fs, std.sys.Process, std.os.Libc } fails { Problem, std.os.Errno, std.sys.IoError } {
+priv fn format_disk(program: str, source: str, disk: str) needs { std.sys.Process } fails { Problem } {
+    run_formatter(mkfs_command(program, source, disk))?
+}
+
+priv fn open_formatter(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     let path = "$dir/mkfs"
     let info = std.sys.Fs.lstat(path)?
     if !(info.kind is .File) || info.nlink != 1 || info.len == 0 || info.len > 1048576 || (info.mode & 64) == 0 {
         fail problem("invalid_image", "expected a regular executable mkfs")
     }
     let mkfs = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-    defer std.sys.Fs.close_quiet(move mkfs)
+    errdefer std.sys.Fs.close_quiet(move mkfs)
     if std.sys.Fs.stat_fd(mkfs)? != info
         || std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read_exact_at(mkfs, 0, info.len)?)) != mkfs_pin() {
         fail problem("invalid_image", "unexpected mkfs executable")
     }
+    move mkfs
+}
+
+priv fn formatter_path(mkfs: std.os.Fd) -> str {
+    "/proc/${std.os.current_pid()}/fd/${mkfs.borrow().raw_fd()}"
+}
+
+priv fn disk_fixture(dir: str) -> Vec<u8>
+    needs { Kvm, std.sys.Fs, std.sys.Process, std.os.Libc } fails { Problem, std.os.Errno, std.sys.IoError } {
+    let mkfs = open_formatter(dir)?
+    defer std.sys.Fs.close_quiet(move mkfs)
     let archive = Vec.zeroed_u8(7 * 512)
     fixture_entry(mut archive, 0, "workspace/", '5', "")
     fixture_entry(mut archive, 512, "workspace/value", '0', marker(41))
@@ -117,7 +130,7 @@ priv fn disk_fixture(dir: str) -> Vec<u8>
     let base = private_file()?
     defer std.os.close_quiet(move base)
     let fds = "/proc/${std.os.current_pid()}/fd"
-    format_fixture("$fds/${mkfs.borrow().raw_fd()}", "$fds/${seed.borrow().raw_fd()}", "$fds/${base.borrow().raw_fd()}")?
+    format_disk(formatter_path(mkfs), "$fds/${seed.borrow().raw_fd()}", "$fds/${base.borrow().raw_fd()}")?
     if std.sys.Fs.stat_fd(base)?.len != DISK_BYTES { fail problem("kvm_disk", "wrong formatted image size") }
     std.sys.Fs.read_exact_at(base, 0, DISK_BYTES)?
 }

@@ -5,9 +5,9 @@ Linux and uses [Blood](https://github.com/anomalyco/blood).
 
 The native Linux CLI prepares Git archives, forks writable directories
 and replays commands from saved inputs. Directory copies are the default
-and do not isolate processes or access to the host. An opt-in Firecracker
-backend restores a full guest checkpoint on Linux x86-64. Both backends
-are for trusted workloads.
+and do not isolate processes or access to the host. On Linux x86-64,
+Firecracker and the experimental direct KVM backend restore full guest
+checkpoints. Use trusted workloads only.
 
 ## Local forks
 
@@ -41,7 +41,7 @@ comparisons, retention, private paths, logs and exit codes.
 [Sanguis Build Tuner](https://github.com/timfewi/sanguis-build-tuner) uses
 the public CLI to compare compiler settings on fresh workspace forks.
 
-## Local KVM forks
+## Local VM forks
 
 Follow the [offline Firecracker setup](docs/firecracker.md) to assemble
 the pinned guest outside the checkout. With `SANGUIS_VM_DIR` set, check
@@ -50,6 +50,26 @@ the pinned guest outside the checkout. With `SANGUIS_VM_DIR` set, check
 Use `prepare --backend firecracker` to opt in and `exec BRANCH --backend
 firecracker -- COMMAND ...` to require guest execution. VM workspace paths
 are inside the guest; read command results from the host log paths.
+
+For the [experimental direct monitor](docs/cli-v1.md#experimental-kvm-backend),
+use the same bundle or assemble just `kernel`, `initrd` and `mkfs`.
+Use the [offline setup](docs/firecracker.md#local-setup) inputs for the
+kernel, BusyBox, TinyCC and formatter. Set `SANGUIS_VM_DIR` to a new
+absolute path outside the checkout and engine state for this packer command:
+
+```sh
+python3 guest/setup.py --backend kvm --out "$SANGUIS_VM_DIR" \
+  --kernel "$KERNEL" --busybox "$BUSYBOX" --tcc "$TCC" --mkfs "$MKFS"
+sanguis capabilities --backend kvm --json
+just test-kvm-backend
+sanguis prepare --backend kvm --source . --rev HEAD --name boot --json
+sanguis fork boot --name trial --json
+sanguis exec trial --backend kvm --json -- pwd
+```
+
+Check `available` before use. This backend requires the same host boot
+and compatible KVM state support across runs. Keep the bundle and state
+private. Restoring duplicates guest identities and random-generator state.
 
 ## Experimental direct KVM diagnostics
 

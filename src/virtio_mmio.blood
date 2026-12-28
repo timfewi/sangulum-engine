@@ -2,7 +2,9 @@ namespace sanguis
 
 priv const BLOCK_BASE: u64 = 0xc0001000
 priv const BLOCK_IRQ: u32 = 5
+priv const BLOCK_SIZE_MAX: u32 = 1 << 1
 priv const BLOCK_FLUSH: u32 = 1 << 9
+priv const BLOCK_FEATURES: u32 = BLOCK_SIZE_MAX | BLOCK_FLUSH
 
 @derive(std.Json, Eq)
 priv struct BlockStats {
@@ -30,9 +32,16 @@ priv struct BlockDevice {
     io: BlockStats = BlockStats {},
 }
 
+priv fn block_negotiated(dev: BlockDevice) -> bool {
+    dev.version == 1 && dev.features == BLOCK_FEATURES
+}
+
 priv fn check_block_ready(dev: BlockDevice) fails { Problem } {
     if dev.status != 15 || !dev.queue.ready {
         fail problem("kvm_disk", "guest reached READY without an active virtio block queue")
+    }
+    if !block_negotiated(dev) {
+        fail problem("unsupported_snapshot", "incompatible virtio block features")
     }
 }
 
@@ -50,7 +59,7 @@ priv fn read_block(dev: BlockDevice, reg: u64) -> u32 fails { Problem } {
         0x004 => 2,
         0x008 => 2,
         0x00c => 0x5347,
-        0x010 => match dev.device_word { 0 => BLOCK_FLUSH, 1 => 1, _ => 0 },
+        0x010 => match dev.device_word { 0 => BLOCK_FEATURES, 1 => 1, _ => 0 },
         0x034 => if dev.selected == 0 { QUEUE_MAX.to_u32() } else { 0 },
         0x044 => if dev.selected == 0 && dev.queue.ready { 1 } else { 0 },
         0x060 => if dev.irq { 1 } else { 0 },
@@ -58,6 +67,7 @@ priv fn read_block(dev: BlockDevice, reg: u64) -> u32 fails { Problem } {
         0x0fc => 0,
         0x100 => (DISK_BYTES / 512).to_u32(),
         0x104 => 0,
+        0x108 => REQUEST_MAX.to_u32(),
         _ => fail problem("kvm_mmio", "unsupported block register read $reg"),
     }
 }
@@ -71,7 +81,7 @@ priv fn block_status(mut dev: BlockDevice, value: u32) fails { Problem } {
     let valid = match dev.status {
         0 => value == 1,
         1 => value == 3,
-        3 => value == 11 && dev.version == 1 && dev.features == BLOCK_FLUSH,
+        3 => value == 11 && block_negotiated(dev),
         11 => value == 15 && dev.queue.ready,
         _ => false,
     }
@@ -108,7 +118,7 @@ priv fn write_block(mut dev: BlockDevice, reg: u64, value: u32) fails { Problem 
         0x024 => dev.driver_word = value,
         0x020 => {
             if dev.status != 3 { fail problem("kvm_mmio", "driver features outside negotiation") }
-            if dev.driver_word == 0 && (value & BLOCK_FLUSH) == value {
+            if dev.driver_word == 0 && (value & BLOCK_FEATURES) == value {
                 dev.features = value
             } else if dev.driver_word == 1 && value == 1 {
                 dev.version = value

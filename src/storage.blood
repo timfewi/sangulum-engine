@@ -92,7 +92,7 @@ priv fn load(home: str, name: str) -> Report needs { std.sys.Fs } fails { std.sy
         fail problem("invalid_state", "inconsistent manifest: $name")
     }
     require_dir(root)?
-    if report.backend == "firecracker" {
+    if vm_backend(report.backend) {
         if report.vm.is_none() || report.workspace_path != "/data/workspace" {
             fail problem("invalid_state", "inconsistent VM manifest: $name")
         }
@@ -160,7 +160,7 @@ priv fn retire(home: str, report: Report) needs { std.sys.Fs, std.sys.Process, s
 }
 
 priv fn operate(home: str, req: Request) -> Report
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc }
+    needs { Kvm, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { std.sys.IoError, Problem } {
     let name = req.name
     let .Some(lock) = std.sys.Fs.try_lock_path("$home/locks/$name")? else {
@@ -194,7 +194,7 @@ priv fn operate(home: str, req: Request) -> Report
         wait_runner(home, name)?
     }
     if req.operation == "inspect" {
-        if report.backend == "firecracker" { validate_vm(home, report)? }
+        if vm_backend(report.backend) { validate_vm(home, report)? }
         return report
     }
     if report.kind != "branch" {
@@ -205,7 +205,7 @@ priv fn operate(home: str, req: Request) -> Report
         report.state = "dropped"
         return report
     }
-    if report.backend == "firecracker" {
+    if vm_backend(report.backend) {
         vm_run(home, req, mut report)?
         save(home, report)?
         prune_generations(home, report)?

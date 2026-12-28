@@ -11,7 +11,7 @@ test "guest replies bind the request, instance, sequence and output" {
     assert (try guest_reply(line, "request", "sibling", 7)).is_err()
     assert (try guest_reply(line, "request", "instance", 8)).is_err()
     assert (try guest_reply(line.replace("11", "10"), "request", "instance", 7)).is_err()
-    for fields in ["256 x x", "0 x! x", "0 x", "0 x x x"] {
+    for fields in ["256 x x", "00 x x", "0 x! x", "0 xAB== x", "0 x xYQ", "0 x", "0 x x x"] {
         let body = "SG1 request instance 7 $fields"
         assert (try guest_reply("$body ${fingerprint(body)}", "request", "instance", 7)).is_err()
     }
@@ -19,14 +19,37 @@ test "guest replies bind the request, instance, sequence and output" {
 
 test "backend selection defaults to directories and rejects ambiguous options" {
     let request = parse(["capabilities"], false, [])?
-    provide { std.sys.Env.Test, std.sys.MemFs } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test } {
         let info = backend_info(request.backend)
         assert info.available && info.backend == "directory"
         assert info.capabilities.filesystem_snapshot && !info.capabilities.memory_snapshot
         assert !info.capabilities.process_resume && !info.capabilities.hardware_isolation
         assert !backend_info("firecracker").available
+        let direct = backend_info("kvm")
+        assert !direct.available && !direct.reason.is_empty()
+        assert direct.experimental == .Some(true) && direct.format == LINUX_FORMAT
     }
     assert (try parse(["capabilities", "--backend", "other"], false, [])).is_err()
     assert (try parse(["exec", "job", "--backend", "firecracker", "--backend", "directory"], true, ["pwd"])).is_err()
     assert (try parse(["exec", "job", "--backend", "firecracker", "--reuse", "observe"], true, ["pwd"])).is_err()
+}
+
+test "a direct VM worker cannot return success from a different exchange" {
+    let request = DirectRequest {
+        name: "trial", id: "instance", generation: "next", nonce: "token", source: .None, argv: ["true"],
+    }
+    let response = DirectResult {
+        id: "instance", nonce: "token", generation: "next", sequence: 1,
+        exchange: VmExchange {
+            reply: GuestReply { code: 23, out: [255], err: [] },
+            started_at_ns: 1, finished_at_ns: 10, duration_ns: 9,
+        },
+    }
+    let output = std.json.encode(response)
+    assert direct_result(output, request, 1)?.reply.code == 23
+    assert (try direct_result(output, request, 2)).is_err()
+    assert (try direct_result("{}", request, 1)).is_err()
+    for token in ["instance", "next", "token"] {
+        assert (try direct_result(output.replace("\"$token\"", "\"other\""), request, 1)).is_err()
+    }
 }

@@ -1,7 +1,7 @@
 # Sanguis Engine
 
 The [README](../README.md) covers setup, directory forks, replay and opt-in
-KVM guests. Both backends require trusted workloads. The default directory
+KVM guests. All backends require trusted workloads. The default directory
 backend has no VM or process isolation.
 The vendored [Blood guidance](../.agents/skills/blood/SKILL.md)
 and examples are upstream references, not project sources or tests.
@@ -42,52 +42,11 @@ branch inputs before launch, redirects declared paths and records logs and
 results. A short-lived supervisor holds a second lease and watches a pipe
 from the CLI so even an abrupt client exit cancels the command group.
 
-## Firecracker backend
+## VM backends
 
-The [client contract](../docs/firecracker.md) covers the optional local
-bundle and limits. [VM storage](../src/vm.blood) checks pinned inputs,
-reports capabilities and validates stopped generations. Named operations
-inherit the backend and can assert it explicitly. [Snapshots](../src/snapshot.blood)
-copy state, RAM and disk offline; [publication](../src/storage.blood)
-switches the manifest after the new generation is complete. A failed
-restore never dispatches the command to the directory runner.
-Both Linux cold boots use `linux_arguments()` in VM storage to skip the
-absent keyboard probe. Full restores retain the original guest command line.
-
-The [VMM adapter](../src/firecracker.blood) uses a private Unix socket,
-relative drive path, serial pipes and a full paused snapshot per command.
-It retries transient initial connects before sending the first request,
-and keeps Firecracker logs separate from the guest serial stream.
-The [offline packer](../guest/setup.py) includes the [worker](../guest/init.sh)
-in a deterministic initramfs. The worker syncs and unmounts before replying.
-[Transport](../src/guest.blood) and [native tests](../src/guest_tests.blood)
-bind replies to instance, request and resumed sequence. `just test-firecracker`
-runs [real KVM clients](../tests/firecracker.py) including parallel cold
-starts, overlapping restores, interruption and [TinyCC builds](../fixtures/tiny/build.sh)
-against both backends. These checks are opt-in.
-
-## Experimental direct KVM diagnostics
-
-[Blood](../src/kvm_abi.blood) binds [ioctls and memory](../native/kvm.c).
-The [self-test](../src/kvm.blood) drains I/O before two restores.
-[Bounds](../src/kvm_tests.blood) and [hardware](../tests/kvm.py) tests cover it.
-
-The [worker](../src/linux_boot.blood) owns watchdogs and teardown;
-the [loader](../src/linux_loader.blood) checks [pins](../src/vm.blood).
-[CPU setup](../src/linux_cpu.blood) enters long mode. [COM1](../src/linux_serial.blood)
-gates commands on READY. [Live checks](../tests/kvm_boot.py) cover shutdown.
-
-The [disk witness](../src/linux_disk.blood) runs pinned `mkfs` on the host.
-[MMIO](../src/virtio_mmio.blood) handles IRQs; the [queue](../src/virtio_queue.blood)
-checks DMA. Tests cover [bounds](../src/virtio_tests.blood) and [writes](../tests/kvm_disk.py).
-
-## Direct Linux restore
-
-[Full images](../src/linux_image.blood) bind drained SG1 devices, RAM,
-disk and [KVM state](../src/linux_state.blood) to one host boot.
-[Restores](../src/linux_restore.blood) check RAM and disk forks.
-[Linux tests](../src/linux_tests.blood) cover framing and corruption;
-`just test-kvm-restore` checks [live forks](../tests/kvm_restore.py).
+See [Linux guests](virtualization.md) for Firecracker, experimental direct
+KVM, shared storage, SG1, diagnostics and the live conformance gates.
+The [CLI contract](../docs/cli-v1.md) treats VM workspace paths as guest-only.
 
 ## Checkpoints and replay
 
