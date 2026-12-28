@@ -65,15 +65,23 @@ absolute path outside the checkout and engine state for this packer command:
 python3 guest/setup.py --backend kvm --out "$SANGUIS_VM_DIR" \
   --kernel "$KERNEL" --busybox "$BUSYBOX" --tcc "$TCC" --mkfs "$MKFS"
 sanguis capabilities --backend kvm --json
-just test-kvm-backend
+just test-kvm-backend --shared
+just test-kvm-backend --specific
 sanguis prepare --backend kvm --source . --rev HEAD --name boot --json
 sanguis fork boot --name trial --json
 sanguis exec trial --backend kvm --json -- pwd
 ```
 
+Run both test commands for full coverage in two shorter sessions. `--shared`
+runs the common VM tests on direct KVM; `--specific` runs the direct-only
+checks. Use each flag alone. `just test-kvm-backend` still runs everything
+in one session. For one test, use `just test-kvm-backend Kvm.test_dependent_build_publication`.
+
 Check `available` before use. This backend requires the same host boot
 and compatible KVM state support across runs. Keep the bundle and state
 private. Restoring duplicates guest identities and random-generator state.
+For either VM backend, see [dependent edits](docs/firecracker.md#dependent-edits)
+for a TinyCC example and how to choose where to checkpoint.
 
 ## Experimental direct KVM diagnostics
 

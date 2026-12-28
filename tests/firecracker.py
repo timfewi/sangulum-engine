@@ -20,6 +20,22 @@ from clients import CLI, ClientCase, ROOT
 
 
 BUILD = ["sh", "-ec", (ROOT / "fixtures/tiny/build.sh").read_text(), "build", "42"]
+TINY_SEED = "sh fixtures/tiny/build.sh 41; echo 41 >/tmp/ram; echo 41 >disk"
+TINY_EDITS = """
+for expected in "$@"; do
+    previous=0
+    ./tiny || previous=$?
+    test "$previous" = "$expected" || exit 23
+    test "$(cat /tmp/ram)" = "$previous"
+    test "$(cat disk)" = "$previous"
+    next=$((previous + 1))
+    echo "sequence=$SANGUIS_SEQUENCE"
+    sh fixtures/tiny/build.sh "$next"
+    echo "$next" >/tmp/ram
+    echo "$next" >disk
+done
+"""
+TINY_PROOF = 'cat /tmp/ram disk; result=0; ./tiny || result=$?; echo "$result"'
 
 
 def digest(path):
@@ -713,6 +729,53 @@ class VmConformance:
         self.check_image(base)
         self.call("drop", "trial")
 
+    def test_dependent_build_publication(self):
+        limits = self.limit_args(workers=1, cpu=1, memory=512, disk=640, job_cpu=1, job_memory=256, job_disk=130)
+        policy = self.call(*limits)["policy"]
+        base = self.call(*self.prepare, *self.vm, "--", "sh", "-ec", TINY_SEED)
+        self.output(base, b"result=41\n")
+        self.assertEqual(base["vm"]["sequence"], 1)
+        edit = ["exec", "trial", *self.vm, "--", "sh", "-ec", TINY_EDITS, "edit"]
+        for groups in [((41, 42),), ((41,), (42,))]:
+            with self.subTest(groups=groups):
+                branch = self.call("fork", "base", "--name", "trial")
+                self.assertEqual(branch["parent_id"], base["id"])
+                for sequence, group in enumerate(groups, 2):
+                    previous = branch
+                    branch = self.call(*edit, *map(str, group))
+                    self.assertEqual(branch["vm"]["sequence"], sequence)
+                    self.assertNotEqual(branch["vm"]["generation"], previous["vm"]["generation"])
+                    self.assertEqual(branch["run_ids"], [*previous["run_ids"], branch["run"]["run_id"]])
+                    expected = "".join(f"sequence={sequence}\nresult={n + 1}\n" for n in group)
+                    self.output(branch, expected.encode())
+                saved = self.call("checkpoint", "trial", "--name", "saved")
+                self.assertEqual(saved["source_run_id"], branch["run"]["run_id"])
+                self.assertEqual(saved["vm"]["sequence"], 1 + len(groups))
+                self.call("drop", "trial")
+                child = self.call("fork", "saved", "--name", "child")
+                self.assertEqual(child["parent_id"], saved["id"])
+                proof = self.call("exec", "child", *self.vm, "--", "sh", "-ec", TINY_PROOF)
+                self.assertEqual(proof["vm"]["sequence"], 2 + len(groups))
+                self.output(proof, b"43\n43\n43\n")
+                self.call("drop", "child")
+                self.call("gc", "--collect", "--expire", "saved")
+
+        self.call("fork", "base", "--name", "trial")
+        failed = self.call(*edit, "41", "41", code=23)
+        self.assertEqual(failed["run"]["exit_code"], 23)
+        self.output(failed, b"sequence=2\nresult=42\n")
+        self.assertEqual(self.call("inspect", "trial")["vm"], failed["vm"])
+        partial = self.call("exec", "trial", *self.vm, "--", "sh", "-ec", TINY_PROOF)
+        self.assertEqual(partial["vm"]["sequence"], 3)
+        self.output(partial, b"42\n42\n42\n")
+        self.assertEqual(self.call("inspect", "base")["vm"], base["vm"])
+        self.check_image(base)
+        self.call("drop", "trial")
+        self.call("gc", "--collect", "--expire", "base")
+        self.assertEqual(self.call("list")["objects"], [])
+        self.assertEqual(self.call("gc", "--dry-run")["candidates"], [])
+        self.assertEqual(self.counters(0, 0, 0, 0)["policy"], policy)
+
     def test_first_correct_build(self):
         self.env["PATH"] = f"{self.bundle}:{self.env['PATH']}"
         samples = {}
@@ -1091,4 +1154,13 @@ if __name__ == "__main__":
     direct = "--kvm" in sys.argv
     if direct:
         sys.argv.remove("--kvm")
-    unittest.main(defaultTest="Kvm" if direct else "Firecracker", verbosity=2)
+    default = "Kvm" if direct else "Firecracker"
+    if "--shared" in sys.argv or "--specific" in sys.argv:
+        if not direct:
+            raise SystemExit("--shared and --specific require --kvm (just test-kvm-backend)")
+        if len(sys.argv) != 2:
+            raise SystemExit("use --shared or --specific alone, without test names or other options")
+        specific = sys.argv.pop() == "--specific"
+        default = [f"Kvm.{name}" for name in unittest.defaultTestLoader.getTestCaseNames(Kvm)
+                   if (name in vars(Kvm)) == specific]
+    unittest.main(defaultTest=default, verbosity=2)

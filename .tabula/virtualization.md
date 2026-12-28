@@ -80,6 +80,10 @@ time checks, register counts and corruption.
 `just test-firecracker` and `just test-kvm-backend` run [shared clients](../tests/firecracker.py)
 for parallel cold starts, concurrent restores, checkpoint lineage, rollback,
 client loss, live capacity and image limits, and [TinyCC builds](../fixtures/tiny/build.sh).
+The [dependent edits example](../docs/firecracker.md#dependent-edits)
+uses one publication per `exec`. The tests check guest sequences, partial
+effects on nonzero exit and the restored executable, RAM and disk after
+checkpointing and dropping the source branch.
 Both suites interrupt publication on each side of the name switch and
 exercise idle collection, damaged images, substituted paths, retry at the
 original disk limit and expiry. Inotify, pidfds and child subreaping cover
@@ -87,6 +91,12 @@ controller launch, snapshot creation, permission changes and client loss.
 The direct gates also exercise a three-file bundle, stalled workers,
 guest queue limits, large writes and restored reads, 16-bit ring wrap,
 transfer-budget rollback and committed guest disk-full errors.
+
+For shorter runs, use `just test-kvm-backend --shared` and
+`just test-kvm-backend --specific` as in the [quickstart](../README.md#local-vm-forks).
+The test runner partitions unittest discovery on `Kvm` into inherited
+methods and methods declared on `Kvm`. Each flag stands alone. With neither
+flag, the full suite and named unittest selections still work.
 
 The [self-test](../src/kvm.blood) drains I/O before two restores; see
 [bounds](../src/kvm_tests.blood) and [hardware tests](../tests/kvm.py).

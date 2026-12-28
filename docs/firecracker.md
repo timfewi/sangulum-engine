@@ -102,6 +102,57 @@ logs. Fork measurements exclude creating the reusable base. The tests use a
 fresh clone of local HEAD and pass the same script text as argv in all cases.
 These are samples, not a speed guarantee.
 
+## Dependent edits
+
+Choose the point you need to recover from on either VM backend:
+
+- **Fresh start:** `prepare` for a new revision, changed boot inputs or a
+  clean one-off build. A single command can run during preparation.
+- **Independent alternatives:** `fork` the same base for each trial. To
+  reuse a checked branch result, `checkpoint` it first, then fork that base.
+- **Dependent steps:** use separate `exec` calls if you need to see a
+  result, decide the next edit or recover between steps. Each completed
+  call replaces the branch checkpoint. Use `checkpoint` to keep an older
+  version by name before continuing.
+- **Fixed sequence:** if the steps are known up front and safe to repeat
+  together, one bounded `exec` avoids restoring and snapshotting between
+  edits. The first result is only available to the client at the end.
+
+From the engine checkout, use fresh names and the matching `firecracker`
+or `kvm` bundle. Stop on any failure. This fixed script checks the previous
+executable, RAM and disk before each [build and run](../fixtures/tiny/build.sh).
+Pass only the expected values, never arbitrary or model-generated commands.
+
+```sh
+backend=firecracker
+sanguis prepare --backend "$backend" --source . --rev HEAD --name seed --json \
+  -- sh -ec 'sh fixtures/tiny/build.sh 41; echo 41 >/tmp/ram; echo 41 >disk'
+sanguis fork seed --name edits --json
+sanguis exec edits --backend "$backend" --json -- sh -ec '
+  for expected in "$@"; do
+    previous=0
+    ./tiny || previous=$?
+    test "$previous" = "$expected"
+    test "$(cat /tmp/ram)" = "$previous"
+    test "$(cat disk)" = "$previous"
+    next=$((previous + 1))
+    sh fixtures/tiny/build.sh "$next"
+    echo "$next" >/tmp/ram
+    echo "$next" >disk
+  done' edit 41 42
+```
+
+Check exit 0, `vm.sequence: 2` and both lines (`result=42`, `result=43`)
+in `run.stdout_path` before dropping `edits`. To publish 42 before starting
+43, use two `exec` calls on a fresh fork, first ending in `edit 41`, then
+`edit 42`. Check each response; the final sequence is 3.
+
+The group shares one command's time, I/O and output limits. It has one
+publication point, **no per-edit recovery** and no running VM between calls.
+Cancellation before publication leaves the previous checkpoint. A normal
+nonzero guest exit **commits partial effects**, even with `sh -e`. Inspect
+the branch after a lost response before [retrying](#recovery).
+
 ## Snapshot and execution contract
 
 - New preparations use the [shared Linux command line](cli-v1.md#experimental-direct-linux-boot)
