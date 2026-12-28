@@ -1,0 +1,186 @@
+namespace sanguis
+
+@derive(Copy)
+priv enum FcMethod {
+    Put,
+    Patch,
+}
+
+priv fn api_error(endpoint: str, action: str, error: std.os.Errno) -> Problem {
+    problem("vmm_api", "/$endpoint: $action: ${error.name()} (errno ${error.code})")
+}
+
+priv fn start_api(socket: str, endpoint: str, mut child: std.sys.IoChild) -> std.os.Fd
+    needs { std.os.Libc, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let deadline = std.sys.Clock.now().saturating_add(3_000_000_000)
+    loop {
+        return std.os.unix_connect_nonblocking(socket) catch {
+            error => {
+                let code = error.code
+                if code != std.os.ENOENT && code != std.os.ECONNREFUSED
+                    && code != std.os.EAGAIN && code != std.os.EINPROGRESS {
+                    fail api_error(endpoint, "connect failed", error)
+                }
+                if child.try_wait()? is .Some(exit) {
+                    fail api_error(endpoint, "Firecracker exited (${status(exit)}) before connect", error)
+                }
+                let remaining = deadline.saturating_sub(std.sys.Clock.now())
+                if remaining > 0 {
+                    std.sys.Clock.sleep(std.time.nanos(std.num.min(remaining, 5_000_000)))
+                }
+                if std.sys.Clock.now() >= deadline {
+                    fail api_error(endpoint, "connect timed out", error)
+                }
+                continue
+            },
+        }
+    }
+}
+
+priv fn fc_api(socket: str, verb: FcMethod, endpoint: str, body: str)
+    needs { std.os.Libc } fails { Problem, std.sys.IoError } {
+    let fd = std.os.unix_connect_nonblocking(socket) catch {
+        error => fail api_error(endpoint, "connect failed", error),
+    }
+    fc_exchange(move fd, verb, endpoint, body)?
+}
+
+priv fn fc_exchange(move fd: std.os.Fd, verb: FcMethod, endpoint: str, body: str)
+    needs { std.os.Libc } fails { Problem, std.sys.IoError } {
+    defer std.os.close_quiet(move fd)
+    std.os.fcntl_nonblocking(fd.borrow().raw_fd(), false) catch {
+        error => fail api_error(endpoint, "socket setup failed", error),
+    }
+    let method = if verb is .Put { "PUT" } else { "PATCH" }
+    let request = "$method /$endpoint HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    std.os.send_all(fd, request) catch {
+        error => fail api_error(endpoint, "send failed", error),
+    }
+    let response = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let count = std.sys.read_fd_within(fd.borrow().raw_fd(), endpoint, mut response, 5_000_000_000, false)?
+        let text = response.to_str() catch {
+            std.Malformed { .. } => fail problem("vmm_api", "/$endpoint: invalid API response"),
+        }
+        if text.contains("\r\n\r\n") {
+            if !text.starts_with("HTTP/1.1 204 ") {
+                let code = std.num.parse_u64(text.split(" ").get_cloned(1) ?? "") ?? 0
+                fail problem("vmm_api", "/$endpoint: unexpected HTTP status $code")
+            }
+            return
+        }
+        if count == 0 || response.len() > 8192 {
+            fail problem("vmm_api", "/$endpoint: incomplete response")
+        }
+    }
+}
+
+priv fn cold_boot(socket: str, bundle: str, mut child: std.sys.IoChild)
+    needs { std.os.Libc, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let kernel = std.json.encode("$bundle/kernel")
+    let initrd = std.json.encode("$bundle/initrd")
+    let args = "console=ttyS0 reboot=k panic=1 pci=off quiet rdinit=/init"
+    let endpoint = "machine-config"
+    let fd = start_api(socket, endpoint, mut child)?
+    fc_exchange(move fd, .Put, endpoint, "{\"vcpu_count\":1,\"mem_size_mib\":96}")?
+    fc_api(socket, .Put, "boot-source", "{\"kernel_image_path\":$kernel,\"initrd_path\":$initrd,\"boot_args\":\"$args\"}")?
+    fc_api(socket, .Put, "drives/data", "{\"drive_id\":\"data\",\"path_on_host\":\"disk\",\"is_root_device\":false,\"is_read_only\":false}")?
+    fc_api(socket, .Put, "actions", "{\"action_type\":\"InstanceStart\"}")?
+}
+
+priv fn restore_vm(socket: str, previous: str, mut child: std.sys.IoChild)
+    needs { std.os.Libc, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let state = std.json.encode("$previous/state")
+    let ram = std.json.encode("$previous/ram")
+    let memory = "{\"backend_type\":\"File\",\"backend_path\":$ram}"
+    let endpoint = "snapshot/load"
+    let fd = start_api(socket, endpoint, mut child)?
+    fc_exchange(move fd, .Put, endpoint, "{\"snapshot_path\":$state,\"mem_backend\":$memory,\"resume_vm\":true}")?
+}
+
+priv fn snapshot_vm(socket: str) needs { std.os.Libc } fails { Problem, std.sys.IoError } {
+    fc_api(socket, .Patch, "vm", "{\"state\":\"Paused\"}")?
+    fc_api(socket, .Put, "snapshot/create", "{\"snapshot_type\":\"Full\",\"snapshot_path\":\"state\",\"mem_file_path\":\"ram\"}")?
+    fc_api(socket, .Patch, "vm", "{\"state\":\"Resumed\"}")?
+}
+
+priv fn check_fc_format(bundle: str, dir: str) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let describe = std.sys.command("$bundle/firecracker")
+    describe.args = ["--describe-snapshot", "$dir/state"]
+    describe.env = .Some(["LC_ALL=C"])
+    describe.timeout_ns = 3_000_000_000
+    let version = tool(describe)?.lines().get_cloned(0) ?? ""
+    if version != "v13.0.0" {
+        fail problem("unsupported_snapshot", "unexpected Firecracker snapshot version")
+    }
+}
+
+priv fn firecracker(stage: VmStage, sequence: u64, argv: Vec<str>, mut report: Report)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc }
+    fails { Problem, std.sys.IoError } {
+    let nonce = fresh_id()?
+    let request = guest_request(nonce, report.id, argv)?
+    let dir = stage.dir
+    let bundle = stage.bundle
+    let directory = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move directory)
+    let socket = "/proc/self/fd/${directory.borrow().raw_fd()}/api.sock"
+    let cmd = std.sys.command("$bundle/setpriv")
+    cmd.args = ["--no-new-privs", "--pdeathsig=KILL", "--", "$bundle/firecracker",
+        "--api-sock", "api.sock", "--id", report.id.clone(), "--log-path", "vmm.log", "--level", "Warning"]
+    cmd.env = .Some(["LC_ALL=C"])
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = 35_000_000_000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .File { path: "$dir/vmm.log", append: true },
+        own_group: true, reset_sigpipe: true,
+    })?
+    defer std.sys.IoChild.abort(move child)
+    if stage.previous.is_empty() {
+        cold_boot(socket, bundle, mut child)?
+        let line = guest_line(mut child)?
+        if line != "SG1 READY" {
+            fail problem("guest_boot", "unexpected initial guest frame")
+        }
+    } else {
+        restore_vm(socket, stage.previous, mut child)?
+    }
+    let wall = std.time.wall_ns()
+    let start = std.sys.Clock.now()
+    child.write_all(request)?
+    let response = guest_line(mut child)?
+    let duration = std.sys.Clock.now() - start
+    let reply = guest_reply(response, nonce, report.id, sequence)?
+    let finished = std.time.wall_ns()
+    snapshot_vm(socket)?
+    child.write_all("STOP\n")?
+    let .Some(exit) = child.wait_within(4_000_000_000)? else {
+        fail problem("vmm_stop", "guest did not power off")
+    }
+    if status(exit) != 0 { fail problem("vmm_stop", "Firecracker exited unsuccessfully") }
+    if std.sys.Fs.exists("$dir/api.sock")? { std.sys.Fs.remove("$dir/api.sock")? }
+    std.sys.Fs.remove("$dir/vmm.log")?
+    check_fc_format(bundle, dir)?
+    if !argv.is_empty() {
+        let logs = "${stage.root}/logs"
+        let run = Run {
+            run_id: nonce.clone(), argv: argv.clone(), exit_code: .Some(reply.code),
+            started_at_ns: wall, finished_at_ns: finished, duration_ns: duration,
+            stdout_path: "$logs/$nonce.out", stderr_path: "$logs/$nonce.err",
+            stdout_sha256: std.enc.hex_32(std.crypto.sha256(reply.out)),
+            stderr_sha256: std.enc.hex_32(std.crypto.sha256(reply.err)),
+            summary: "guest command (exit ${reply.code})",
+            result: if reply.code == 0 { "success" } else { "failed" },
+            changes_error: "guest filesystem diff unavailable",
+            evidence_error: "guest tree digests unavailable",
+        }
+        std.sys.Fs.write_atomic(run.stdout_path, reply.out)?
+        std.sys.Fs.write_atomic(run.stderr_path, reply.err)?
+        report.ok = reply.code == 0
+        report.run_ids.push(nonce.clone())
+        report.runs.push(run.clone())
+        report.run = .Some(run)
+    } else if reply.code != 0 {
+        fail problem("guest_boot", "guest initialization failed")
+    }
+}

@@ -44,12 +44,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
 
 priv fn help() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let spec = cli.root("sanguis", "Sanguis Engine: local execution environments for coding agents.")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "prepare", "--source DIR --rev REV --name BASE [--recipe blood-v1 --package DIR --reuse MODE | -- SETUP...]")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "fork", "BASE --name BRANCH [--copy auto|full]")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "exec", "BRANCH -- COMMAND [ARG...]")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "inspect", "NAME")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "drop", "BRANCH")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "checkpoint", "BRANCH --name BASE")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "capabilities", "[--backend directory|firecracker]")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "prepare", "--source DIR --rev REV --name BASE [--backend directory|firecracker] [--recipe blood-v1 --package DIR --reuse MODE | -- SETUP...]")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "fork", "BASE --name BRANCH [--copy auto|full] [--backend TYPE]")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "exec", "BRANCH [--backend directory|firecracker] -- COMMAND [ARG...]")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "inspect", "NAME [--backend TYPE]")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "drop", "BRANCH [--backend TYPE]")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "checkpoint", "BRANCH --name BASE [--backend TYPE]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "list", "List named bases and branches")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "diff", "[LEFT] RIGHT")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "export", "[LEFT] RIGHT --output FILE")
@@ -69,7 +70,7 @@ priv fn help() -> u8 needs { std.sys.Env, std.sys.Stdio } {
 }
 
 priv fn dispatch(args: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let start = std.sys.Clock.now()
     let options: Vec<str> = []
     let argv: Vec<str> = []
@@ -89,6 +90,12 @@ priv fn dispatch(args: Vec<str>) -> u8
     let op = options.get_cloned(0) ?? ""
     let report = try {
         let req = parse(options, separated, move argv)?
+        if op == "capabilities" {
+            let info = backend_info(req.backend)
+            let text = if json { std.json.encode(info) } else { "${info.backend}: ${info.reason}" }
+            std.sys.Stdio.write_out("$text\n")?
+            return 0
+        }
         if op == "prepare" || op == "exec" || op == "replay" {
             for program in ["git", "sha256sum"] {
                 if std.sys.which(program, .AllowScripts).is_none() {
@@ -146,6 +153,9 @@ priv fn render(report: Report) -> str {
         return "dropped ${report.name}"
     }
     let text = "${report.kind} ${report.name} (${report.id}) ${report.state}: ${report.workspace_path}"
+    if report.vm is .Some(vm) {
+        text.push("\nfirecracker: ${vm.format}, stopped, sequence ${vm.sequence}")
+    }
     if report.operation == "prepare" {
         text.push("\nGit archive ${report.revision}: export attributes apply; submodule contents excluded")
     }

@@ -1,0 +1,32 @@
+namespace sanguis
+
+test "guest replies bind the request, instance, sequence and output" {
+    let payload = "SG1 request instance 7 11 xYQo= xAA=="
+    let line = "$payload ${fingerprint(payload)}"
+    let reply = guest_reply(line, "request", "instance", 7)?
+    assert reply.code == 11
+    assert reply.out == std.bytes.of_str("a\n")
+    assert reply.err == std.bytes.of_str("\0")
+    assert (try guest_reply(line, "next", "instance", 7)).is_err()
+    assert (try guest_reply(line, "request", "sibling", 7)).is_err()
+    assert (try guest_reply(line, "request", "instance", 8)).is_err()
+    assert (try guest_reply(line.replace("11", "10"), "request", "instance", 7)).is_err()
+    for fields in ["256 x x", "0 x! x", "0 x", "0 x x x"] {
+        let body = "SG1 request instance 7 $fields"
+        assert (try guest_reply("$body ${fingerprint(body)}", "request", "instance", 7)).is_err()
+    }
+}
+
+test "backend selection defaults to directories and rejects ambiguous options" {
+    let request = parse(["capabilities"], false, [])?
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let info = backend_info(request.backend)
+        assert info.available && info.backend == "directory"
+        assert info.capabilities.filesystem_snapshot && !info.capabilities.memory_snapshot
+        assert !info.capabilities.process_resume && !info.capabilities.hardware_isolation
+        assert !backend_info("firecracker").available
+    }
+    assert (try parse(["capabilities", "--backend", "other"], false, [])).is_err()
+    assert (try parse(["exec", "job", "--backend", "firecracker", "--backend", "directory"], true, ["pwd"])).is_err()
+    assert (try parse(["exec", "job", "--backend", "firecracker", "--reuse", "observe"], true, ["pwd"])).is_err()
+}

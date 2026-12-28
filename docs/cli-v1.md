@@ -1,7 +1,9 @@
 # Sanguis CLI v1
 
-Local Linux directories, trusted workloads only. Set `SANGUIS_HOME` to an
-absolute, canonical, dedicated private directory outside the source checkout.
+Local Linux directories by default, trusted workloads only. For the opt-in
+KVM backend see [Firecracker setup and commands](firecracker.md).
+Set `SANGUIS_HOME` to an absolute, canonical, dedicated private directory
+outside the source checkout.
 Use the same root for all clients. Use a fresh name for each preparation.
 Run inside `devenv shell` or supply Git, GNU tar, GNU coreutils (`cp`,
 `chmod`, `sha256sum`) and GNU findutils (`find`) on `PATH`. The runner
@@ -24,6 +26,16 @@ executable. No shell is implied. `prepare` may omit `--` and setup entirely.
 Names match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. Use names for CLI operands
 and opaque IDs for comparisons. Unknown options and invalid names fail.
 
+- `capabilities [--backend directory|firecracker] --json` needs no state home.
+  The response has `schema_version: 1`, `operation: "capabilities"`, `ok`,
+  `backend`, `available`, `reason` and `capabilities`. A successful query
+  can report `available: false`. Check it before selecting a backend.
+- `prepare` and `capabilities` default to `directory`. `fork`, `checkpoint`,
+  `exec`, `inspect` and `drop` inherit the named object's backend. On these
+  operations `--backend` asserts a match (`backend_mismatch` otherwise).
+  There is no VM-to-directory fallback. The host path, environment, replay
+  and evidence rules below describe directories. See [VM semantics](firecracker.md)
+  for guest paths, limits, quiescence and recovery.
 - `prepare` requires `--source`, `--rev`, `--name`. It imports a local Git
   commit with `git archive`, excluding uncommitted changes and `.git`.
   Archive attributes apply; submodule contents are not fetched (see
@@ -68,6 +80,7 @@ For `prepare`, `fork`, `checkpoint`, `exec`, `replay` and `inspect`, use these t
 | `run_ids`, `runs`                   | Ordered arrays of run IDs and run objects for this object only                                  |
 | `run`                               | Latest run object or `null` if none                                                             |
 | `work`                              | Optional observation or [shared build decision](#optional-shared-builds); otherwise `null`      |
+| `backend`, `vm`                     | `directory` with `null`, or `firecracker` with [snapshot metadata](firecracker.md)              |
 | `duration_ns`                       | Integer monotonic elapsed time of this operation                                                |
 | `capabilities`                      | Boolean flags: `filesystem_snapshot`, `memory_snapshot`, `process_resume`, `hardware_isolation` |
 
@@ -89,7 +102,7 @@ directory. These roots are copied with the workspace, unlike the run logs.
 `PWD` is the workspace. Inherited `GIT_*`, `TAR_OPTIONS`, `TEMP` and `TMP`
 are removed. Use `env KEY=value ...` after `--` for explicit overrides.
 
-`backend` is `directory`. Only the directory snapshot capability is true.
+With `backend: "directory"` only `filesystem_snapshot` is true.
 There is no process or VM isolation. `unmanaged_paths` names potentially
 shared locations, not a trace of accesses. Host tools, `HOME`, other
 environment and undeclared paths can be shared. Keep commands in the
@@ -119,7 +132,7 @@ and error envelope. All paths in file changes are workspace-relative.
   and private roots in a new base. `source_id` records the originating branch,
   `parent_id` the preceding base. The branch stays editable and droppable.
   `source_run_id` is the latest run at checkpoint time, if any. `fork`
-  accepts any named base. `list` returns `objects` with names, IDs, kinds,
+  accepts any named base. `list` returns `objects` with names, IDs, backends, kinds,
   lineage, workspace paths and run IDs. An in-progress replay is unpublished.
 - `diff LEFT RIGHT` compares current workspaces, including direct edits.
   `diff BRANCH` compares with its parent. `changes` contains `{status,path}`

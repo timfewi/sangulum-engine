@@ -83,11 +83,13 @@ priv struct Report {
     duration_ns: u64 = 0,
     capabilities: Capabilities = Capabilities {},
     backend: str = "directory",
+    vm: Option<VmSnapshot> = .None,
     unmanaged_paths: Vec<str> = ["HOME", "PATH", "undeclared host paths"],
 }
 
 priv struct Request {
     operation: str,
+    backend: str = "",
     name: str = "",
     base: str = "",
     source: str = "",
@@ -122,7 +124,7 @@ priv fn valid_name(name: str) -> bool {
 
 priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Request fails { Problem } {
     let op = options.get_cloned(0) ?? ""
-    let verbs: Vec<str> = ["prepare", "fork", "exec", "inspect", "drop", "checkpoint", "list", "replay", "gc", "diff", "export"]
+    let verbs: Vec<str> = ["prepare", "fork", "exec", "inspect", "drop", "checkpoint", "list", "replay", "gc", "diff", "export", "capabilities"]
     if !verbs.contains(op) {
         fail problem("usage", "unknown operation '$op'; see sanguis --help")
     }
@@ -153,7 +155,7 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
         return req
     }
     let i: u64 = 1
-    if op != "prepare" {
+    if op != "prepare" && op != "capabilities" {
         let name = options.get_cloned(i) ?? ""
         if !valid_name(name) {
             fail problem("usage", "invalid or missing name")
@@ -178,7 +180,10 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
         if value.is_empty() || value.starts_with("--") {
             fail problem("usage", "unexpected or incomplete option '$flag'")
         }
-        if flag == "--name" && req.name.is_empty() {
+        if flag == "--backend" && req.backend.is_empty() && (value == "directory" || value == "firecracker")
+            && op != "diff" && op != "export" && op != "replay" {
+            req.backend = value
+        } else if flag == "--name" && req.name.is_empty() && op != "capabilities" {
             req.name = value
         } else if op == "prepare" && flag == "--rev" && req.rev.is_empty() {
             req.rev = value
@@ -209,6 +214,7 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
         }
         i += 2
     }
+    if op == "capabilities" { return req }
     if !valid_name(req.name) || req.name == req.base {
         fail problem("usage", "invalid or missing destination name")
     }
@@ -217,6 +223,9 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
     }
     if op == "export" && req.output.is_empty() {
         fail problem("usage", "export requires --output FILE")
+    }
+    if req.backend == "firecracker" && (!req.recipe.is_empty() || !req.reuse.is_empty()) {
+        fail problem("unsupported", "build policies require the directory backend")
     }
     if !req.recipe.is_empty() {
         if separated {

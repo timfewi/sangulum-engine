@@ -1,0 +1,170 @@
+# Firecracker reference backend (CLI v1)
+
+Opt in on Linux x86-64 with local read/write KVM access. Use only trusted
+archives, commands, guest tools and local state. There is no guest network,
+host filesystem share or host command fallback. The directory backend remains
+the default. No daemon is needed.
+
+## Local setup
+
+Use the development shell for `just build`. In the engine checkout, set
+`FC` and `KERNEL` to local files:
+
+- The extracted `firecracker-v1.19.0-x86_64` from the
+  [upstream release](https://github.com/firecracker-microvm/firecracker/releases/tag/v1.19.0).
+  The x86-64 archive SHA-256 is
+  `400ed33374acad0ab938d0462bfcc4b86a972ea0ae36c8caaab2cf9dc9df5d4a`.
+- The [5.10.271 no-ACPI x86-64 ELF](https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/20261223-b7cee793f541-0/x86_64/vmlinux-5.10.271-no-acpi),
+  SHA-256 `c16e66f1faa4f248c99073298b8e80eecedaf2d6269729a74fb503f2f5c0f37a`.
+
+If the locked tools are missing, you can build them first from cached
+inputs. Omit `--offline` only if you want Nix to fetch missing inputs.
+
+```sh
+nix build --offline --no-link --inputs-from . \
+  'nixpkgs#pkgsStatic.busybox' 'nixpkgs#pkgsStatic.tinycc.out' \
+  'nixpkgs#e2fsprogs.bin' 'nixpkgs#util-linux.bin' --print-out-paths
+```
+
+The following offline example resolves **already present** outputs from
+the project's locked nixpkgs. Keep the corresponding store closures available
+on this host: `mkfs.ext4` and `setpriv` are host tools, not guest binaries.
+The [packer](../guest/setup.py) checks the individual hashes, builds a
+deterministic `newc` initramfs with [the worker](../guest/init.sh), static
+BusyBox and static TinyCC, and copies a host `tcc` for comparison. No image
+mounting, network setup or privileged helper is needed. Use a new canonical
+absolute destination outside the checkout and separate from engine state.
+
+```sh
+work=$(mktemp -d)
+export SANGUIS_HOME="$work/state" SANGUIS_VM_DIR="$work/boot"
+pin() { nix eval --offline --inputs-from . --raw "nixpkgs#$1.outPath"; }
+BUSYBOX=$(pin pkgsStatic.busybox)/bin/busybox
+TCC=$(pin pkgsStatic.tinycc.out)/bin/tcc
+MKFS=$(pin e2fsprogs.bin)/bin/mkfs.ext4
+SETPRIV=$(pin util-linux.bin)/bin/setpriv
+python3 guest/setup.py --out "$SANGUIS_VM_DIR" --firecracker "$FC" \
+  --kernel "$KERNEL" --busybox "$BUSYBOX" --tcc "$TCC" \
+  --mkfs "$MKFS" --setpriv "$SETPRIV"
+sanguis capabilities --backend firecracker --json
+just test-firecracker
+```
+
+`capabilities` reports `backend`, `available`, `reason`, and four support
+flags. The Firecracker probe checks platform, private bundle path, file
+types, executable bits, pinned hashes and read/write access to `/dev/kvm`.
+It does not launch a VMM or check CPU compatibility. Directory reports only
+`filesystem_snapshot`; Firecracker also reports `memory_snapshot`,
+`process_resume` and `hardware_isolation`. These describe the backend even
+when `available` is false. Use the opt-in suite for a real boot test.
+
+## Client example
+
+```sh
+build_script=$(cat fixtures/tiny/build.sh)
+sanguis prepare --backend firecracker --source . --rev HEAD --name boot --json \
+  -- sh -ec "$build_script" build 41
+sanguis fork boot --name trial --json
+sanguis exec trial --backend firecracker --json -- sh -ec "$build_script" build 42
+sanguis checkpoint trial --name saved --json
+sanguis inspect saved --json
+sanguis drop trial --json
+```
+
+Use the same literal argv on a directory branch with `PATH="$SANGUIS_VM_DIR:$PATH"`
+on the CLI invocation. The [fixture](../fixtures/tiny/build.sh) generates
+freestanding C, compiles a static x86-64 `_start` and checks its exit value.
+Check exit 0 and `result=42` in the host `run.stdout_path`. For a cold
+measurement use the setup command on `prepare`. For a resumed measurement
+fork a prepared base and run `exec`. Include fork time when comparing end
+to end. `--backend` on named operations is an optional assertion; use it on
+`exec` to reject a branch of the wrong kind. Without it, the name determines
+the backend. VM `workspace_path` and `env` paths are **guest-only**.
+
+Each successful preparation and each completed VM command leaves a stopped,
+quiescent full checkpoint (device and CPU state, RAM and private ext4 disk).
+`fork` and `checkpoint` copy that checkpoint offline. The next `exec`
+resumes it, sets the guest hostname and `SANGUIS_INSTANCE_ID` to the new
+object ID, then runs the requested literal argv with null stdin. Use unique
+names. `--copy full` forces a full fork; `copy_mode` reports the actual copy.
+`copy_mode` on `exec` describes the new private working disk, independently
+of the fork mode. `run.duration_ns` measures the serial exchange, including
+mount, command, sync and unmount. Top-level `duration_ns` includes engine
+validation, snapshotting and teardown.
+
+The [conformance suite](../tests/firecracker.py) prints JSON measurements
+for one checked build on each backend via `prepare` and via `fork` + `exec`.
+`first_correct_ns` is client elapsed time through reading and verifying the
+logs. Fork measurements exclude creating the reusable base. The tests use a
+fresh clone of local HEAD and pass the same script text as argv in all cases.
+These are samples, not a speed guarantee.
+
+## Snapshot and execution contract
+
+- One vCPU, 96 MiB RAM, 32 MiB raw ext4 disk **including** filesystem
+  overhead. Keep the Git archive and build small. The host imports the
+  archive and populates the image with `mkfs.ext4 -d`. No host mount,
+  share, NIC, vsock, host environment forwarding or guest package manager.
+  The guest runs as root. Use trusted Git configuration (including archive
+  filters), host tools and foreground commands only. There is no jailer,
+  resource accounting service or protection from a malicious local owner.
+- The VMM has a private working directory, Unix API socket and serial pipes.
+  Firecracker logs and stderr go to a private file separate from the UART.
+  Cold boot and restore allow up to three seconds for the initial connection,
+  retrying only transient socket errors while the VMM is alive. The first
+  request uses that connection. Sent requests are never replayed. A failed
+  connection reports the API endpoint and errno.
+  The worker reads a checksummed line with a fresh request ID, instance ID
+  and individually base64-encoded argv elements. It executes in
+  `/data/workspace` with `PATH=/bin`, `HOME=/tmp` and private roots in
+  `/data`. Shell syntax requires an explicit `sh -c`. Output is captured
+  separately from control messages. A reply must match the request, instance,
+  next sequence and checksum. These are framing checks, not authentication.
+- Each exchange allows 3,400 bytes before the request checksum, 8,192
+  bytes per output stream, and 15 seconds for a reply. This is a small
+  serial reference worker, not a general build environment. Commands
+  leaving child processes or a busy filesystem cannot be checkpointed.
+  Nonzero command exits are recorded and checkpointed on branches. A failed
+  preparation publishes nothing. `run.stdout_path` and `run.stderr_path`
+  refer to host files; read them before `drop`.
+- The worker syncs and unmounts the disk before replying. The engine pauses
+  the VM, creates a **Full** snapshot, resumes only to request `reboot -f`,
+  and waits for Firecracker to exit before publication. The drive is named
+  `disk` relative to the VMM working directory, so each restore opens its
+  own copy. Full copies and filesystem reflinks have independent inodes.
+  No VM stays running between operations.
+- `vm` contains `format: "fc-1.19.0-v13-full-x86_64"`, `generation` (UUID),
+  `stopped: true`, `memory_mib`, `sequence`, `kernel_sha256`, `initrd_sha256`,
+  `state_sha256`, `ram_sha256` and `disk_sha256`. The sequence starts at 1
+  even without setup. `SANGUIS_SEQUENCE` advances inside the resumed worker.
+  Process resume covers that worker and guest OS, not arbitrary services.
+  IDs and hostnames change per branch; kernel boot ID, disk UUID, entropy
+  state and other RAM contents can be duplicated. Do not fork secrets.
+- Use only engine-created local snapshots on the same compatible host.
+  `inspect`, `checkpoint`, `fork` and `exec` validate the declared format,
+  generation, file types, sizes and digests. Execution also checks the
+  pinned bundle and Firecracker's reported snapshot version `v13.0.0`.
+  The hashes detect corruption, not a forged manifest. No snapshot import,
+  migration or portability guarantee. VM runs have log hashes but no
+  directory tree evidence, captured replay input, diff, export or build reuse.
+
+## Recovery
+
+Each `exec` writes a new generation and atomically replaces the named
+manifest after a successful snapshot and shutdown. Engine errors and
+interrupted writes before publication leave the previous generation
+authoritative. The VMM receives a parent-death signal once `setpriv` has
+armed it. After client loss, wait for the name lock and `inspect` the
+sequence and last run before retrying: loss of a response does not imply
+rollback. The next `exec` prunes abandoned generations; `drop` removes
+the entire branch including any orphaned logs. Pending unpublished objects
+are reclaimed by normal CLI recovery. This covers process interruption,
+not power failure.
+
+For bad images or an incompatible host, stop using that checkpoint and
+prepare a new base from the trusted revision and pinned bundle. Do not edit
+hashes or redirect disk paths. Retire branches with `drop`; use
+`gc --dry-run --expire BASE`, then `gc --collect --expire BASE` for an
+unreferenced base, starting with the newest descendants. If metadata is
+unreadable, preserve the old state separately and start with a fresh
+`SANGUIS_HOME`.

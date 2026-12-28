@@ -1,0 +1,235 @@
+namespace sanguis
+
+@derive(std.Json)
+priv struct BackendInfo {
+    schema_version: u64 = 1,
+    operation: str = "capabilities",
+    ok: bool = true,
+    backend: str = "directory",
+    available: bool = true,
+    reason: str = "directory backend",
+    capabilities: Capabilities = Capabilities {},
+}
+
+@derive(std.Json)
+priv struct VmSnapshot {
+    format: str,
+    generation: str,
+    kernel_sha256: str,
+    initrd_sha256: str,
+    state_sha256: str,
+    ram_sha256: str,
+    disk_sha256: str,
+    memory_mib: u64,
+    sequence: u64,
+    stopped: bool,
+}
+
+priv struct VmStage {
+    bundle: str,
+    root: str,
+    dir: str,
+    previous: str,
+}
+
+priv fn vm_caps() -> Capabilities {
+    Capabilities { memory_snapshot: true, process_resume: true, hardware_isolation: true }
+}
+
+priv fn check_backend(req: Request, report: Report) fails { Problem } {
+    if !req.backend.is_empty() && req.backend != report.backend {
+        fail problem("backend_mismatch", "expected ${req.backend}, found ${report.backend}")
+    }
+    if report.backend != "directory" && !req.reuse.is_empty() {
+        fail problem("unsupported", "build policies require the directory backend")
+    }
+}
+
+priv fn configure_vm(mut report: Report) {
+    report.backend = "firecracker"
+    report.capabilities = vm_caps()
+    report.workspace_path = "/data/workspace"
+    report.env = paths("/data")
+    let _ = report.env.insert("SANGUIS_INSTANCE_ID", report.id.clone())
+    report.unmanaged_paths = []
+}
+
+priv fn kernel_pin() -> str {
+    "c16e66f1faa4f248c99073298b8e80eecedaf2d6269729a74fb503f2f5c0f37a"
+}
+
+priv fn initrd_pin() -> str {
+    "ec62c2ec3fb3c8710c54d91ede42ce7f1cfeb684f79c962044f31beb0d49b586"
+}
+
+priv fn checked_image(path: str, expected: str, executable: bool = false)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path)?
+    if !(info.kind is .File) || info.nlink != 1 || info.len == 0 || info.len > 134217728
+        || (executable && (info.mode & 64) == 0) || file_digest(path)? != expected {
+        fail problem("invalid_image", "unexpected VM file or digest: $path")
+    }
+}
+
+priv fn vm_bundle() -> str needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !(std.os.target() is .Linux) || std.os.uname_arch() != .Some(std.os.CpuArch.X86_64) {
+        fail problem("vm_unavailable", "reference guest requires Linux x86-64")
+    }
+    let dir = std.sys.Env.var("SANGUIS_VM_DIR") ?? ""
+    if !dir.starts_with("/") || dir == "/" || std.sys.Fs.resolve(dir)? != dir {
+        fail problem("vm_unavailable", "set SANGUIS_VM_DIR to a canonical local boot bundle")
+    }
+    require_dir(dir)?
+    if (std.sys.Fs.lstat(dir)?.mode & 63) != 0 {
+        fail problem("unsafe_path", "VM boot bundle must be private")
+    }
+    checked_image("$dir/firecracker", "2f356bb4eeb6b2a2d7985825f68d88025a15d61b3018143c641c692de9da7c7a", true)?
+    checked_image("$dir/setpriv", "062b978bd9a862ed487842719d5b9ad3f4e7879ad0d0d6716ab78a9b12a9829c", true)?
+    checked_image("$dir/mkfs", "7135b885ffaa1d898776cd9dc37bb1a1cdbe07533b6330b994d8ee76beb2cc64", true)?
+    checked_image("$dir/kernel", kernel_pin())?
+    checked_image("$dir/initrd", initrd_pin())?
+    let kvm = std.sys.Fs.open("/dev/kvm", .ReadWriteNoFollow)?
+    std.sys.Fs.close_quiet(move kvm)
+    dir
+}
+
+priv fn backend_info(backend: str) -> BackendInfo needs { std.sys.Fs, std.sys.Env } {
+    let info = BackendInfo {}
+    if backend == "firecracker" {
+        info.backend = backend.clone()
+        info.capabilities = vm_caps()
+        info.available = false
+        try {
+            let _ = vm_bundle()?
+            info.available = true
+            info.reason = "KVM device and pinned boot bundle accessible"
+        } catch {
+            Problem { message, .. } => info.reason = message,
+            std.sys.IoError { path, kind } => info.reason = "$path: ${std.text.show(kind)}",
+        }
+    }
+    info
+}
+
+priv fn vm_path(home: str, report: Report) -> str fails { Problem } {
+    let .Some(vm) = report.vm else { fail problem("invalid_state", "missing VM state") }
+    if vm.format != "fc-1.19.0-v13-full-x86_64" || !vm.stopped || vm.memory_mib != 96
+        || vm.kernel_sha256 != kernel_pin() || vm.initrd_sha256 != initrd_pin()
+        || vm.sequence == 0 || vm.sequence > 2147483647 || !valid_id(vm.generation) {
+        fail problem("unsupported_snapshot", "incompatible VM checkpoint")
+    }
+    "${object_path(home, report.name, report.id)}/machines/${vm.generation}"
+}
+
+priv fn check_generation(path: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    require_dir(path)?
+    let listing = std.sys.Fs.list_lossless(path)?
+    if listing.entries.len() != 3 || !listing.invalid.is_empty()
+        || std.sys.Fs.lstat("$path/ram")?.len != 96 * 1048576
+        || std.sys.Fs.lstat("$path/disk")?.len != 33554432 {
+        fail problem("invalid_image", "incomplete VM checkpoint")
+    }
+}
+
+priv fn validate_vm(home: str, report: Report) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = vm_path(home, report)?
+    let .Some(vm) = report.vm else { fail problem("invalid_state", "missing VM state") }
+    let root = object_path(home, report.name, report.id)
+    require_dir("$root/machines")?
+    check_generation(path)?
+    checked_image("$path/state", vm.state_sha256)?
+    checked_image("$path/ram", vm.ram_sha256)?
+    checked_image("$path/disk", vm.disk_sha256)?
+}
+
+priv fn prune_generations(home: str, report: Report)
+    needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let current = vm_path(home, report)?
+    let dir = "${object_path(home, report.name, report.id)}/machines"
+    for entry in std.sys.Fs.list(dir)? {
+        let path = "$dir/${entry.name}"
+        if valid_id(entry.name) && path != current { remove_object(path)? }
+    }
+}
+
+priv fn copy_vm(home: str, parent: Report, full: bool, mut report: Report)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem, std.sys.IoError } {
+    validate_vm(home, parent)?
+    let .Some(vm) = parent.vm.clone() else { fail problem("invalid_state", "missing VM state") }
+    let dir = "${object_path(home, report.name, report.id)}/machines"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    vm.generation = fresh_id()?
+    let target = "$dir/${vm.generation}"
+    report.copy_mode = copy_tree(vm_path(home, parent)?, target, full)?
+    if report.kind == "branch" { permissions("$target/disk", "600")? }
+    else { permissions("$target/disk", "400")? }
+    report.vm = .Some(vm)
+    configure_vm(mut report)
+    validate_vm(home, report)?
+}
+
+priv fn vm_disk(stage: VmStage) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let disk = "${stage.dir}/disk"
+    if stage.previous.is_empty() {
+        let mkfs = std.sys.command("${stage.bundle}/mkfs")
+        mkfs.args = ["-q", "-t", "ext4", "-F", "-d", "${stage.root}/data", disk.clone(), "32M"]
+        mkfs.env = .Some(["LC_ALL=C"])
+        let _ = tool(mkfs)?
+        remove_object("${stage.root}/data")?
+        return "import"
+    }
+    let cp = std.sys.command("cp")
+    cp.args = ["--reflink=always", "--", "${stage.previous}/disk", disk.clone()]
+    let mode = "reflink"
+    if status(std.sys.Process.run_status(cp)?.status) != 0 {
+        cp.args[0] = "--reflink=never"
+        let _ = tool(cp)?
+        mode = "full"
+    }
+    permissions(disk, "600")?
+    mode
+}
+
+priv fn vm_run(home: str, req: Request, mut report: Report)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc }
+    fails { Problem, std.sys.IoError } {
+    let bundle = vm_bundle()?
+    let root = object_path(home, report.name, report.id)
+    require_dir("$root/logs")?
+    let previous = ""
+    let sequence: u64 = 1
+    if report.vm is .Some(vm) {
+        validate_vm(home, report)?
+        if vm.sequence == 2147483647 { fail problem("guest_limit", "worker sequence exhausted") }
+        prune_generations(home, report)?
+        previous = vm_path(home, report)?
+        check_fc_format(bundle, previous)?
+        sequence = vm.sequence + 1
+    } else {
+        std.sys.Fs.create_dir_mode("$root/machines", 448)?
+    }
+    let generation = fresh_id()?
+    let dir = "$root/machines/$generation"
+    let stage = VmStage { bundle, root, dir: dir.clone(), previous }
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    try {
+        report.copy_mode = vm_disk(stage)?
+        firecracker(stage, sequence, req.argv, mut report)?
+        check_generation(dir)?
+        permissions("$dir/state", "400")?
+        permissions("$dir/ram", "400")?
+        if report.kind == "base" { permissions("$dir/disk", "400")? }
+        report.vm = .Some(VmSnapshot {
+            format: "fc-1.19.0-v13-full-x86_64", generation, sequence, memory_mib: 96, stopped: true,
+            kernel_sha256: kernel_pin(), initrd_sha256: initrd_pin(),
+            state_sha256: file_digest("$dir/state")?, ram_sha256: file_digest("$dir/ram")?,
+            disk_sha256: file_digest("$dir/disk")?,
+        })
+    } catch {
+        error => {
+            remove_object(dir)?
+            fail error
+        },
+    }
+}

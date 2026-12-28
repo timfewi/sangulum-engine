@@ -3,6 +3,7 @@ namespace sanguis
 @derive(std.Json)
 priv struct Entry {
     name: str,
+    backend: str,
     id: str,
     kind: str,
     parent_id: str,
@@ -40,7 +41,8 @@ priv fn catalog(home: str) -> Vec<Entry> needs { std.sys.Fs } fails { Problem, s
     for name in names {
         let item = load(home, name)?
         objects.push(Entry {
-            name: name.clone(), id: item.id.clone(), kind: item.kind.clone(), parent_id: item.parent_id.clone(),
+            name: name.clone(), backend: item.backend.clone(), id: item.id.clone(),
+            kind: item.kind.clone(), parent_id: item.parent_id.clone(),
             source_id: item.source_id.clone(), source_run_id: item.source_run_id.clone(),
             replay_of: item.replay_of.clone(), workspace_path: item.workspace_path.clone(), run_ids: item.run_ids.clone(),
         })
@@ -142,7 +144,8 @@ priv fn describe(result: Query) -> str {
         }
     } else if result.operation == "list" {
         for item in result.objects {
-            lines.push("${item.kind} ${item.name} (${item.id}): ${item.workspace_path}")
+            let prefix = if item.backend == "firecracker" { "firecracker guest: " } else { "" }
+            lines.push("${item.kind} ${item.name} (${item.id}): $prefix${item.workspace_path}")
         }
     } else {
         lines.push("${result.left} -> ${result.right}: ${result.changes.len()} change(s)")

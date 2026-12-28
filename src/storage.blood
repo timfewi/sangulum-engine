@@ -88,11 +88,21 @@ priv fn load(home: str, name: str) -> Report needs { std.sys.Fs } fails { std.sy
     }
     let root = object_path(home, name, report.id)
     if report.schema_version != 1 || report.name != name || !valid_id(report.id)
-        || report.workspace_path != "$root/data/workspace" || (report.kind != "base" && report.kind != "branch") {
+        || (report.kind != "base" && report.kind != "branch") {
         fail problem("invalid_state", "inconsistent manifest: $name")
     }
     require_dir(root)?
-    report.env = paths("$root/data")
+    if report.backend == "firecracker" {
+        if report.vm.is_none() || report.workspace_path != "/data/workspace" {
+            fail problem("invalid_state", "inconsistent VM manifest: $name")
+        }
+        configure_vm(mut report)
+    } else if report.backend == "directory" && report.vm.is_none() && report.workspace_path == "$root/data/workspace" {
+        report.env = paths("$root/data")
+        report.capabilities = Capabilities {}
+    } else {
+        fail problem("invalid_state", "unknown or inconsistent backend: $name")
+    }
     if (report.replay_status == "reproduced_success" || report.replay_status == "reproduced_failure")
         && (report.runs.is_empty() || !has_evidence(report.runs[0])) {
         report.replay_status = "insufficient_evidence"
@@ -150,7 +160,7 @@ priv fn retire(home: str, report: Report) needs { std.sys.Fs, std.sys.Process, s
 }
 
 priv fn operate(home: str, req: Request) -> Report
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { std.sys.IoError, Problem } {
     let name = req.name
     let .Some(lock) = std.sys.Fs.try_lock_path("$home/locks/$name")? else {
@@ -177,12 +187,14 @@ priv fn operate(home: str, req: Request) -> Report
         return report
     }
     let report = load(home, name)?
+    check_backend(req, report)?
     report.operation = req.operation.clone()
     report.ok = true
     if report.kind == "branch" {
         wait_runner(home, name)?
     }
     if req.operation == "inspect" {
+        if report.backend == "firecracker" { validate_vm(home, report)? }
         return report
     }
     if report.kind != "branch" {
@@ -191,6 +203,12 @@ priv fn operate(home: str, req: Request) -> Report
     if req.operation == "drop" {
         retire(home, report)?
         report.state = "dropped"
+        return report
+    }
+    if report.backend == "firecracker" {
+        vm_run(home, req, mut report)?
+        save(home, report)?
+        prune_generations(home, report)?
         return report
     }
     require_roots(object_path(home, name, report.id))?

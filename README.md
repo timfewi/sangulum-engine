@@ -3,9 +3,11 @@
 Forkable local execution environments for coding agents. The project targets
 Linux and uses [Blood](https://github.com/anomalyco/blood).
 
-**Status:** The native Linux CLI prepares Git archives, forks writable
-directories and replays commands from saved inputs. For trusted workloads only:
-directory copies do not isolate processes or access to the host.
+The native Linux CLI prepares Git archives, forks writable directories
+and replays commands from saved inputs. Directory copies are the default
+and do not isolate processes or access to the host. An opt-in Firecracker
+backend restores a full guest checkpoint on Linux x86-64. Both backends
+are for trusted workloads.
 
 ## Local forks
 
@@ -38,6 +40,16 @@ comparisons, retention, private paths, logs and exit codes.
 
 [Sanguis Build Tuner](https://github.com/timfewi/sanguis-build-tuner) uses
 the public CLI to compare compiler settings on fresh workspace forks.
+
+## Local KVM forks
+
+Follow the [offline Firecracker setup](docs/firecracker.md) to assemble
+the pinned guest outside the checkout. With `SANGUIS_VM_DIR` set, check
+`sanguis capabilities --backend firecracker --json` and run
+`just test-firecracker` after building. These tests require real KVM.
+Use `prepare --backend firecracker` to opt in and `exec BRANCH --backend
+firecracker -- COMMAND ...` to require guest execution. VM workspace paths
+are inside the guest; read command results from the host log paths.
 
 ## Shared builds
 

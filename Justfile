@@ -56,6 +56,11 @@ build *args:
 test-clients *args:
     @python3 tests/clients.py "$@"
 
+# Exercise the opt-in x86-64 KVM backend with a local boot bundle.
+[group('Development')]
+test-firecracker *args:
+    @python3 -B tests/firecracker.py "$@"
+
 # Compare observed, concurrent and cached builds using the compiled CLI.
 [group('Development')]
 measure:

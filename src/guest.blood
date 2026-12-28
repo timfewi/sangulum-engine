@@ -1,0 +1,65 @@
+namespace sanguis
+
+priv struct GuestReply {
+    code: u8,
+    out: Vec<u8>,
+    err: Vec<u8>,
+}
+
+priv fn guest_request(nonce: str, id: str, argv: Vec<str>) -> str fails { Problem } {
+    if !argv.is_empty() && (argv[0].is_empty() || argv[0].starts_with("-")) {
+        fail problem("usage", "expected a guest program name or path")
+    }
+    let payload = "SG1 $nonce $id"
+    for arg in argv {
+        payload.push(" x${std.enc.base64_str(arg, .Standard)}")
+    }
+    if payload.len() > 3400 {
+        fail problem("guest_limit", "encoded guest request exceeds 3400 bytes")
+    }
+    "$payload ${fingerprint(payload)}\n"
+}
+
+priv fn guest_line(mut child: std.sys.IoChild) -> str needs { std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let buffer = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= 15_000_000_000 { fail problem("guest_protocol", "guest response timed out") }
+        if child.read_stdout_within(mut buffer, 15_000_000_000 - elapsed)? == 0 {
+            fail problem("guest_protocol", "guest exited before completing its response")
+        }
+        if buffer.len() > 32768 { fail problem("guest_limit", "guest frame too large") }
+        if buffer.view_of()[buffer.len() - 1] != '\n' { continue }
+        let text = buffer.to_str() catch {
+            std.Malformed { .. } => fail problem("guest_protocol", "invalid serial encoding"),
+        }
+        for line in text.lines() {
+            if line.starts_with("SG1 ") { return line.clone() }
+        }
+    }
+}
+
+priv fn guest_bytes(field: str) -> Vec<u8> fails { Problem } {
+    if !field.starts_with("x") { fail problem("guest_protocol", "invalid output field") }
+    let bytes = std.enc.base64_decode_vec(field[1..field.len()], .Standard) catch {
+        std.Malformed { .. } => fail problem("guest_protocol", "invalid output encoding"),
+    }
+    if bytes.len() > 8192 { fail problem("guest_limit", "guest output exceeds 8192 bytes") }
+    bytes
+}
+
+priv fn guest_reply(line: str, nonce: str, id: str, sequence: u64) -> GuestReply fails { Problem } {
+    let fields = line.split(" ")
+    if fields.len() == 4 && fields[0] == "SG1" && fields[1] == "ERROR" && fields[2] == nonce {
+        if fields[3] == "output" { fail problem("guest_limit", "guest output exceeds 8192 bytes") }
+        fail problem("guest_state", "cannot checkpoint guest: ${fields[3]}")
+    }
+    if fields.len() != 8 || fields[0] != "SG1" || fields[1] != nonce || fields[2] != id
+        || fields[3] != "$sequence" || fingerprint(std.text.join(fields.slice(0, 7), " ")) != fields[7] {
+        fail problem("guest_protocol", "stale or invalid response")
+    }
+    let code = std.num.parse_u64(fields[4]) ?? 256
+    if code > 255 || fields[4] != "$code" { fail problem("guest_protocol", "invalid exit status") }
+    GuestReply { code: code.to_u8(), out: guest_bytes(fields[5])?, err: guest_bytes(fields[6])? }
+}

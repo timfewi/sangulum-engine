@@ -83,11 +83,17 @@ priv fn compare(home: str, req: Request, mut result: Query)
     let right_lock = read_lock(home, req.name)?
     defer std.sys.Fs.Lock.release(move right_lock)
     let right = load(home, req.name)?
+    if right.backend != "directory" {
+        fail problem("unsupported", "VM snapshots cannot be compared as host directories")
+    }
     result.right = right.name.clone()
     result.left = if req.base.is_empty() { parent_name(home, right.parent_id)? } else { req.base.clone() }
     let left_lock = read_lock(home, result.left)?
     defer std.sys.Fs.Lock.release(move left_lock)
     let left = load(home, result.left)?
+    if left.backend != "directory" {
+        fail problem("unsupported", "VM snapshots cannot be compared as host directories")
+    }
     wait_runner(home, left.name)?
     wait_runner(home, right.name)?
     require_roots(object_path(home, left.name, left.id))?

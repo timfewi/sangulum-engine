@@ -1,7 +1,8 @@
 # Sanguis Engine
 
-The [README](../README.md) covers setup, directory forks and replay. Only trusted
-workloads belong in this backend. There is no VM or process isolation.
+The [README](../README.md) covers setup, directory forks, replay and opt-in
+KVM guests. Both backends require trusted workloads. The default directory
+backend has no VM or process isolation.
 The vendored [Blood guidance](../.agents/skills/blood/SKILL.md)
 and examples are upstream references, not project sources or tests.
 
@@ -40,6 +41,28 @@ Only the fork becomes writable. The [runner](../src/runner.blood) copies
 branch inputs before launch, redirects declared paths and records logs and
 results. A short-lived supervisor holds a second lease and watches a pipe
 from the CLI so even an abrupt client exit cancels the command group.
+
+## Firecracker backend
+
+The [client contract](../docs/firecracker.md) covers the optional local
+bundle and limits. [VM storage](../src/vm.blood) checks pinned inputs,
+reports capabilities and validates stopped generations. Named operations
+inherit the backend and can assert it explicitly. [Snapshots](../src/snapshot.blood)
+copy state, RAM and disk offline; [publication](../src/storage.blood)
+switches the manifest after the new generation is complete. A failed
+restore never dispatches the command to the directory runner.
+
+The [VMM adapter](../src/firecracker.blood) uses a private Unix socket,
+relative drive path, serial pipes and a full paused snapshot per command.
+It retries transient initial connects before sending the first request,
+and keeps Firecracker logs separate from the guest serial stream.
+The [offline packer](../guest/setup.py) includes the [worker](../guest/init.sh)
+in a deterministic initramfs. The worker syncs and unmounts before replying.
+[Transport](../src/guest.blood) and [native tests](../src/guest_tests.blood)
+bind replies to instance, request and resumed sequence. `just test-firecracker`
+runs [real KVM clients](../tests/firecracker.py) including parallel cold
+starts, overlapping restores, interruption and [TinyCC builds](../fixtures/tiny/build.sh)
+against both backends. These checks are opt-in.
 
 ## Checkpoints and replay
 
