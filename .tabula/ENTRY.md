@@ -28,12 +28,13 @@ the compiler version and the manifest's `toolchain` together. Refresh the
 
 [Limits](../src/admission.blood) are optional per private state root.
 Policy updates take the exclusive catalog without waiting. The fixed table
-combines a checked policy header with live CPU, memory and disk charges.
-Use a separate nonblocking flock for accounting and inherited Linux OFD
-range locks for liveness. Only a contended table flock gets bounded backoff
-on its open descriptor. Revalidate it before reading charges. Name and build
-locks can precede this handshake; the table holder never waits for them,
-launches work or retries an operation. Close live slots without unlocking.
+holds a checked header and live CPU, memory and disk charges. Inherited OFD
+range locks track liveness; close slots without unlocking. Only the table
+flock backs off on contention. Revalidate its descriptor before reading
+charges. Never wait for name or build locks or launch work under it.
+If a path disappears, discard the count and rescan after 2, 6, 12 and 16 ms.
+[Admission tests](../src/admission_tests.blood) force renames between listing
+and `statx`, check bytes against `lstat` and bound the wait with a test clock.
 
 [Dispatch](../src/main.blood) admits preparation, fork, execution, replay
 and checkpoint. [Storage](../src/storage.blood) protects named writes.
@@ -145,7 +146,7 @@ workloads including forks and program checks; run `just measure` after building.
 - [EditorConfig](../.editorconfig): four-space indentation for `.blood` files via `editorconfig-checker` because Blood 0.0.25 lacks `blood fmt`.
 - [Recipes](../Justfile): start, test and build pass arguments to Blood with `--frozen`. Builds publish by rename so concurrent clients see complete binaries. `just verify` adds the release build, client tests and flake check.
 - [Flake](../flake.nix): evaluate both Linux formatters, suppressing only the dirty-tree notice during local verification. Blood builds target the current host.
-- [Build output](../.gitignore): the shell adds the ignored `build/` directory to `PATH` for the compiled `sanguis` binary.
+- The [development shell](../devenv.nix) adds `build/` to `PATH` for `sanguis`. `.gitignore` excludes `build/`.
 
 ## Local table
 

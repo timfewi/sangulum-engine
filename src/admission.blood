@@ -133,8 +133,11 @@ priv fn scan_tree(root: str, replacing: bool) -> u64
     total
 }
 
-priv fn allocation(root: str, replacing: bool = false) -> u64 needs { std.os.Libc, std.sys.Fs } fails { Problem } {
-    for _ in 0..3 {
+priv fn allocation(root: str, replacing: bool = false) -> u64
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
+    let delays_ms: [i64; 5] = [0, 2, 6, 12, 16]
+    for delay_ms in delays_ms {
+        if delay_ms > 0 { std.sys.Clock.sleep(std.time.millis(delay_ms)) }
         let size = scan_tree(root, replacing) catch {
             std.os.Errno { code } if code == std.os.ENOENT => continue,
             std.sys.IoError { kind: .NotFound, .. } => continue,
@@ -278,7 +281,7 @@ priv fn measured(p: Policy, observed: u64, mut result: Limits) {
 }
 
 priv fn check_budget(home: str, p: Policy, current: Limits, charge: Charge)
-    needs { std.sys.Fs, std.os.Libc } fails { Problem } {
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem } {
     if current.active_slots >= p.workers { fail resource("worker limit reached") }
     if current.reserved_cpu + charge.cpu > p.cpu { fail resource("CPU limit reached") }
     if current.reserved_memory_mib + charge.memory > p.memory_mib { fail resource("memory limit reached") }

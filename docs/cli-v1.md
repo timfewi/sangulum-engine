@@ -111,7 +111,7 @@ and VM controllers inherit the initiating slot. Killing a CLI does not free
 capacity held by surviving work. Linux releases each reservation on last
 close; idle slot contents are ignored. There is no queue or daemon.
 
-Only the admission table lock handshake retries on contention, with short
+Among admission locks, only the table lock retries on contention, with short
 sleeps and a 500 ms monotonic budget per acquisition. No operation, command
 or compiler is restarted. The engine does not wait for capacity to become
 available. Policy changes require an idle project and immediately return
@@ -136,6 +136,12 @@ Each entry costs the larger of allocated blocks in bytes and logical size
 rounded up to 4 KiB. Sparse files and reflinked copies are charged at least
 their full logical size each. Missing metadata, overflow and unmeasurable
 names fail closed. Scans cost time proportional to the number of entries.
+
+If a path disappears during measurement, the engine discards the partial
+count and scans the whole tree again. Only missing paths trigger retries,
+with delays of 2, 6, 12 and 16 ms (36 ms of requested sleep per measurement,
+excluding scan time). A fifth disappearance returns `busy`. Admission
+always requires a complete scan.
 
 `--job-disk-mib` estimates **one command's writes**. It is also the minimum
 initial reservation for operations without a command. It is not a forecast

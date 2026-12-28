@@ -1,0 +1,52 @@
+namespace sanguis
+
+priv layer RenamingCache: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        let listing = std.sys.Fs.list_lossless(dir)?
+        if dir.ends_with("/cache") && std.sys.Clock.now() < 25_000_000 {
+            let current = listing.entries[0].name
+            let next = if current == "left" { "right" } else { "left" }
+            std.sys.Fs.rename("$dir/$current", "$dir/$next")?
+        }
+        listing
+    }
+    ..
+}
+
+test "admission remeasures the whole tree after a burst of cache renames" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/cache/left")?
+        std.sys.Fs.write("$root/cache/left/payload", Vec.filled<u8>(8193, 1))?
+        let observed = provide { RenamingCache } { allocation(root)? }
+        assert std.sys.Clock.Test.reading() == 36_000_000
+        let entries = std.sys.Fs.list("$root/cache")?
+        let leaf = "$root/cache/${entries[0].name}"
+        let expected: u64 = 0
+        for path in [root, "$root/cache", leaf, "$leaf/payload"] {
+            let st = std.os.lstat(path)?
+            let pages = (std.sys.stat_size(st).to_u64() + 4095) / 4096
+            expected += std.num.max(pages * 4096, std.sys.stat_blocks(st).to_u64() * 512)
+        }
+        assert observed == expected
+    }
+}
+
+test "admission stops retrying a missing listing and rejects invalid paths immediately" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc, std.sys.Clock.Test } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        provide { std.sys.Fs.Empty } {
+            let error = (try allocation(root)).err() ?? problem("", "")
+            assert error.code == "busy"
+        }
+        assert std.sys.Clock.Test.reading() == 36_000_000
+        std.sys.write_text("$root/file", "data")?
+        let error = (try allocation("$root/file")).err() ?? problem("", "")
+        assert error.code == "resource_limit"
+        assert std.sys.Clock.Test.reading() == 36_000_000
+    }
+}
