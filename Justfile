@@ -1,0 +1,75 @@
+set shell := ["bash", ".just-shell"]
+set positional-arguments
+
+[private]
+default:
+    @printf '%s  ·  just <recipe>\n' "${PWD##*/}"
+    @just --list --unsorted --list-heading ''
+
+# ── Setup ─────────────────────────────────────────────────────────────────────
+
+# Install Git hooks after reviewing existing configuration.
+[group('Setup')]
+hooks:
+    @python3 .husky-setup.py
+
+# Inspect setup and check prerequisites without running checks.
+[group('Setup')]
+doctor:
+    @python3 .project-doctor.py
+
+# Check the freshness of the project guide.
+[group('Setup')]
+tabula-check:
+    @tabula check .
+
+# Find guide sections for a repository-relative file.
+[group('Setup')]
+tabula-context path:
+    @tabula context . --files "./$1" --max-bytes 4000
+
+# Refresh the local Tabula table and open it in a browser.
+[group('Setup')]
+tabula-view:
+    @tabula view . --open
+
+# ── Development ───────────────────────────────────────────────────────────────
+
+# Configure this recipe with the project's actual start command.
+[group('Development')]
+start *args:
+    @printf '%s\n' 'blocked: configure just start with the actual project command.' >&2; exit 2
+
+# Configure this recipe with the project's actual test command.
+[group('Development')]
+test *args:
+    @printf '%s\n' 'blocked: configure just test with the actual project command.' >&2; exit 2
+
+# Configure this recipe with the project's actual build command.
+[group('Development')]
+build *args:
+    @printf '%s\n' 'blocked: configure just build with the actual project command.' >&2; exit 2
+
+# ── Checks ────────────────────────────────────────────────────────────────────
+
+# Run fast checks manually when pre-commit will not run. Supports --json.
+[group('Checks')]
+check *args:
+    @project-check fast "$@"
+
+# Run the full project checks.
+[group('Checks')]
+verify *args:
+    @project-check full "$@"
+
+# ── Formatting ────────────────────────────────────────────────────────────────
+
+# Format supported repository files using pinned tools.
+[group('Formatting')]
+fmt:
+    @python3 .project-format.py write default
+
+# Check formatting without changing files.
+[group('Formatting')]
+fmt-check:
+    @python3 .project-format.py check default
