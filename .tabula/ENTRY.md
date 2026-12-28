@@ -46,29 +46,28 @@ retained inputs, cancellation and ownership after client loss.
 
 ## Directory backend
 
-[Storage](../src/storage/objects.blood) uses one writer lock per name and shared
-locks for snapshot and comparison sources. Private data
-starts at its final absolute path so ordinary setup never sees a temporary path that
-will be renamed. Only an atomic name manifest makes an object visible.
-Pending markers cover creation and drop. Readers and writers check the
-runner lease under the name lock. Recovery probes both without waiting,
-preserves published names and removes idle unpublished objects. This handles
-interrupted processes, not hardware failures.
+[Storage](../src/storage/objects.blood) locks names exclusively for writes
+and shared for source reads. Setup uses final paths. The atomic name
+manifest publishes the object. Check the runner lease under the name lock.
+Pending markers cover creation and drop.
+Recovery probes name and runner leases without waiting, preserves published
+names and removes idle unpublished objects after process loss.
 
 [Snapshots](../src/storage/snapshot.blood) record a resolved Git commit and the
 SHA-256 of its Git archive, validate links and seal the resulting data
 read-only. `ls-tree` and `archive` run from the same source directory.
 Planning counts the selected prefix before export attributes and rechecks
 larger archives before extraction. Gitlinks omit contents. GNU cp
-tries `--reflink=always` or copies with `--reflink=never` into fresh storage.
-Only the fork becomes writable. The [runner](../src/execution/runner.blood) copies
-branch inputs before launch, redirects declared paths and records logs and
-results. A supervisor watches the CLI pipe to cancel the command group on
-client loss. Trusted foreground writers inherit the runner and shared catalog
-locks across exec, independently of redirected streams. Close these descriptors
-without unlocking: the last inherited copy releases the lock. Only a clean
-supervisor exit, a command receipt and an idle runner permit hashing and
-publication. Supervisor loss leaves the branch run interrupted.
+uses `--reflink=always` with a full-copy fallback unless full copy is forced.
+Forks are writable; bases stay sealed.
+The [runner](../src/execution/runner.blood) copies inputs before launch and
+redirects private paths. A supervisor cancels the group on CLI pipe loss.
+Writers inherit runner and shared catalog locks across exec. Close without
+unlocking: the last descriptor releases the lock. Hashing requires clean
+supervisor exit, a command receipt and an idle runner. Even after staging
+the recipe, [observation](../src/builds/recipe.blood) can fail. The atomic
+name manifest alone commits completion. Supervisor loss leaves the branch
+run interrupted.
 
 ## VM backends
 
@@ -79,8 +78,11 @@ The [CLI contract](../docs/cli-v1.md) treats VM workspace paths as guest-only.
 ## Checkpoints and replay
 
 Checkpoint bases record the preceding base and the source branch's ID and
-latest run. [Replay](../src/execution/replay.blood) copies captured data into a fresh
-branch and relocates only leading data-directory prefixes of path operands.
+latest run. [Replay](../src/execution/replay.blood) checks completion under
+a shared source lock or uses a key saved by [drop](../src/storage/objects.blood)
+under exclusive lock before unlinking the manifest. Recheck the key after
+locking. Unproven orphans cannot replay. The catalog lease protects inputs.
+Replay relocates only leading data-directory prefixes of path operands.
 [Evidence](../src/execution/evidence.blood) streams deterministic SHA-256 digests of
 the workspace and declared output tree after the command timer stops.
 Replay requires matching tree hashes, exit status, log hashes and changed
@@ -99,14 +101,10 @@ a binary-capable patch outside state without replacing an existing file.
 [External clients](../tests/clients.py) clone the local HEAD into temporary
 storage and use the public [fixture](../fixtures/hello/package.blood) and its
 [entry point](../fixtures/hello/src/main.blood) as explicit setup inputs.
-Two concurrent edits must produce different binaries without changing the
-base or source. The tests also exercise cancellation, busy names, failed
-commands, symlinks, traversal, nested lineage, archive attributes, patch
-application to a disposable copy, replayed Blood builds, GC retention,
-artifact bytes, permissions, symlink targets and literal argument handling.
-Linux pidfds target owned processes in loss tests, including a redirected
-descendant, simultaneous owner loss and a surviving compiler. A real command
-exit of 137 must still reproduce as a failure.
+Clients cover concurrent edits, cancellation, unsafe paths, lineage, patches,
+replay evidence and GC. Holding the observation gate isolates the interval
+between capture and commit. Linux pidfds target owned processes, including
+surviving writers. A real exit 137 must reproduce as a failure.
 
 ## Shared builds
 
@@ -129,11 +127,14 @@ collector records an execution. Idle GC reclaims orphan jobs, even when
 their UUIDs also name successful base runs. No cache hit or join counts as
 a test.
 
-[Artifacts](../src/builds/artifacts.blood) serialize delivery and eviction under a
-local lock. Publication renames a verified copy; no branch links to cache
-storage. Failed or divergent comparisons disable reuse across the state
-root. [Client tests](../tests/clients.py) cover cancellation, invalidation,
-quarantine and recovery. [Measurements](../tests/measure.py) compare equal
+[Artifacts](../src/builds/artifacts.blood) publish by renaming `incoming`
+and evict via `discard`. Clean both separately under the work gate. Validate
+all published records and payloads before hits or eviction. Corruption or a
+failed comparison writes `blood-v1.disabled` before clearing the whole cache.
+Later requests retry cleanup and build independently. Delivered copies stay
+separate. [Client tests](../tests/clients.py) cover two warm keys, damaged
+entries, abandoned staging, eviction and recovery.
+[Measurements](../tests/measure.py) compare equal
 workloads including forks and program checks; run `just measure` after building.
 
 ## Source entrypoints

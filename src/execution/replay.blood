@@ -10,6 +10,69 @@ priv struct Capture {
     data: str,
 }
 
+priv fn capture(home: str, report: Report, run: Run) -> Capture {
+    Capture {
+        run: run.clone(), source_id: report.id.clone(), parent_id: report.parent_id.clone(),
+        revision: report.revision.clone(), archive_sha256: report.archive_sha256.clone(),
+        data: "${object_path(home, report.name, report.id)}/data",
+    }
+}
+
+priv fn completion_key(record: Capture) -> Option<str> {
+    let .Some(code) = record.run.exit_code else { return .None }
+    let result = if code == 0 { "success" } else { "failed" }
+    if record.run.result != result || record.run.argv.is_empty()
+        || !valid_id(record.run.run_id) || record.run.input_id != record.run.run_id {
+        return .None
+    }
+    let fields: Vec<str> = [
+        record.source_id.clone(), record.parent_id.clone(), record.revision.clone(),
+        record.archive_sha256.clone(), record.data.clone(), record.run.run_id.clone(),
+        std.json.encode(record.run.argv), record.run.result.clone(), "$code",
+    ]
+    .Some(fingerprint(std.json.encode(fields)))
+}
+
+priv fn retain_completions(home: str, report: Report) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    for run in report.runs {
+        let .Some(key) = completion_key(capture(home, report, run)) else { continue }
+        let input = "$home/inputs/${run.run_id}"
+        if !std.sys.Fs.exists(input)? { continue }
+        require_dir(input)?
+        std.sys.Fs.write_atomic("$input/retained", key)?
+    }
+}
+
+priv fn committed_input(home: str, target: str, record: Capture) -> bool
+    needs { std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let prefix = "$home/objects/"
+    let suffix = ".${record.source_id}/data"
+    if !record.data.starts_with(prefix) || !record.data.ends_with(suffix)
+        || record.data.len() <= prefix.len() + suffix.len() {
+        fail problem("invalid_state", "invalid capture source")
+    }
+    let name = record.data[prefix.len()..record.data.len() - suffix.len()].clone()
+    if !valid_name(name) { fail problem("invalid_state", "invalid capture name") }
+    let proof = "$home/inputs/${record.run.run_id}/retained"
+    let .Some(key) = completion_key(record) else { return false }
+    if std.sys.Fs.exists(proof)? { return read_text(proof)? == key }
+    if name == target { return false }
+    let lock = read_lock(home, name)?
+    defer std.sys.Fs.Lock.release(move lock)
+    if std.sys.Fs.exists(proof)? { return read_text(proof)? == key }
+    if !std.sys.Fs.exists("$home/names/$name")? { return false }
+    let source = load(home, name)?
+    if source.id != record.source_id || source.kind != "branch" || source.backend != "directory" {
+        return false
+    }
+    for run in source.runs {
+        if run.run_id == record.run.run_id {
+            return completion_key(capture(home, source, run)) == .Some(key)
+        }
+    }
+    false
+}
+
 priv fn has_evidence(run: Run) -> bool {
     run.changes_error.is_empty() && run.evidence_error.is_empty()
         && run.workspace_sha256.len() == 64 && run.output_sha256.len() == 64
@@ -53,10 +116,12 @@ priv fn replay(home: str, req: Request, data: str, mut report: Report)
     let record = std.json.decode<Capture>(text) catch {
         std.json.Bad { .. } => fail problem("invalid_state", "unreadable recipe for run $id"),
     }
-    if record.run.run_id != id || record.run.input_id != id || record.run.argv.is_empty()
-        || record.run.exit_code.is_none() || !valid_id(record.parent_id) || !valid_id(record.source_id)
-        || !record.data.starts_with("$home/objects/") || !record.data.ends_with(".${record.source_id}/data") {
+    if record.run.run_id != id || record.run.input_id != id
+        || !valid_id(record.parent_id) || !valid_id(record.source_id) {
         fail problem("invalid_state", "inconsistent recipe for run $id")
+    }
+    if !committed_input(home, req.name, record)? {
+        fail problem("input_unavailable", "no committed input for run $id; check the ID and retention")
     }
     let _ = parent_name(home, record.parent_id)?
     report.kind = "branch"

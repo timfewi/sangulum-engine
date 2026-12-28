@@ -12,7 +12,7 @@ priv struct Artifact {
 priv struct Stored {
     dir: str,
     created: i64,
-    bytes: u64,
+    record: Artifact,
 }
 
 priv fn budget() -> u64 needs { std.sys.Env } fails { Problem } {
@@ -22,51 +22,128 @@ priv fn budget() -> u64 needs { std.sys.Env } fails { Problem } {
     }
 }
 
-priv fn trim_cache(home: str, limit: u64, mut work: Work, capacity: u64 = 256)
+priv fn cache_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        error => fail error,
+    }
+    .Some(info)
+}
+
+priv fn remove_cache_path(path: str) needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let .Some(info) = cache_stat(path)? else { return }
+    if info.kind is .Dir {
+        remove_object(path)?
+    } else {
+        std.sys.Fs.remove(path)?
+    }
+}
+
+priv fn clean_staging(home: str)
+    needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    remove_cache_path("$home/work/incoming")?
+    remove_cache_path("$home/work/discard")?
+}
+
+priv fn clear_cache(home: str, mut work: Work)
+    needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    clean_staging(home)?
+    for item in std.sys.Fs.list("$home/work/cache")? {
+        let dir = "$home/work/cache/${item.name}"
+        if std.sys.Fs.lstat(dir)?.kind is .Dir {
+            if cache_stat("$dir/program")? is .Some(info) && info.kind is .File {
+                work.evicted_bytes = work.evicted_bytes.saturating_add(info.len)
+            }
+        }
+        remove_cache_path(dir)?
+    }
+    work.cache_bytes = 0
+}
+
+priv fn disable(home: str, reason: str, mut work: Work, damaged_key: str = "")
+    needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let key = if damaged_key.is_empty() { work.key.clone() } else { damaged_key.clone() }
+    std.sys.Fs.write_atomic("$home/work/blood-v1.disabled", key)?
+    clear_cache(home, mut work)?
+    work.status = "mismatch"
+    work.reason = reason.clone()
+}
+
+priv fn published_artifact(dir: str, key: str) -> Stored needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if key.len() != 64 || (try std.enc.hex_decode_vec(key)).is_err() || !(std.sys.Fs.lstat(dir)?.kind is .Dir) {
+        fail problem("corrupt_artifact", "expected a published artifact directory")
+    }
+    let .Some(info) = cache_stat("$dir/program")? else {
+        fail problem("corrupt_artifact", "missing published program")
+    }
+    if !(info.kind is .File) || info.nlink != 1 || info.len == 0 || (info.mode & 4095) != 320 {
+        fail problem("corrupt_artifact", "invalid published program")
+    }
+    let .Some(metadata) = cache_stat("$dir/record")? else {
+        fail problem("invalid_metadata", "missing artifact record")
+    }
+    if !(metadata.kind is .File) || metadata.nlink != 1 || (metadata.mode & 256) == 0
+        || metadata.len == 0 || metadata.len > 4096 {
+        fail problem("invalid_metadata", "invalid artifact record")
+    }
+    let text = read_text("$dir/record") catch {
+        Problem { .. } => fail problem("invalid_metadata", "unreadable artifact record"),
+        error => fail error,
+    }
+    let record = std.json.decode<Artifact>(text) catch {
+        std.json.Bad { .. } => fail problem("invalid_metadata", "malformed artifact record"),
+    }
+    if record.key != key || record.bytes != info.len || record.uses > 8
+        || (record.uses == 8 && !record.checking) || file_digest("$dir/program")? != record.digest {
+        fail problem("corrupt_artifact", "published artifact disagrees with its record")
+    }
+    Stored { dir: dir.clone(), created: info.modified.ns, record }
+}
+
+priv fn trim_cache(home: str, limit: u64, mut work: Work, incoming: u64 = 0) -> Option<Artifact>
     needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
     let cache = "$home/work/cache"
     let entries: Vec<Stored> = []
+    let selected: Option<Artifact> = .None
     let total: u64 = 0
-    remove_object("$home/work/discard")?
-    remove_object("$home/work/incoming")?
+    clean_staging(home)?
     for item in std.sys.Fs.list(cache)? {
-        if valid_name(item.name) {
-            let dir = "$cache/${item.name}"
-            require_dir(dir)?
-            if !std.sys.Fs.exists("$dir/program")? || !std.sys.Fs.exists("$dir/record")? {
-                remove_object(dir)?
-                continue
-            }
-            let info = std.sys.Fs.lstat("$dir/program")?
-            if info.len == 0 || !(info.kind is .File) {
-                remove_object(dir)?
-                continue
-            }
-            total += info.len
-            entries.push(Stored { created: info.modified.ns, bytes: info.len, dir })
+        let entry = published_artifact("$cache/${item.name}", item.name) catch {
+            Problem { code, .. } => {
+                let reason = if code == "invalid_metadata" { "invalid_metadata" } else { "corrupt_artifact" }
+                disable(home, reason, mut work, item.name)?
+                return .None
+            },
+            error => fail error,
         }
+        total += entry.record.bytes
+        if entry.record.key == work.key {
+            if incoming > 0 && entry.record.digest != work.artifact_sha256 {
+                disable(home, "concurrent_mismatch", mut work)?
+                return .None
+            }
+            selected = .Some(entry.record.clone())
+        }
+        entries.push(entry)
     }
-    if total > limit || entries.len() > capacity {
+    if total > limit - incoming || entries.len() >= 256 {
         entries.sort_by { left, right => left.created.cmp(right.created) }
         let remaining = entries.len()
         for item in entries {
-            if total <= limit && remaining <= capacity { break }
+            let inserting = incoming > 0 && selected.is_none()
+            let available = if inserting { limit - incoming } else { limit }
+            let capacity: u64 = if inserting { 255 } else { 256 }
+            if total <= available && remaining <= capacity { break }
             std.sys.Fs.rename(item.dir, "$home/work/discard")?
             remove_object("$home/work/discard")?
-            work.evicted_bytes += item.bytes
-            total -= item.bytes
+            if item.record.key == work.key { selected = .None }
+            work.evicted_bytes += item.record.bytes
+            total -= item.record.bytes
             remaining -= 1
         }
     }
     work.cache_bytes = total
-}
-
-priv fn disable(home: str, reason: str, mut work: Work) needs { std.sys.Fs, std.sys.Process }
-    fails { Problem, std.sys.IoError } {
-    std.sys.Fs.write_atomic("$home/work/blood-v1.disabled", work.key)?
-    trim_cache(home, 0, mut work)?
-    work.status = "mismatch"
-    work.reason = reason.clone()
+    selected
 }
 
 priv fn deliver_program(source: str, output: str, mut work: Work)
@@ -87,28 +164,8 @@ priv fn deliver_program(source: str, output: str, mut work: Work)
 priv fn lookup(home: str, req: Request, output: str, limit: u64, mut work: Work) -> bool
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { Problem, std.sys.IoError } {
     let dir = "$home/work/cache/${work.key}"
-    trim_cache(home, limit, mut work)?
-    if !std.sys.Fs.exists(dir)? {
-        work.reason = "key_absent"
-        return false
-    }
-    let text = read_text("$dir/record") catch {
-        Problem { .. } => {
-            disable(home, "invalid_metadata", mut work)?
-            return false
-        },
-        error => fail error,
-    }
-    let record = std.json.decode<Artifact>(text) catch {
-        std.json.Bad { .. } => {
-            disable(home, "invalid_metadata", mut work)?
-            return false
-        },
-    }
-    let info = std.sys.Fs.lstat("$dir/program")?
-    if record.key != work.key || !(info.kind is .File) || info.len != record.bytes
-        || (info.mode & 511) != 320 || file_digest("$dir/program")? != record.digest {
-        disable(home, "corrupt_artifact", mut work)?
+    let .Some(record) = trim_cache(home, limit, mut work)? else {
+        if work.status != "mismatch" { work.reason = "key_absent" }
         return false
     }
     record.uses = record.uses % 8 + 1
@@ -119,7 +176,7 @@ priv fn lookup(home: str, req: Request, output: str, limit: u64, mut work: Work)
         work.reason = "sample_rebuild"
         return false
     }
-    plan_writes(home, req, info.len.saturating_add(METADATA_BYTES), .Delivery)?
+    plan_writes(home, req, record.bytes.saturating_add(METADATA_BYTES), .Delivery)?
     deliver_program("$dir/program", output, mut work)?
     if work.artifact_sha256 != record.digest {
         std.sys.Fs.remove(output)?
@@ -150,19 +207,16 @@ priv fn store_artifact(home: str, program: str, limit: u64, mut work: Work)
         return
     }
     let dir = "$home/work/cache/${work.key}"
-    if std.sys.Fs.exists(dir)? {
-        trim_cache(home, limit, mut work)?
-    }
-    if std.sys.Fs.exists(dir)? {
-        if file_digest("$dir/program")? != work.artifact_sha256 {
-            disable(home, "concurrent_mismatch", mut work)?
-        } else if !work.expected_sha256.is_empty() {
+    let incoming = work.artifact_bytes
+    let cached = trim_cache(home, limit, mut work, incoming)?
+    if work.status == "mismatch" { return }
+    if cached.is_some() {
+        if !work.expected_sha256.is_empty() {
             let checked = Artifact { key: work.key.clone(), digest: work.artifact_sha256.clone(), bytes: work.artifact_bytes }
             std.sys.Fs.write_atomic("$dir/record", std.json.encode(checked))?
         }
         return
     }
-    trim_cache(home, limit - work.artifact_bytes, mut work, 255)?
     let stage = "$home/work/incoming"
     std.sys.Fs.create_dir_mode(stage, 448)?
     let _ = std.sys.Fs.copy_file(program, "$stage/program")?
@@ -185,6 +239,7 @@ priv fn begin_build(home: str, req: Request, spec: Build, report: Report, limit:
         work.status = "fresh"
         work.reason = spec.bypass.clone()
     } else if std.sys.Fs.exists("$home/work/blood-v1.disabled")? {
+        clear_cache(home, mut work)?
         work.status = "fresh"
         work.reason = "recipe_disabled"
     } else if work.policy != "observe" {

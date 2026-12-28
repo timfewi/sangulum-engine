@@ -147,12 +147,7 @@ priv fn execute(home: str, mut report: Report, argv: Vec<str>)
                 []
             },
         }
-        let record = Capture {
-            run: run.clone(), source_id: report.id.clone(), parent_id: report.parent_id.clone(),
-            revision: report.revision.clone(), archive_sha256: report.archive_sha256.clone(),
-            data: "$root/data",
-        }
-        std.sys.Fs.write_atomic("$input/record", std.json.encode(record))?
+        std.sys.Fs.write_atomic("$input/record", std.json.encode(capture(home, report, run)))?
     }
     let last = report.runs.len() - 1
     report.runs[last] = run.clone()

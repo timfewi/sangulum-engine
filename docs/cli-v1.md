@@ -644,8 +644,14 @@ and error envelope. All paths in file changes are workspace-relative.
   exits with the command's nonzero status. Read the JSON before deciding.
   Commands use the current host environment. Setup, old runs without an input
   snapshot and interrupted runs cannot be replayed (`input_unavailable`).
+  For directory `exec` and `replay`, the atomic name manifest containing
+  the completed run commits the input. A captured recipe alone cannot
+  authorize execution. If observation or publication fails before that
+  point, an existing branch still shows `interrupted` and a new replay
+  branch stays unpublished. Replay can return `busy` while checking a
+  source branch with an active writer.
 - `gc --dry-run` previews reclaimable data; `gc --collect` removes it.
-  Drop an expired trial branch to release its inputs. Those inputs
+  Drop an expired trial branch to release its inputs. Committed inputs
   remain replayable until collection. Named objects are retained by default.
   Add `--expire BASE` to either mode to request retirement of one unreferenced
   base. Descendant references and active operations prevent retirement.
@@ -702,8 +708,21 @@ after `run.duration_ns` stops and is included in the operation's `duration_ns`.
 ### Retention
 
 Named branches retain their run inputs; replays also retain the original
-run, and checkpoints retain `source_run_id`. A dropped branch loses its
-workspace and logs immediately. Collection reclaims unreferenced inputs,
+run, and checkpoints retain `source_run_id`. Retention alone does not
+establish completion. Before removing a directory branch's name, `drop`
+preserves a completion key with each committed input. It binds the source
+and parent IDs, revision, archive, data path, run ID, argv, result and exit
+code. If writing the keys fails, the name stays available; retry `drop`
+after resolving the error. This also covers runs made by `replay`.
+
+Older captures can use a matching completed run in a still-named source
+branch. Dropping that branch with this version preserves the same proof.
+An older capture whose source was already dropped without proof cannot be
+distinguished from an interrupted publication and returns `input_unavailable`.
+Reusing a branch name does not authorize runs from its previous owner.
+
+A dropped branch loses its workspace and logs immediately.
+Collection reclaims unreferenced inputs (including their completion keys),
 abandoned patch staging directories and [verified VM stages](firecracker.md#recovery).
 For example, preview retirement with
 `gc --dry-run --expire tuned`, then use `gc --collect --expire tuned` to
@@ -822,24 +841,36 @@ themselves and cannot join or be joined. `observe` and ineligible builds
 remain independent. With an idle catalog, `gc --dry-run` includes abandoned
 job IDs and `gc --collect` removes those jobs and stale subscriptions.
 
-Artifact reads validate metadata, mode, size and digest, then verify a
-separate copy. A `verified_artifact` hit is a byte check, not a rebuild.
+Before a hit or eviction, the engine checks the metadata, mode, size and
+digest of every published entry, including other keys. An absent key is a
+miss. Valid entries can be evicted to meet the budget. Leftover `incoming`
+and `discard` paths are unfinished publication or eviction work and are
+cleaned separately. A `verified_artifact` hit also verifies the delivered
+copy without rebuilding it.
+
 Every eighth lookup and `verify` on a warm key require a fresh comparison
 with `expected_sha256`. Interrupted comparisons remain pending. A match
 reports `verified` / `sample_matched`; a differing or failed rebuild reports
-`mismatch` / `sample_mismatch` or `sample_failed`. A detected mismatch or
-corrupt artifact disables `blood-v1` for the whole state root and clears
-cached artifacts. A successful fresh build can still be used. Investigate
-before starting with a new state root; previously delivered copies are separate.
+`mismatch` / `sample_mismatch` or `sample_failed`. A missing, empty or
+nonregular published program reports `mismatch` / `corrupt_artifact`.
+A missing, nonregular or malformed record reports `mismatch` / `invalid_metadata`.
+
+On a mismatch the engine disables `blood-v1` reuse for the whole state
+root before clearing cached artifacts. The detecting request can still
+deliver a successful fresh build. Later eligible requests retry interrupted
+cleanup and report `fresh` / `recipe_disabled` without sharing or caching.
+Previously delivered copies remain separate. Investigate before starting
+with a new state root.
 
 The cache is private to `SANGULUM_HOME`. `SANGULUM_CACHE_BYTES` sets the
 executable payload budget (default 64 MiB; use one value across clients).
 The limit applies during eligible `artifact` and `verify` operations.
 Oversized builds report `byte_limit`. `cache_bytes` and `evicted_bytes`
 count payload bytes. At most 256 entries are retained, evicting oldest
-payloads first. A short exclusive lock leases entries through verification,
-copy, publication and eviction; compilation runs outside it. Budgets exclude
-metadata, job scratch, imported objects, run logs and replay inputs.
+payloads first. An exclusive lock covers verification, copy, publication
+and eviction. Scan time scales with cached bytes; compilation runs outside
+the lock. Budgets exclude metadata, job scratch, imported objects, run
+logs and replay inputs.
 
 ### Measurement
 

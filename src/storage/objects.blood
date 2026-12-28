@@ -199,6 +199,9 @@ priv fn recover(home: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys
 
 priv fn retire(home: str, report: Report) needs { std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, Problem } {
+    if report.kind == "branch" && report.backend == "directory" {
+        retain_completions(home, report)?
+    }
     std.sys.Fs.write_atomic("$home/pending/${report.name}", report.id)?
     std.sys.Fs.remove("$home/names/${report.name}")?
     finish_pending(home, report.name)?

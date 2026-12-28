@@ -461,6 +461,118 @@ class Clients(ClientCase):
         self.assertEqual(replay["replay_status"], "reproduced_failure")
         self.assertEqual(replay["run"]["exit_code"], 137)
 
+    def test_capture_before_manifest_commit_is_not_replayable(self):
+        self.call(*self.prepare, "--reuse", "observe")
+        self.call("fork", "base", "--name", "trial")
+        state = self.home / "v1"
+        marker = self.root / "invocations"
+        with (state / "work/.gate.lock").open("r+b") as gate:
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            client = self.start("--json", "exec", "trial", "--reuse", "observe", "--",
+                                "sh", "-ec", 'echo ran >> "$1"', "test", marker)
+            self.wait_for(marker, client)
+            pending = json.loads((state / "names/trial").read_text())["run"]
+            uid = pending["run_id"]
+            record = state / "inputs" / uid / "record"
+            self.wait_for(record, client)
+            self.assertEqual(json.loads(record.read_text())["run"]["result"], "success")
+            self.assertEqual(pending["result"], "interrupted")
+            for args in (["replay", uid, "--name", "retry"], ["drop", "trial"], ["gc", "--collect"]):
+                self.assertEqual(self.call(*args, code=1)["error"]["code"], "busy")
+            client.kill()
+            client.communicate(timeout=3)
+            self.assertEqual(client.returncode, -signal.SIGKILL)
+        self.assertEqual(self.call("inspect", "trial")["run"], pending)
+        self.assertEqual(self.call("replay", uid, "--name", "retry", code=1)["error"]["code"], "input_unavailable")
+        saved = self.call("checkpoint", "trial", "--name", "saved")
+        good = self.call("exec", "trial", "--", "true")["run"]["run_id"]
+        self.call("drop", "trial")
+        self.call("fork", "base", "--name", "trial")
+        self.assertEqual(self.call("replay", uid, "--name", "retry", code=1)["error"]["code"], "input_unavailable")
+        self.assertEqual(self.call("replay", good, "--name", "retry")["replay_status"], "reproduced_success")
+        self.assertEqual(self.call("gc", "--dry-run")["candidates"], [])
+        self.assertEqual(self.call("gc", "--collect", "--expire", "saved")["collected"], sorted([uid, saved["id"]]))
+        self.assertEqual(marker.read_text(), "ran\n")
+
+    def test_observation_failure_cannot_commit_a_capture(self):
+        self.call(*self.prepare)
+        self.call("fork", "base", "--name", "trial")
+        command = ["exec", "trial", "--reuse", "observe", "--", "true"]
+        committed = self.call(*command)
+        first = committed["run"]["run_id"]
+        state = self.home / "v1"
+        (state / "work/seen" / committed["work"]["key"][:3]).write_text("{")
+        self.assertEqual(self.call(*command, code=1)["error"]["code"], "invalid_state")
+        current = self.call("inspect", "trial")
+        self.assertEqual(current["runs"][0], committed["run"])
+        self.assertEqual(current["run"]["result"], "interrupted")
+        uid = current["run"]["run_id"]
+        staged = json.loads((state / "inputs" / uid / "record").read_text())
+        self.assertEqual(staged["run"]["result"], "success")
+        self.assertEqual(self.call("replay", uid, "--name", "retry", code=1)["error"]["code"], "input_unavailable")
+        self.assertEqual(self.call("gc", "--dry-run")["candidates"], [])
+        self.call("drop", "trial")
+        self.assertFalse((state / "inputs" / uid / "retained").exists())
+        self.assertEqual(self.call("replay", uid, "--name", "trial", code=1)["error"]["code"], "input_unavailable")
+        self.assertEqual(self.call("replay", first, "--name", "trial")["replay_status"], "reproduced_success")
+        self.assertEqual(self.call("gc", "--collect")["collected"], [uid])
+
+    def test_replay_manifest_failure_leaves_only_collectible_input(self):
+        self.call(*self.prepare)
+        self.call("fork", "base", "--name", "trial")
+        state = self.home / "v1"
+        marker = self.root / "invocations"
+        script = 'echo ran >> "$1"; if test -n "$BLOCK_NAME"; then mkdir "$BLOCK_NAME"; fi; exit 137'
+        self.env["BLOCK_NAME"] = ""
+        run = self.call("exec", "trial", "--", "sh", "-ec", script, "test", marker, code=137)["run"]
+        target = state / "names/retry"
+        self.env["BLOCK_NAME"] = str(target)
+        failure = self.call("replay", run["run_id"], "--name", "retry", code=1)
+        self.assertEqual(failure["error"]["code"], "io")
+        target.rmdir()
+        self.env["BLOCK_NAME"] = ""
+        pending = state / "pending/retry"
+        orphan, = self.call("gc", "--dry-run")["candidates"]
+        staged = json.loads((state / "inputs" / orphan / "record").read_text())
+        self.assertEqual(staged["source_id"], pending.read_text())
+        self.assertEqual(staged["run"]["exit_code"], 137)
+        self.assertEqual(self.call("replay", orphan, "--name", "other", code=1)["error"]["code"], "input_unavailable")
+        self.assertEqual(self.call("replay", orphan, "--name", "retry", code=1)["error"]["code"], "input_unavailable")
+        self.assertFalse(pending.exists())
+        self.assertFalse(target.exists())
+        self.assertEqual(marker.read_text().splitlines(), ["ran", "ran"])
+        self.assertEqual(self.call("gc", "--collect")["collected"], [orphan])
+        replay = self.call("replay", run["run_id"], "--name", "retry", code=137)
+        self.assertEqual(replay["replay_status"], "reproduced_failure")
+        pending.write_text(replay["id"])
+        self.assertEqual(self.call("inspect", "retry")["run"], replay["run"])
+        self.assertFalse(pending.exists())
+        self.call("drop", "retry")
+        again = self.call("replay", replay["run"]["run_id"], "--name", "retry", code=137)
+        self.assertEqual(again["replay_status"], "reproduced_failure")
+
+    def test_partial_drop_keeps_completion_authority(self):
+        self.call(*self.prepare)
+        self.call("fork", "base", "--name", "trial")
+        ids = [self.call("exec", "trial", "--", "true")["run"]["run_id"] for _ in range(2)]
+        inputs = self.home / "v1/inputs"
+        blocked = inputs / ids[1] / "retained"
+        blocked.mkdir()
+        self.assertEqual(self.call("drop", "trial", code=1)["error"]["code"], "io")
+        self.assertEqual(self.call("inspect", "trial")["run_ids"], ids)
+        self.assertTrue((inputs / ids[0] / "retained").is_file())
+        self.assertEqual(self.call("gc", "--dry-run")["candidates"], [])
+        blocked.rmdir()
+        self.assertEqual(self.call("replay", ids[1], "--name", "live")["replay_status"], "reproduced_success")
+        self.call("drop", "trial")
+        self.assertEqual(self.call("replay", ids[0], "--name", "gone")["replay_status"], "reproduced_success")
+        blocked.write_bytes((inputs / ids[0] / "retained").read_bytes())
+        refused = self.call("replay", ids[1], "--name", "mismatched", code=1)
+        self.assertEqual(refused["error"]["code"], "input_unavailable")
+        blocked.unlink()
+        refused = self.call("replay", ids[1], "--name", "unproven", code=1)
+        self.assertEqual(refused["error"]["code"], "input_unavailable")
+
     def test_archive_identity(self):
         first = self.call(*self.prepare)
         path = self.source / ".git/info/attributes"
@@ -1521,6 +1633,120 @@ class Sharing(ClientCase):
         self.assertEqual(altered["reason"], "byte_limit")
         self.assertEqual(altered["cache_bytes"], 0)
         self.assertFalse(list(cache.parent.parent.iterdir()))
+
+    def test_corrupt_published_entry_disables_both_warm_keys(self):
+        work = self.home / "v1/work"
+        cache = work / "cache"
+        first = self.call(*self.recipe("first"))
+        other = self.call(*self.recipe("other", "artifact", "--jobs", "2"))
+        a, b = first["work"]["key"], other["work"]["key"]
+        self.assertNotEqual(a, b)
+        for jobs, key in [("1", a), ("2", b)]:
+            hit = self.call(*self.recipe("warm" + jobs, "artifact", "--jobs", jobs))["work"]
+            self.assertEqual((hit["status"], hit["key"]), ("hit", key))
+        backup = self.root / "published"
+        shutil.copytree(cache / b, backup)
+        program = cache / a / "program"
+        program.chmod(0o700)
+        program.write_bytes(b"")
+        program.chmod(0o500)
+        mismatch = self.call(*self.recipe("detect", "artifact", "--jobs", "2"))["work"]
+        self.assertEqual((mismatch["status"], mismatch["reason"]), ("mismatch", "corrupt_artifact"))
+        self.assertTrue(mismatch["executed"])
+        self.assertEqual(mismatch["key"], b)
+        self.assertEqual(mismatch["cache_bytes"], 0)
+        self.assertEqual((work / "blood-v1.disabled").read_text(), a)
+        self.assertFalse(list(cache.iterdir()))
+        shutil.copytree(backup, cache / b)
+        for jobs, key in [("2", b), ("1", a)]:
+            fresh = self.call(*self.recipe("disabled" + jobs, "artifact", "--jobs", jobs))["work"]
+            self.assertEqual((fresh["status"], fresh["reason"]), ("fresh", "recipe_disabled"))
+            self.assertEqual(fresh["key"], key)
+            self.assertTrue(fresh["executed"])
+            self.assertFalse(list(cache.iterdir()))
+        for result in (first, other):
+            output = Path(result["env"]["SANGULUM_OUTPUT_DIR"]) / "program"
+            self.assertEqual(hashlib.sha256(output.read_bytes()).hexdigest(), result["work"]["artifact_sha256"])
+
+    def test_damaged_entries_cannot_be_evicted_as_misses(self):
+        seed = self.call(*self.recipe("seed"))["work"]
+        original = self.home / "v1/work/cache" / seed["key"]
+        outside = self.root / "outside"
+        shutil.copytree(original, outside)
+        payload = (outside / "program").read_bytes()
+        self.env["SANGULUM_CACHE_BYTES"] = "1"
+        invalid_metadata = ("missing_record", "record_link", "record_fifo", "metadata")
+        for damage in ("missing_program", "directory", "fifo", "dangling", "link", "entry_link", "hardlink",
+                       "digest", *invalid_metadata):
+            with self.subTest(damage=damage):
+                home = self.root / damage
+                self.env["SANGULUM_HOME"] = str(home)
+                self.call("list")
+                work = home / "v1/work"
+                entry = work / "cache" / seed["key"]
+                if damage == "entry_link":
+                    entry.symlink_to(outside, target_is_directory=True)
+                else:
+                    shutil.copytree(original, entry)
+                    if damage in invalid_metadata:
+                        path = entry / "record"
+                    else:
+                        path = entry / "program"
+                    path.unlink()
+                    if damage == "directory":
+                        path.mkdir()
+                    elif damage in ("fifo", "record_fifo"):
+                        os.mkfifo(path)
+                    elif damage == "dangling":
+                        path.symlink_to(outside / "missing")
+                    elif damage in ("link", "record_link"):
+                        path.symlink_to(outside / path.name)
+                    elif damage == "hardlink":
+                        os.link(outside / "program", path)
+                    elif damage == "metadata":
+                        path.write_text("{")
+                    elif damage == "digest":
+                        path.write_bytes(bytes([payload[0] ^ 1]) + payload[1:])
+                        path.chmod(0o500)
+                result = self.call(*self.recipe("detect"))["work"]
+                reason = "invalid_metadata" if damage in invalid_metadata else "corrupt_artifact"
+                self.assertEqual((result["status"], result["reason"]), ("mismatch", reason))
+                self.assertTrue(result["executed"])
+                self.assertEqual(result["cache_bytes"], 0)
+                self.assertTrue((work / "blood-v1.disabled").is_file())
+                self.assertFalse(list((work / "cache").iterdir()))
+                self.assertFalse((work / "incoming").exists())
+                self.assertFalse((work / "discard").exists())
+                self.assertEqual((outside / "program").read_bytes(), payload)
+                self.assertEqual((outside / "program").stat().st_mode & 0o777, 0o500)
+                self.assertEqual((outside / "program").stat().st_nlink, 1)
+                self.assertEqual((outside / "record").read_bytes(), (original / "record").read_bytes())
+
+    def test_abandoned_cache_staging_and_eviction_are_misses(self):
+        first = self.call(*self.recipe("first"))["work"]
+        work = self.home / "v1/work"
+        cache = work / "cache"
+        (cache / first["key"]).rename(work / "discard")
+        (work / "discard/record").unlink()
+        (work / "incoming").mkdir()
+        (work / "incoming/program").touch()
+        rebuilt = self.call(*self.recipe("again"))["work"]
+        self.assertEqual((rebuilt["status"], rebuilt["reason"]), ("built", "key_absent"))
+        self.assertEqual(rebuilt["key"], first["key"])
+        self.assertTrue(rebuilt["executed"])
+        for leaf in ("incoming", "discard", "blood-v1.disabled"):
+            self.assertFalse((work / leaf).exists())
+        (work / "incoming").symlink_to(cache, target_is_directory=True)
+        (work / "discard").symlink_to(cache / first["key"], target_is_directory=True)
+        self.assertEqual(self.call(*self.recipe("warm"))["work"]["status"], "hit")
+        for leaf in ("incoming", "discard"):
+            self.assertFalse((work / leaf).is_symlink())
+        self.env["SANGULUM_CACHE_BYTES"] = "1"
+        evicted = self.call(*self.recipe("limited"))["work"]
+        self.assertEqual((evicted["status"], evicted["reason"]), ("built", "byte_limit"))
+        self.assertEqual(evicted["evicted_bytes"], rebuilt["artifact_bytes"])
+        self.assertFalse(list(cache.iterdir()))
+        self.assertFalse((work / "blood-v1.disabled").exists())
 
     def test_optional_version_changes_the_covered_input(self):
         info = self.source / ".git/info"
