@@ -1,4 +1,4 @@
-# Sanguis Engine
+# Sanguis [ˈsaŋ.ɡʷɪs] Engine
 
 Forkable local execution environments for coding agents. The project targets
 Linux and uses [Blood](https://github.com/anomalyco/blood).
