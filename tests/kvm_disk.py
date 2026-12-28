@@ -15,7 +15,7 @@ class DiskWitness(LinuxClient):
     timeout = 35
 
     def disks(self, worker):
-        paths = [fd for fd in (worker / "fd").iterdir() if "memfd:sanguis-disk" in os.readlink(fd)]
+        paths = [fd for fd in (worker / "fd").iterdir() if "memfd:sangulum-disk" in os.readlink(fd)]
         self.assertEqual(len(paths), 2)
         self.assertEqual(len({fd.stat().st_ino for fd in paths}), 2)
         for path in paths:
@@ -48,14 +48,14 @@ class DiskWitness(LinuxClient):
             observed[hashlib.sha256(raw).hexdigest()] = raw
         script = (ROOT / "fixtures/tiny/build.sh").read_bytes()
         source = script.split(b"<<'EOF'\n", 1)[1].split(b"\nEOF\n", 1)[0] + b"\n"
-        initial = f"{data['command_line']}\nsanguis-disk-value=41\n{hashlib.sha256(source).hexdigest()}  tiny.c\n"
+        initial = f"{data['command_line']}\nsangulum-disk-value=41\n{hashlib.sha256(source).hexdigest()}  tiny.c\n"
         self.assertEqual(len(data["boots"]), 4)
         for i, boot in enumerate(data["boots"]):
             name, value, sibling = ("left", 42, 43) if i < 2 else ("right", 43, 42)
-            marker = f"sanguis-disk-value={value}\n"
+            marker = f"sangulum-disk-value={value}\n"
             raw = observed[data[f"{name}_sha256"]]
             self.assertIn(marker.encode(), raw)
-            self.assertNotIn(f"sanguis-disk-value={sibling}\n".encode(), raw)
+            self.assertNotIn(f"sangulum-disk-value={sibling}\n".encode(), raw)
             self.assertEqual(boot["host_value"], marker)
             self.assertEqual((boot["branch"], boot["reboot"]), (name, bool(i % 2)))
             self.assertEqual(boot["replies"], ([] if i % 2 else [initial]) + [f"{marker}result={value}\n"])

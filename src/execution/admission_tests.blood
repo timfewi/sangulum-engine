@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 priv layer RenamingCache: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
     fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {

@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 @derive(Copy)
 priv enum FcMethod {
@@ -139,7 +139,7 @@ priv fn controller_session(stage: VmStage, socket: str, sequence: u64, nonce: st
     let bundle = stage.bundle
     let cmd = std.sys.command("/proc/self/exe")
     cmd.args = ["__firecracker", "${std.os.current_pid()}", id.clone(), nonce.clone()]
-    cmd.env = .Some(["LC_ALL=C", "SANGUIS_VM_DIR=$bundle"])
+    cmd.env = .Some(["LC_ALL=C", "SANGULUM_VM_DIR=$bundle"])
     cmd.cwd = dir.clone()
     cmd.timeout_ns = 35_000_000_000
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {

@@ -45,11 +45,11 @@ start *args:
 test *args:
     @blood --frozen test "$@"
 
-# Compile the native CLI to build/sanguis.
+# Compile the native CLI to build/sangulum.
 [group('Development')]
 build *args:
     @mkdir -p build
-    @stage=$(mktemp -d build/.sanguis.XXXXXXXX); trap 'rm -rf -- "$stage"' EXIT; blood --frozen build -o "$stage/sanguis" "$@"; mv -Tf -- "$stage/sanguis" build/sanguis
+    @stage=$(mktemp -d build/.sangulum.XXXXXXXX); trap 'rm -rf -- "$stage"' EXIT; blood --frozen build -o "$stage/sangulum" "$@"; mv -Tf -- "$stage/sangulum" build/sangulum
 
 # Exercise the compiled CLI with separate clients after just build.
 [group('Development')]

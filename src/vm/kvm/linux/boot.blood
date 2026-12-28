@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 priv const PR_SET_PDEATHSIG: i32 = 1
 

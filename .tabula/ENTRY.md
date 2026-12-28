@@ -1,4 +1,4 @@
-# Sanguis Engine
+# Sangulum Engine
 
 The [README](../README.md) covers setup, directory forks, replay and opt-in
 KVM guests. All backends require trusted workloads. The default directory
@@ -8,7 +8,7 @@ guidance and examples. These are upstream references, not project sources or tes
 
 ## CLI and toolchain
 
-The [manifest](../package.blood) includes `src/` recursively in one `sanguis`
+The [manifest](../package.blood) includes `src/` recursively in one `sangulum`
 package with filesystem, environment, standard I/O, clock, random and process
 services. The runner uses `std.os.Libc` for parent pipe polling and lock
 inheritance. [Main](../src/main.blood) separates options from literal argv

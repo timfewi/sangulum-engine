@@ -20,7 +20,7 @@ class LinuxRestore(LinuxClient):
         while parent.poll() is None and time.monotonic() < deadline:
             try:
                 for fd in (worker / "fd").iterdir():
-                    if "memfd:sanguis-disk" not in os.readlink(fd):
+                    if "memfd:sangulum-disk" not in os.readlink(fd):
                         continue
                     info = fd.stat()
                     if info.st_ino in images or info.st_size != 32 << 20:
@@ -83,7 +83,7 @@ class LinuxRestore(LinuxClient):
             raw = images[i].read()
             self.assertEqual(hashlib.sha256(raw).hexdigest(), step["disk_sha256"])
             for value in (41, 42, 43):
-                self.assertEqual(f"sanguis-disk-value={value}\n".encode() in raw, value == step["value"])
+                self.assertEqual(f"sangulum-disk-value={value}\n".encode() in raw, value == step["value"])
         print(json.dumps(data), flush=True)
 
     def test_cancel_during_restored_vm(self):

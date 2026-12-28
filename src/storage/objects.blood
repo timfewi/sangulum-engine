@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 priv fn fresh_id() -> str needs { std.sys.Random } fails { Problem } {
     let id = std.Uuid.v4() catch {
@@ -25,15 +25,15 @@ priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError, Prob
 }
 
 priv fn state_home(source: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Problem } {
-    let root = std.sys.Env.var("SANGUIS_HOME") ?? ""
+    let root = std.sys.Env.var("SANGULUM_HOME") ?? ""
     if !root.starts_with("/") || root == "/" || root == (std.sys.Env.var("HOME") ?? "")
         || std.sys.Fs.resolve(root)? != root {
-        fail problem("home", "set SANGUIS_HOME to a dedicated absolute path without symlinks or traversal")
+        fail problem("home", "set SANGULUM_HOME to a dedicated absolute path without symlinks or traversal")
     }
     if !source.is_empty() {
         let checkout = std.sys.Fs.resolve(source)?
         if checkout == "/" || root == checkout || root.starts_with("$checkout/") || checkout.starts_with("$root/") {
-            fail problem("home", "source and SANGUIS_HOME must be separate directories")
+            fail problem("home", "source and SANGULUM_HOME must be separate directories")
         }
     }
     let parent = std.path.parent(root) ?? "/"

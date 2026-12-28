@@ -18,20 +18,20 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / "build/sanguis"
+CLI = ROOT / "build/sangulum"
 FIXTURE = ROOT / "fixtures/hello"
 SETUP = """
 cp -R "$1" sample
 ln -s sample/src/main.blood source-link
 cd sample
-blood build --dev -o "$SANGUIS_OUTPUT_DIR/greet"
+blood build --dev -o "$SANGULUM_OUTPUT_DIR/greet"
 """
 CLIENT = """
 from pathlib import Path
 import os, subprocess, sys, time
 
 name = sys.argv[1]
-for key in ["BLOOD_DB", "BLOOD_CACHE_DIR", "BLOOD_PKG_CACHE", "TMPDIR", "XDG_CACHE_HOME", "SANGUIS_OUTPUT_DIR"]:
+for key in ["BLOOD_DB", "BLOOD_CACHE_DIR", "BLOOD_PKG_CACHE", "TMPDIR", "XDG_CACHE_HOME", "SANGULUM_OUTPUT_DIR"]:
     root = Path(os.environ[key])
     assert root.is_absolute() and root.is_dir()
     (root / "owner").write_text(name)
@@ -40,7 +40,7 @@ source.write_text(source.read_text().replace("the base", name))
 Path("started").touch()
 while not Path("proceed").exists():
     time.sleep(0.01)
-exe = Path(os.environ["SANGUIS_OUTPUT_DIR"]) / "greet"
+exe = Path(os.environ["SANGULUM_OUTPUT_DIR"]) / "greet"
 subprocess.run(["blood", "build", "--dev", "-o", exe], cwd="sample", check=True)
 subprocess.run([exe], check=True)
 """
@@ -62,11 +62,11 @@ print("finished", flush=True)
 
 class ClientCase(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="sanguis-clients-")
+        tmp = tempfile.TemporaryDirectory(prefix="sangulum-clients-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.home = self.root / "private state"
-        self.env = dict(os.environ, SANGUIS_HOME=str(self.home))
+        self.env = dict(os.environ, SANGULUM_HOME=str(self.home))
         self.source = self.root / "source"
         subprocess.run(
             ["git", "clone", "--quiet", "--local", "--no-hardlinks", ROOT, self.source],
@@ -260,7 +260,7 @@ class Clients(ClientCase):
             self.assertEqual(item["runs"], [])
             self.assertIsNone(item["run"])
             self.assertTrue((path / "source-link").is_symlink())
-            self.assertTrue(os.access(Path(item["env"]["SANGUIS_OUTPUT_DIR"]) / "greet", os.X_OK))
+            self.assertTrue(os.access(Path(item["env"]["SANGULUM_OUTPUT_DIR"]) / "greet", os.X_OK))
         clients = [
             self.start("exec", name, "--json", "--", sys.executable, "-c", CLIENT, name)
             for name in names
@@ -339,15 +339,15 @@ class Clients(ClientCase):
         (Path(branch["workspace_path"]) / "out").symlink_to(target)
         self.call("drop", "a")
         self.assertEqual(target.read_text(), "untouched")
-        self.env.pop("SANGUIS_HOME")
+        self.env.pop("SANGULUM_HOME")
         self.call("inspect", "base", code=1)
-        self.env["SANGUIS_HOME"] = "relative"
+        self.env["SANGULUM_HOME"] = "relative"
         self.call("inspect", "base", code=1)
         alias = self.root / "alias"
         alias.symlink_to(self.home)
-        self.env["SANGUIS_HOME"] = str(alias)
+        self.env["SANGULUM_HOME"] = str(alias)
         self.call("inspect", "base", code=1)
-        self.env["SANGUIS_HOME"] = str(self.source / "state")
+        self.env["SANGULUM_HOME"] = str(self.source / "state")
         self.call(*self.prepare, code=1)
         self.assertFalse((self.source / "state").exists())
 
@@ -609,7 +609,7 @@ sys.exit(37)
             ("symlink", 'ln -s "$VALUE" artifact', "workspace_sha256", 0),
             ("mode", 'if test "$VALUE" = alpha; then chmod 600 README.md; '
                      'else chmod 640 README.md; fi', "workspace_sha256", 0),
-            ("output", 'printf "\\000%s" "$VALUE" > "$SANGUIS_OUTPUT_DIR/artifact"', "output_sha256", 0),
+            ("output", 'printf "\\000%s" "$VALUE" > "$SANGULUM_OUTPUT_DIR/artifact"', "output_sha256", 0),
         ]
         for name, script, field, code in cases:
             with self.subTest(case=name):
@@ -637,7 +637,7 @@ from pathlib import Path
 value = os.environ["ORDER"]
 for key in ["BLOOD_DB", "BLOOD_CACHE_DIR", "BLOOD_PKG_CACHE", "XDG_CACHE_HOME", "TMPDIR"]:
     (Path(os.environ[key]) / "noise").write_text(value)
-for root in [Path.cwd(), Path(os.environ["SANGUIS_OUTPUT_DIR"])]:
+for root in [Path.cwd(), Path(os.environ["SANGULUM_OUTPUT_DIR"])]:
     for name in value:
         path = root / ("line\\n" + name)
         path.write_bytes(b"\\x00\\xff")
@@ -672,7 +672,7 @@ for root in [Path.cwd(), Path(os.environ["SANGUIS_OUTPUT_DIR"])]:
             del item["output_sha256"]
         manifest.write_text(json.dumps(previous))
         self.assertEqual(self.call("inspect", "old")["replay_status"], "insufficient_evidence")
-        cmd = 'import os; os.mkfifo(os.environ["SANGUIS_OUTPUT_DIR"] + "/pipe")'
+        cmd = 'import os; os.mkfifo(os.environ["SANGULUM_OUTPUT_DIR"] + "/pipe")'
         partial = self.call("exec", "trial", "--", sys.executable, "-c", cmd)["run"]
         self.assertTrue(partial["workspace_sha256"])
         self.assertFalse(partial["output_sha256"])
@@ -684,7 +684,7 @@ for root in [Path.cwd(), Path(os.environ["SANGUIS_OUTPUT_DIR"])]:
         self.call(*self.prepare)
         trial = self.call("fork", "base", "--name", "trial")
         workspace = Path(trial["workspace_path"])
-        output = Path(trial["env"]["SANGUIS_OUTPUT_DIR"])
+        output = Path(trial["env"]["SANGULUM_OUTPUT_DIR"])
         literals = [f"note: {workspace}", f"--label={output}", f"{workspace.parent}-suffix"]
         script = f'printf "%s\\n" "{workspace}" "$3" "$4" "$5"; echo done > "$1"; cp "$1" "$2"'
         first = self.call("exec", "trial", "--", "sh", "-ec", script, "test",
@@ -695,7 +695,7 @@ for root in [Path.cwd(), Path(os.environ["SANGUIS_OUTPUT_DIR"])]:
         argv = replay["run"]["argv"]
         self.assertEqual(argv[2], script)
         self.assertEqual(argv[4], str(Path(replay["workspace_path"]) / "file name"))
-        self.assertEqual(argv[5], str(Path(replay["env"]["SANGUIS_OUTPUT_DIR"]) / "result"))
+        self.assertEqual(argv[5], str(Path(replay["env"]["SANGULUM_OUTPUT_DIR"]) / "result"))
         self.assertEqual(argv[6:], literals)
         self.assertFalse(workspace.exists())
 
@@ -705,7 +705,7 @@ for root in [Path.cwd(), Path(os.environ["SANGUIS_OUTPUT_DIR"])]:
         source = Path(trial["workspace_path"]) / "source-link"
         good = source.read_text()
         source.write_text(good.replace("std.sys.Stdio.write_out", "broken_call"))
-        build = ["sh", "-ec", 'cd sample; blood build --dev -o "$SANGUIS_OUTPUT_DIR/greet"']
+        build = ["sh", "-ec", 'cd sample; blood build --dev -o "$SANGULUM_OUTPUT_DIR/greet"']
         run = self.call("exec", "trial", "--", *build, code=1)["run"]
         self.assertIn("broken_call", Path(run["stderr_path"]).read_text())
         source.write_text(good)
@@ -715,7 +715,7 @@ for root in [Path.cwd(), Path(os.environ["SANGUIS_OUTPUT_DIR"])]:
         self.assertIn("broken_call", repair.read_text())
         repair.write_text(good.replace("the base", "the repair"))
         self.call("exec", "repair", "--", *build)
-        fixed = self.call("exec", "repair", "--", Path(replay["env"]["SANGUIS_OUTPUT_DIR"]) / "greet")
+        fixed = self.call("exec", "repair", "--", Path(replay["env"]["SANGULUM_OUTPUT_DIR"]) / "greet")
         self.assertEqual(Path(fixed["run"]["stdout_path"]).read_text(), "hello from the repair\n")
         self.assertEqual(source.read_text(), good)
 
@@ -1393,7 +1393,7 @@ class Sharing(ClientCase):
         self.assertFalse(job.exists())
         self.call("inspect", "first", code=1)
         branches = [self.call("fork", r["name"], "--name", f"trial{i}") for i, r in enumerate(results)]
-        programs = [Path(r["env"]["SANGUIS_OUTPUT_DIR"]) / "program" for r in branches]
+        programs = [Path(r["env"]["SANGULUM_OUTPUT_DIR"]) / "program" for r in branches]
         self.assertEqual(subprocess.check_output([programs[1]]), b"hello from the base\n")
         programs[0].write_bytes(b"edited")
         self.assertEqual(subprocess.check_output([programs[1]]), b"hello from the base\n")
@@ -1502,17 +1502,17 @@ class Sharing(ClientCase):
             self.assertFalse(hit["work"]["executed"])
             self.assertIsNone(hit["run"])
             self.assertEqual(hit["work"]["command_ns"], 0)
-            program = Path(hit["env"]["SANGUIS_OUTPUT_DIR"]) / "program"
+            program = Path(hit["env"]["SANGULUM_OUTPUT_DIR"]) / "program"
             self.assertFalse(cache.samefile(program))
             self.assertEqual(hashlib.sha256(program.read_bytes()).hexdigest(), work["artifact_sha256"])
-        self.env["SANGUIS_CACHE_BYTES"] = str(work["artifact_bytes"] + 1024)
+        self.env["SANGULUM_CACHE_BYTES"] = str(work["artifact_bytes"] + 1024)
         changed = self.call(*self.recipe("parallel", "artifact", "--jobs", "2"))["work"]
         self.assertNotEqual(changed["key"], work["key"])
         self.assertNotEqual(changed["environment_sha256"], work["environment_sha256"])
         self.assertEqual(changed["evicted_bytes"], work["artifact_bytes"])
         self.assertFalse(cache.exists())
-        self.assertTrue((Path(built["env"]["SANGUIS_OUTPUT_DIR"]) / "program").exists())
-        self.env["SANGUIS_CACHE_BYTES"] = "1"
+        self.assertTrue((Path(built["env"]["SANGULUM_OUTPUT_DIR"]) / "program").exists())
+        self.env["SANGULUM_CACHE_BYTES"] = "1"
         attrs = self.source / ".git/info/attributes"
         attrs.write_text("README.md export-ignore\n")
         altered = self.call(*self.recipe("altered"))["work"]
@@ -1564,7 +1564,7 @@ class Sharing(ClientCase):
         self.assertNotEqual(generated["work"]["inputs_sha256"], baseline["inputs_sha256"])
         self.assertNotEqual(generated["work"]["key"], baseline["key"])
         self.assertTrue(generated["work"]["executed"])
-        program = Path(generated["env"]["SANGUIS_OUTPUT_DIR"]) / "program"
+        program = Path(generated["env"]["SANGULUM_OUTPUT_DIR"]) / "program"
         self.assertEqual(subprocess.check_output([program]), b"hello from the tree\n")
         attrs.write_text("fixtures/hello/package.blood filter=generated\n")
         subprocess.run(["git", "-C", self.source, "config", "--local", "filter.generated.smudge",

@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 priv fn paths(data: str) -> Map<str, str> {
     let env: Map<str, str> = Map.new()
@@ -7,7 +7,7 @@ priv fn paths(data: str) -> Map<str, str> {
     let _ = env.insert("BLOOD_PKG_CACHE", "$data/packages")
     let _ = env.insert("XDG_CACHE_HOME", "$data/xdg")
     let _ = env.insert("TMPDIR", "$data/tmp")
-    let _ = env.insert("SANGUIS_OUTPUT_DIR", "$data/output")
+    let _ = env.insert("SANGULUM_OUTPUT_DIR", "$data/output")
     env
 }
 
@@ -57,7 +57,7 @@ priv fn supervise(home: str, args: Vec<str>) -> u8
     }) catch {
         error => {
             let reason = std.text.show(error.kind)
-            std.sys.Stdio.eprintln("sanguis: ${error.path}: $reason")
+            std.sys.Stdio.eprintln("sangulum: ${error.path}: $reason")
             std.sys.Fs.write_atomic(receipt, std.json.encode(CommandExit { code: 127, launch_error: reason }))?
             return 0
         },

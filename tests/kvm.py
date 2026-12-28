@@ -21,7 +21,7 @@ def block_alarm():
 
 class KvmDiagnostic(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="sanguis-kvm-")
+        tmp = tempfile.TemporaryDirectory(prefix="sangulum-kvm-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 

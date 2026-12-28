@@ -9,11 +9,11 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / "build/sanguis"
+CLI = ROOT / "build/sangulum"
 
 
 def measure(home, policies, parallel):
-    env = dict(os.environ, SANGUIS_HOME=str(home), SANGUIS_CACHE_BYTES=str(64 << 20))
+    env = dict(os.environ, SANGULUM_HOME=str(home), SANGULUM_CACHE_BYTES=str(64 << 20))
 
     def start(*args):
         return subprocess.Popen([CLI, "--json", *args], env=env, stdout=subprocess.PIPE)
@@ -36,7 +36,7 @@ def measure(home, policies, parallel):
         bases = [finish(prepare(i)) for i in range(2)]
     for i, base in enumerate(bases):
         branch = finish(start("fork", base["name"], "--name", f"trial{i}"))
-        checked = finish(start("exec", branch["name"], "--", "sh", "-ec", '"$SANGUIS_OUTPUT_DIR/program"'))
+        checked = finish(start("exec", branch["name"], "--", "sh", "-ec", '"$SANGULUM_OUTPUT_DIR/program"'))
         if Path(checked["run"]["stdout_path"]).read_bytes() != b"hello from the base\n":
             raise RuntimeError("incorrect program output")
     wall_ns = time.monotonic_ns() - start_ns
@@ -60,7 +60,7 @@ def measure(home, policies, parallel):
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="sanguis-measure-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="sangulum-measure-") as tmp:
         root = Path(tmp).resolve()
         observed = ["observe", "observe"]
         rows = {

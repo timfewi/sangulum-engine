@@ -1,4 +1,4 @@
-# Sanguis Engine
+# Sangulum Engine
 
 Keep the engine local and independent of model providers. Put tuning policy
 and hosted integrations in clients. Treat workspace copies and VM isolation

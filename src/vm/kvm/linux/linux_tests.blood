@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 priv fn test_elf() -> Vec<u8> {
     let image = Vec.zeroed_u8(512)

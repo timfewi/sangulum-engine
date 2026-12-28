@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 priv const KVM_CAP_XSAVE2: i32 = 208
 priv const MSR_CAPACITY: u32 = 1024

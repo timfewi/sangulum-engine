@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
@@ -51,7 +51,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                     return 1
                 },
                 std.sys.IoError { path, kind } => {
-                    std.sys.Stdio.eprintln("sanguis: $path: ${std.text.show(kind)}")
+                    std.sys.Stdio.eprintln("sangulum: $path: ${std.text.show(kind)}")
                     return 127
                 },
             }
@@ -61,7 +61,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
 }
 
 priv fn help() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let spec = cli.root("sanguis", "Sanguis Engine: local execution environments for coding agents.")
+    let spec = cli.root("sangulum", "Sangulum Engine: local execution environments for coding agents.")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "capabilities", "[--backend directory|firecracker|kvm]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "kvm-selftest", "Experimental x86-64 serial diagnostic [--hold-ms 0..1000]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "kvm-boot", "Experimental x86-64 Linux boot and shutdown diagnostic")
@@ -79,8 +79,8 @@ priv fn help() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "export", "[LEFT] RIGHT --output FILE")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "replay", "RUN_ID --name BRANCH")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "gc", "--dry-run|--collect [--expire BASE]")
-    spec = cli.with_after_help(move spec, "Set SANGUIS_HOME to a private absolute directory. Use --json before -- for JSON v1. The kvm backend is experimental.")
-    let versioned = cli.with_version(move spec, "sanguis 0.1.0")
+    spec = cli.with_after_help(move spec, "Set SANGULUM_HOME to a private absolute directory. Use --json before -- for JSON v1. The kvm backend is experimental.")
+    let versioned = cli.with_version(move spec, "sangulum 0.1.0")
     if !std.os.args().is_empty() {
         let _ = cli.match_env_bytes(versioned.clone()) catch {
             usage => return cli.report(usage),
@@ -218,7 +218,7 @@ priv fn reject(op: str, json: bool, error: Problem) -> u8 needs { std.sys.Stdio 
         let text = std.json.encode(Failure { operation: op.clone(), error: error.clone() })
         std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => return 1 }
     } else {
-        std.sys.Stdio.eprintln("sanguis: ${error.message}")
+        std.sys.Stdio.eprintln("sangulum: ${error.message}")
     }
     if error.code == "usage" { 2 } else { 1 }
 }

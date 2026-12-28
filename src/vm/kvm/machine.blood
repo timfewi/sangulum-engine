@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 priv const KVM_COM1: u16 = 0x3f8
 priv const TINY_PAGE: u64 = 4096

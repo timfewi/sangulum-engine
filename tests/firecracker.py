@@ -29,7 +29,7 @@ for expected in "$@"; do
     test "$(cat /tmp/ram)" = "$previous"
     test "$(cat disk)" = "$previous"
     next=$((previous + 1))
-    echo "sequence=$SANGUIS_SEQUENCE"
+    echo "sequence=$SANGULUM_SEQUENCE"
     sh fixtures/tiny/build.sh "$next"
     echo "$next" >/tmp/ram
     echo "$next" >disk
@@ -46,7 +46,7 @@ def digest(path):
 class VmConformance:
     def setUp(self):
         super().setUp()
-        self.bundle = Path(os.environ["SANGUIS_VM_DIR"])
+        self.bundle = Path(os.environ["SANGULUM_VM_DIR"])
         self.state = self.home / "v1"
         self.vm = ["--backend", self.backend]
         info = self.call("capabilities", *self.vm)
@@ -78,7 +78,7 @@ class VmConformance:
         vm = report["vm"]
         self.assertEqual(report["backend"], self.backend)
         self.assertEqual(report["workspace_path"], "/data/workspace")
-        self.assertEqual(report["env"]["SANGUIS_INSTANCE_ID"], report["id"])
+        self.assertEqual(report["env"]["SANGULUM_INSTANCE_ID"], report["id"])
         self.assertTrue(vm["stopped"])
         self.assertEqual(vm["format"], self.format)
         if self.backend == "kvm":
@@ -128,7 +128,7 @@ class VmConformance:
         setup = """
         test "$(ls /sys/class/net)" = lo
         test "$(pwd)" = /data/workspace
-        test "$(hostname)" = "$SANGUIS_INSTANCE_ID"
+        test "$(hostname)" = "$SANGULUM_INSTANCE_ID"
         test -f fixtures/hello/package.blood
         echo ram >/tmp/token
         echo disk >token
@@ -161,8 +161,8 @@ class VmConformance:
         cat /proc/cmdline
         cat /proc/sys/kernel/random/boot_id
         cat /tmp/token token
-        test "$(hostname)" = "$SANGUIS_INSTANCE_ID"
-        echo "$SANGUIS_INSTANCE_ID $SANGUIS_SEQUENCE"
+        test "$(hostname)" = "$SANGULUM_INSTANCE_ID"
+        echo "$SANGULUM_INSTANCE_ID $SANGULUM_SEQUENCE"
         echo "ram-$1" >/tmp/token
         echo "disk-$1" >token
         sleep 1
@@ -265,14 +265,14 @@ class VmConformance:
                          ["error"]["code"], "unsupported")
         unavailable = self.root / "broken"
         shutil.copytree(self.bundle, unavailable)
-        self.env["SANGUIS_VM_DIR"] = str(unavailable)
+        self.env["SANGULUM_VM_DIR"] = str(unavailable)
         initrd = unavailable / "initrd"
         initrd.chmod(0o600)
         initrd.write_bytes(b"invalid")
         self.assertFalse(self.call("capabilities", *self.vm)["available"])
         self.assertEqual(self.call("exec", "guest", "--", "touch", sentinel, code=1)["error"]["code"],
                          "invalid_image")
-        self.env["SANGUIS_VM_DIR"] = str(self.bundle)
+        self.env["SANGULUM_VM_DIR"] = str(self.bundle)
         self.call("exec", "guest", "--", "touch", sentinel, code=1)
         self.assertFalse(sentinel.exists())
         manifest = self.state / "names/guest"
@@ -1049,7 +1049,7 @@ class Kvm(VmConformance, ClientCase):
         for name in ("kernel", "initrd", "mkfs"):
             shutil.copyfile(self.bundle / name, private / name)
             (private / name).chmod(0o500 if name == "mkfs" else 0o400)
-        self.env["SANGUIS_VM_DIR"] = str(private)
+        self.env["SANGULUM_VM_DIR"] = str(private)
         self.assertTrue(self.call("capabilities", *self.vm)["available"])
         self.assertFalse(self.call("capabilities", "--backend", "firecracker")["available"])
         self.assertFalse(self.home.exists())

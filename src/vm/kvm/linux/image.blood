@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 priv const LINUX_FORMAT: str = "kvm-x86_64-linux-full-v1"
 priv const LINUX_STATE_MAX: u64 = 524288

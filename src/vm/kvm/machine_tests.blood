@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 test "a missing KVM device fails closed without creating a device" {
     provide { std.sys.MemFs } {

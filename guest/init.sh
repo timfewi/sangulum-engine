@@ -7,7 +7,7 @@ busybox mount -t sysfs sysfs /sys
 exec </dev/ttyS0 >/dev/ttyS0 2>&1
 busybox stty raw -echo
 busybox --install -s /bin
-export HOME=/tmp TMPDIR=/data/tmp SANGUIS_OUTPUT_DIR=/data/output
+export HOME=/tmp TMPDIR=/data/tmp SANGULUM_OUTPUT_DIR=/data/output
 export BLOOD_DB=/data/db BLOOD_CACHE_DIR=/data/cache BLOOD_PKG_CACHE=/data/packages XDG_CACHE_HOME=/data/xdg
 sequence=0
 
@@ -41,11 +41,11 @@ while IFS= read -r line; do
   set -- $payload
   [ "$1" = SG1 ] || exit 1
   nonce=$2
-  export SANGUIS_INSTANCE_ID=$3
+  export SANGULUM_INSTANCE_ID=$3
   shift 3
   sequence=$((sequence + 1))
-  export SANGUIS_SEQUENCE=$sequence
-  hostname "$SANGUIS_INSTANCE_ID"
+  export SANGULUM_SEQUENCE=$sequence
+  hostname "$SANGULUM_INSTANCE_ID"
   mount -t ext4 /dev/vda /data
   [ -d /data/workspace ] && [ ! -L /data/workspace ] || reject workspace
   code=0
@@ -57,7 +57,7 @@ while IFS= read -r line; do
   sync
   umount /data || reject busy
   [ "$(wc -c </tmp/.out)" -le 8192 ] && [ "$(wc -c </tmp/.err)" -le 8192 ] || reject output
-  reply="SG1 $nonce $SANGUIS_INSTANCE_ID $sequence $code x$(base64 -w 0 </tmp/.out) x$(base64 -w 0 </tmp/.err)"
+  reply="SG1 $nonce $SANGULUM_INSTANCE_ID $sequence $code x$(base64 -w 0 </tmp/.out) x$(base64 -w 0 </tmp/.err)"
   rm /tmp/.out /tmp/.err
   checksum=$(printf '%s' "$reply" | sha256sum)
   printf '%s %s\n' "$reply" "${checksum%% *}"

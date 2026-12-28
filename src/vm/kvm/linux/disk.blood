@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 @derive(std.Json)
 priv struct DiskBoot {
@@ -43,7 +43,7 @@ priv fn tiny_source() -> str {
     source
 }
 
-priv fn marker(value: u64) -> str { "sanguis-disk-value=$value\n" }
+priv fn marker(value: u64) -> str { "sangulum-disk-value=$value\n" }
 
 priv fn tar_octal(mut archive: Vec<u8>, start: u64, digits: u64, value: u64) {
     let number = value
@@ -67,7 +67,7 @@ priv fn fixture_entry(mut archive: Vec<u8>, pos: u64, name: str, kind: u8, data:
 }
 
 priv fn private_file() -> std.os.Fd needs { Kvm } fails { Problem } {
-    let raw = Kvm.memfd(c"sanguis-disk", 1) catch {
+    let raw = Kvm.memfd(c"sangulum-disk", 1) catch {
         error => fail problem("kvm_unavailable", "memfd_create: ${error.name()}"),
     }
     std.os.from_raw(raw)
@@ -146,7 +146,7 @@ priv fn witness_serial(value: u64, reboot: bool) -> BootSerial needs { std.sys.R
     let commands: Vec<SerialCommand> = []
     if !reboot {
         let compile = "test ! -e tiny\ncat /proc/cmdline value\nsha256sum tiny.c\ntcc -nostdlib -static -DVALUE=$value tiny.c -o tiny\n"
-        compile.push("printf 'sanguis-disk-value=$value\\n' | dd of=value conv=notrunc 2>/dev/null")
+        compile.push("printf 'sangulum-disk-value=$value\\n' | dd of=value conv=notrunc 2>/dev/null")
         let expected = "${linux_arguments(true)}\n${marker(41)}${fingerprint(tiny_source())}  tiny.c\n"
         commands.push(disk_command(id, compile, expected)?)
     }

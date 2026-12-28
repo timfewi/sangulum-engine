@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 @derive(std.Json)
 priv struct Entry {

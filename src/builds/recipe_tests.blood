@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 test "reusable package versions have exactly three canonical decimal components" {
     let manifest = "Package { name: \"hello\" toolchain: \"0.0.25\" src: \"src\" entry: \"hello.main\" caps: [.Stdio] }"

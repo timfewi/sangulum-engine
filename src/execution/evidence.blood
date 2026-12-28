@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 priv fn hash_file(path: str, info: std.sys.Stat, mut hash: std.crypto.Sha256, mut buffer: std.bytes.Bytes)
     needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
@@ -38,7 +38,7 @@ priv fn file_digest(path: str) -> str needs { std.sys.Fs } fails { Problem, std.
 priv fn tree_digest(root: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     require_dir(root)?
     let hash = std.crypto.Sha256.new()
-    hash.update("sanguis-tree-v1\0")
+    hash.update("sangulum-tree-v1\0")
     let buffer = std.bytes.Bytes.with_capacity(65536)
     let pending: Vec<str> = [""]
     while !pending.is_empty() {

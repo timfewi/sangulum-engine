@@ -37,16 +37,16 @@ absolute destination outside the checkout and separate from engine state.
 
 ```sh
 work=$(mktemp -d)
-export SANGUIS_HOME="$work/state" SANGUIS_VM_DIR="$work/boot"
+export SANGULUM_HOME="$work/state" SANGULUM_VM_DIR="$work/boot"
 pin() { nix eval --offline --inputs-from . --raw "nixpkgs#$1.outPath"; }
 BUSYBOX=$(pin pkgsStatic.busybox)/bin/busybox
 TCC=$(pin pkgsStatic.tinycc.out)/bin/tcc
 MKFS=$(pin e2fsprogs.bin)/bin/mkfs.ext4
 SETPRIV=$(pin util-linux.bin)/bin/setpriv
-python3 guest/setup.py --out "$SANGUIS_VM_DIR" --firecracker "$FC" \
+python3 guest/setup.py --out "$SANGULUM_VM_DIR" --firecracker "$FC" \
   --kernel "$KERNEL" --busybox "$BUSYBOX" --tcc "$TCC" \
   --mkfs "$MKFS" --setpriv "$SETPRIV"
-sanguis capabilities --backend firecracker --json
+sangulum capabilities --backend firecracker --json
 just test-firecracker
 ```
 
@@ -65,16 +65,16 @@ for a real boot and restore test.
 
 ```sh
 build_script=$(cat fixtures/tiny/build.sh)
-sanguis prepare --backend firecracker --source . --rev HEAD --name boot --json \
+sangulum prepare --backend firecracker --source . --rev HEAD --name boot --json \
   -- sh -ec "$build_script" build 41
-sanguis fork boot --name trial --json
-sanguis exec trial --backend firecracker --json -- sh -ec "$build_script" build 42
-sanguis checkpoint trial --name saved --json
-sanguis inspect saved --json
-sanguis drop trial --json
+sangulum fork boot --name trial --json
+sangulum exec trial --backend firecracker --json -- sh -ec "$build_script" build 42
+sangulum checkpoint trial --name saved --json
+sangulum inspect saved --json
+sangulum drop trial --json
 ```
 
-Use the same literal argv on a directory branch with `PATH="$SANGUIS_VM_DIR:$PATH"`
+Use the same literal argv on a directory branch with `PATH="$SANGULUM_VM_DIR:$PATH"`
 on the CLI invocation. The [fixture](../fixtures/tiny/build.sh) generates
 freestanding C, compiles a static x86-64 `_start` and checks its exit value.
 Check exit 0 and `result=42` in the host `run.stdout_path`. For a cold
@@ -87,7 +87,7 @@ the backend. VM `workspace_path` and `env` paths are **guest-only**.
 Each successful preparation and each completed VM command leaves a stopped,
 quiescent full checkpoint (device and CPU state, RAM and private ext4 disk).
 `fork` and `checkpoint` copy that checkpoint offline. The next `exec`
-resumes it, sets the guest hostname and `SANGUIS_INSTANCE_ID` to the new
+resumes it, sets the guest hostname and `SANGULUM_INSTANCE_ID` to the new
 object ID, then runs the requested literal argv with null stdin. Use unique
 names. `--copy full` forces a full fork; `copy_mode` reports the actual copy.
 `copy_mode` on `exec` describes the new private working disk, independently
@@ -125,10 +125,10 @@ Pass only the expected values, never arbitrary or model-generated commands.
 
 ```sh
 backend=firecracker
-sanguis prepare --backend "$backend" --source . --rev HEAD --name seed --json \
+sangulum prepare --backend "$backend" --source . --rev HEAD --name seed --json \
   -- sh -ec 'sh fixtures/tiny/build.sh 41; echo 41 >/tmp/ram; echo 41 >disk'
-sanguis fork seed --name edits --json
-sanguis exec edits --backend "$backend" --json -- sh -ec '
+sangulum fork seed --name edits --json
+sangulum exec edits --backend "$backend" --json -- sh -ec '
   for expected in "$@"; do
     previous=0
     ./tiny || previous=$?
@@ -198,7 +198,7 @@ the branch after a lost response before [retrying](#recovery).
 - `vm` contains `format: "fc-1.19.0-v13-full-x86_64"`, `generation` (UUID),
   `stopped: true`, `memory_mib`, `sequence`, `kernel_sha256`, `initrd_sha256`,
   `state_sha256`, `ram_sha256` and `disk_sha256`. The sequence starts at 1
-  even without setup. `SANGUIS_SEQUENCE` advances inside the resumed worker.
+  even without setup. `SANGULUM_SEQUENCE` advances inside the resumed worker.
   Process resume covers that worker and guest OS, not arbitrary services.
   IDs and hostnames change per branch; kernel boot ID, disk UUID, entropy
   state and other RAM contents can be duplicated. Do not fork secrets.
@@ -223,16 +223,16 @@ loses the response. Check `vm.sequence`, `vm.generation` and the last run
 before deciding whether to repeat a command. Nonzero guest exits commit.
 
 For either Firecracker or direct KVM, let controllers exit and stop other
-clients. Keep the same `SANGUIS_HOME` and limits. For a branch named `trial`:
+clients. Keep the same `SANGULUM_HOME` and limits. For a branch named `trial`:
 
 ```sh
-sanguis inspect trial --json
-sanguis limits --json
-sanguis gc --dry-run --json
+sangulum inspect trial --json
+sangulum limits --json
+sangulum gc --dry-run --json
 # Review all candidate IDs before collecting project-wide garbage.
-sanguis gc --collect --json
-sanguis limits --json
-sanguis inspect trial --json
+sangulum gc --collect --json
+sangulum limits --json
+sangulum inspect trial --json
 ```
 
 Both GC modes require an idle catalog and can return `busy` while writers
@@ -267,4 +267,4 @@ hashes or redirect disk paths. Retire branches with `drop`; use
 `gc --dry-run --expire BASE`, then `gc --collect --expire BASE` for an
 unreferenced base, starting with the newest descendants. If metadata is
 unreadable, preserve the old state separately and start with a fresh
-`SANGUIS_HOME`.
+`SANGULUM_HOME`.

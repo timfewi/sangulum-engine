@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 test "guest replies bind the request, instance, sequence and output" {
     let payload = "SG1 request instance 7 11 xYQo= xAA=="

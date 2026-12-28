@@ -1,9 +1,9 @@
-# Sanguis CLI v1
+# Sangulum CLI v1
 
 Local Linux directories by default, trusted workloads only. The opt-in
 VM backends are [Firecracker](firecracker.md) and
 [experimental direct KVM](#experimental-kvm-backend).
-Set `SANGUIS_HOME` to an absolute, canonical, dedicated private directory
+Set `SANGULUM_HOME` to an absolute, canonical, dedicated private directory
 outside the source checkout.
 Use the same root for all clients. Use a fresh name for each preparation.
 Run inside `devenv shell` or supply Git, GNU tar, GNU coreutils (`cp`,
@@ -12,13 +12,13 @@ needs Linux `/proc` and a filesystem with advisory
 locking and atomic renames. Source paths and arguments must be UTF-8.
 
 ```sh
-sanguis prepare --source . --rev HEAD --name dev --json -- blood build --dev
-sanguis fork dev --name trial-a --json
-sanguis fork dev --name trial-b --json
-sanguis exec trial-a --json -- env BLOOD_JOBS=2 blood build --dev
-sanguis exec trial-b --json -- env BLOOD_JOBS=4 blood build --dev
-sanguis inspect trial-a --json
-sanguis drop trial-b --json
+sangulum prepare --source . --rev HEAD --name dev --json -- blood build --dev
+sangulum fork dev --name trial-a --json
+sangulum fork dev --name trial-b --json
+sangulum exec trial-a --json -- env BLOOD_JOBS=2 blood build --dev
+sangulum exec trial-b --json -- env BLOOD_JOBS=4 blood build --dev
+sangulum inspect trial-a --json
+sangulum drop trial-b --json
 ```
 
 `--json` may also precede the operation. Only tokens **before** the first
@@ -65,15 +65,15 @@ and opaque IDs for comparisons. Unknown options and invalid names fail.
 
 ## Project admission
 
-One private `SANGUIS_HOME/v1` is one project. Limits are **off by default**.
+One private `SANGULUM_HOME/v1` is one project. Limits are **off by default**.
 Use the same admission-aware binary for every client. Budgets do not span
 different roots. Example configuration for two single-CPU slots:
 
 ```sh
-sanguis limits --json
-sanguis limits --set --workers 2 --cpu 2 --memory-mib 1024 --disk-mib 2048 \
+sangulum limits --json
+sangulum limits --set --workers 2 --cpu 2 --memory-mib 1024 --disk-mib 2048 \
   --job-memory-mib 384 --job-disk-mib 256 --json
-sanguis limits --clear --json
+sangulum limits --clear --json
 ```
 
 `--set` replaces the whole policy. All six values are required; optional
@@ -240,7 +240,7 @@ the branch. Interrupted setup and replay leave no published name; recovery
 skips the pending object until its writers stop.
 
 The runner sets `BLOOD_DB`, `BLOOD_CACHE_DIR`, `BLOOD_PKG_CACHE`,
-`XDG_CACHE_HOME`, `TMPDIR` and `SANGUIS_OUTPUT_DIR` under the object's data
+`XDG_CACHE_HOME`, `TMPDIR` and `SANGULUM_OUTPUT_DIR` under the object's data
 directory. These roots are copied with the workspace, unlike the run logs.
 `PWD` is the workspace. Inherited `GIT_*`, `TAR_OPTIONS`, `TEMP` and `TMP`
 are removed. Use `env KEY=value ...` after `--` for explicit overrides.
@@ -257,7 +257,7 @@ stay alive and wait for them. Detached writers, processes escaping the group
 and tools that discard the last lock descriptor while still writing are
 unsupported. A stuck holder can keep the name and GC busy indefinitely.
 Do not pass secrets in argv. Use relative build outputs or
-`SANGUIS_OUTPUT_DIR`. Copied caches can be path-sensitive; check actual tool
+`SANGULUM_OUTPUT_DIR`. Copied caches can be path-sensitive; check actual tool
 behavior rather than assuming a warm hit.
 
 ## Experimental KVM backend
@@ -272,16 +272,16 @@ on the local state filesystem for branch execution. The device and bundle
 probe does not test that filesystem.
 
 ```sh
-sanguis capabilities --backend kvm --json
-sanguis prepare --backend kvm --source . --rev HEAD --name boot --json \
+sangulum capabilities --backend kvm --json
+sangulum prepare --backend kvm --source . --rev HEAD --name boot --json \
   -- sh -ec 'echo inherited >/tmp/token'
-sanguis fork boot --name a --json
-sanguis exec a --backend kvm --json -- cat /tmp/token
-sanguis checkpoint a --name saved --json
-sanguis inspect saved --json
-sanguis drop a --json
-sanguis gc --collect --expire saved --json
-sanguis gc --collect --expire boot --json
+sangulum fork boot --name a --json
+sangulum exec a --backend kvm --json -- cat /tmp/token
+sangulum checkpoint a --name saved --json
+sangulum inspect saved --json
+sangulum drop a --json
+sangulum gc --collect --expire saved --json
+sangulum gc --collect --expire boot --json
 ```
 
 The capability response adds `experimental: true` and
@@ -302,7 +302,7 @@ with Firecracker. `prepare` cold boots and completes sequence 1, even
 without setup. Offline `fork` and `checkpoint` retain the guest boot ID,
 RAM, disk and sequence, assigning fresh object and generation UUIDs.
 `exec` resumes the stopped SG1 worker with the branch ID as hostname and
-`SANGUIS_INSTANCE_ID`; `SANGUIS_SEQUENCE` advances once per completed
+`SANGULUM_INSTANCE_ID`; `SANGULUM_SEQUENCE` advances once per completed
 command in that lineage. Guest entropy is duplicated; do not fork secrets.
 
 The [full image contract](#full-image-contract) applies. `inspect`, `fork`,
@@ -342,7 +342,7 @@ nonzero, a completed exchange commits its partial writes on a branch.
 
 ## Experimental direct KVM self-test
 
-`sanguis kvm-selftest --json` runs a fixed real-mode guest directly on
+`sangulum kvm-selftest --json` runs a fixed real-mode guest directly on
 Linux x86-64. It accepts no commands, images, checkpoint files or backend
 options. It needs no state home, external monitor or boot bundle. Build
 with x86 KVM headers and run with read/write access to `/dev/kvm`, API 12,
@@ -389,11 +389,11 @@ or disk. It does not support Linux boot, migration or workload isolation.
 
 ## Experimental direct Linux boot
 
-Run `sanguis kvm-boot --json` with `SANGUIS_VM_DIR` set to the canonical
+Run `sangulum kvm-boot --json` with `SANGULUM_VM_DIR` set to the canonical
 absolute path of a private [boot bundle](firecracker.md#local-setup).
 The monitor reads only `kernel` and `initrd`, checks the length and SHA-256
 of the bytes it loads and accepts only the pinned Linux 5.10.271-no-acpi
-ELF and initramfs. No `SANGUIS_HOME`, external VMM or disk image is needed.
+ELF and initramfs. No `SANGULUM_HOME`, external VMM or disk image is needed.
 The [self-test prerequisites](#experimental-direct-kvm-self-test) apply,
 plus `/proc`, an in-kernel interrupt controller, PIT2 and extended CPUID.
 `just test-kvm-boot` runs the real launch, invalid-image and interruption
@@ -444,8 +444,8 @@ image overrides are usage errors (exit 2).
 
 ## Experimental direct disk witness
 
-`sanguis kvm-disk --json` uses the [direct Linux boot](#experimental-direct-linux-boot)
-prerequisites and the pinned `mkfs` executable in `SANGUIS_VM_DIR`. It needs
+`sangulum kvm-disk --json` uses the [direct Linux boot](#experimental-direct-linux-boot)
+prerequisites and the pinned `mkfs` executable in `SANGULUM_VM_DIR`. It needs
 Linux `memfd_create` and permission to execute the verified formatter and
 access anonymous files through `/proc/PID/fd`. It takes no operands, disk
 paths, images or user commands. It uses no state home, external VMM or
@@ -518,10 +518,10 @@ or `kvm_io` (exit 1). The client never retries through another backend.
 
 ## Experimental direct Linux restore
 
-`sanguis kvm-restore --json` uses the [disk witness](#experimental-direct-disk-witness)
+`sangulum kvm-restore --json` uses the [disk witness](#experimental-direct-disk-witness)
 bundle, host prerequisites, boot arguments and single-vCPU configuration.
 It accepts no operands, commands, snapshot paths or image overrides.
-It runs locally without `SANGUIS_HOME`. This diagnostic does not register
+It runs locally without `SANGULUM_HOME`. This diagnostic does not register
 a backend. Run `just test-kvm-restore` on a KVM host with permission to
 inspect the worker's `/proc` descriptors.
 
@@ -602,17 +602,17 @@ The disk witness errors also apply. Invalid arguments return exit 2.
 ## Checkpoints and replay (additive v1 operations)
 
 ```sh
-sanguis checkpoint trial-a --name tuned --json
-sanguis fork tuned --name another --json
-sanguis list --json
-sanguis diff dev another --json
-sanguis export dev another --output change.patch --json
-sanguis replay RUN_ID --name investigation --json
-sanguis gc --dry-run --json
-sanguis gc --collect --json
+sangulum checkpoint trial-a --name tuned --json
+sangulum fork tuned --name another --json
+sangulum list --json
+sangulum diff dev another --json
+sangulum export dev another --output change.patch --json
+sangulum replay RUN_ID --name investigation --json
+sangulum gc --dry-run --json
+sangulum gc --collect --json
 ```
 
-These commands use the same `SANGUIS_HOME`, `--json`, numeric schema version
+These commands use the same `SANGULUM_HOME`, `--json`, numeric schema version
 and error envelope. All paths in file changes are workspace-relative.
 
 - `checkpoint BRANCH --name BASE` seals the branch's **current** workspace
@@ -682,7 +682,7 @@ is visible only through the command's outcome. Otherwise:
 
 Each completed `exec` and `replay` hashes two full post-command trees:
 `run.workspace_sha256` for the workspace and `run.output_sha256` for
-`SANGUIS_OUTPUT_DIR`. The lowercase SHA-256 digests cover relative paths,
+`SANGULUM_OUTPUT_DIR`. The lowercase SHA-256 digests cover relative paths,
 file types, POSIX modes, empty directories, exact binary file bytes and
 symlink target text without following links. Entry order, timestamps,
 ownership, inode numbers and extended attributes are excluded. The private
@@ -690,7 +690,7 @@ Blood database, package and compiler caches, XDG cache and temporary root
 are copied for replay but excluded from outcome hashing. Files written
 inside either compared tree count regardless of their purpose.
 
-The tree format starts with `sanguis-tree-v1` and a NUL byte. Visit the root
+The tree format starts with `sangulum-tree-v1` and a NUL byte. Visit the root
 (empty relative path) then descendants in depth-first order, sorting each
 directory by UTF-8 name bytes. Each record is
 `<path_length>:<path><mode>:<size>:<payload>`, where lengths are byte
@@ -724,11 +724,11 @@ before setup and follows the lineage; it is empty for pre-M2 archives.
 ## Optional shared builds
 
 ```sh
-sanguis prepare --source . --rev HEAD --name first --recipe blood-v1 --package fixtures/hello --reuse observe --json
-sanguis prepare --source . --rev HEAD --name second --recipe blood-v1 --package fixtures/hello --reuse coalesce --json
-sanguis prepare --source . --rev HEAD --name warm --recipe blood-v1 --package fixtures/hello --reuse artifact --json
-sanguis fork warm --name trial --json
-sanguis exec trial --reuse observe --json -- blood --version
+sangulum prepare --source . --rev HEAD --name first --recipe blood-v1 --package fixtures/hello --reuse observe --json
+sangulum prepare --source . --rev HEAD --name second --recipe blood-v1 --package fixtures/hello --reuse coalesce --json
+sangulum prepare --source . --rev HEAD --name warm --recipe blood-v1 --package fixtures/hello --reuse artifact --json
+sangulum fork warm --name trial --json
+sangulum exec trial --reuse observe --json -- blood --version
 ```
 
 For the tuner: ordinary `prepare`, `exec` and `replay` keep executing their
@@ -753,7 +753,7 @@ decision. `key` identifies the inputs; concurrent subscribers share `job_id`.
 `executed` identifies the subscriber charged with a real execution.
 `command_ns` is zero on hits and joins; their `run` is null and `runs`
 is empty. `artifact_sha256` and `artifact_bytes` describe
-the delivered `env.SANGUIS_OUTPUT_DIR/program`. Use the **fork's** output
+the delivered `env.SANGULUM_OUTPUT_DIR/program`. Use the **fork's** output
 directory when running it. `inspect` includes the base's original decision.
 `work.tests_run` is always false for the recipe: run tests separately.
 
@@ -786,7 +786,7 @@ The key is SHA-256 of a versioned, ordered JSON build description:
   `dependencies_sha256` (bundled std identity plus lock digest or absence).
   `toolchain_sha256` fingerprints resolved Blood, Clang, env and sh paths.
   Their immutable Nix store identities include the toolchain closure. The
-  selected directories must match `SANGUIS_BLOOD_V1_PATH` supplied by the
+  selected directories must match `SANGULUM_BLOOD_V1_PATH` supplied by the
   engine's pinned shell. Use that environment for clients too.
 - `environment_sha256` fingerprints the closed environment and private
   directory roles. `BLOOD_CC` and `PATH` select the tools above;
@@ -832,7 +832,7 @@ corrupt artifact disables `blood-v1` for the whole state root and clears
 cached artifacts. A successful fresh build can still be used. Investigate
 before starting with a new state root; previously delivered copies are separate.
 
-The cache is private to `SANGUIS_HOME`. `SANGUIS_CACHE_BYTES` sets the
+The cache is private to `SANGULUM_HOME`. `SANGULUM_CACHE_BYTES` sets the
 executable payload budget (default 64 MiB; use one value across clients).
 The limit applies during eligible `artifact` and `verify` operations.
 Oversized builds report `byte_limit`. `cache_bytes` and `evicted_bytes`

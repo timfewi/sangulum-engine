@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 test "modern MMIO negotiation gates queue activation and interrupt acknowledgement" {
     let dev = BlockDevice {}

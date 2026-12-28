@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 priv const FC_FORMAT: str = "fc-1.19.0-v13-full-x86_64"
 
@@ -61,7 +61,7 @@ priv fn configure_vm(mut report: Report) {
     report.capabilities = vm_caps()
     report.workspace_path = "/data/workspace"
     report.env = paths("/data")
-    let _ = report.env.insert("SANGUIS_INSTANCE_ID", report.id.clone())
+    let _ = report.env.insert("SANGULUM_INSTANCE_ID", report.id.clone())
     report.unmanaged_paths = []
 }
 
@@ -70,7 +70,7 @@ priv fn kernel_pin() -> str {
 }
 
 priv fn initrd_pin() -> str {
-    "ec62c2ec3fb3c8710c54d91ede42ce7f1cfeb684f79c962044f31beb0d49b586"
+    "ee26da476f671d55eda854e827eb4fbb48aef4976d1e6c2b620daf65a410bc6e"
 }
 
 priv fn checked_image(path: str, expected: str, executable: bool = false)
@@ -83,9 +83,9 @@ priv fn checked_image(path: str, expected: str, executable: bool = false)
 }
 
 priv fn boot_directory() -> str needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
-    let dir = std.sys.Env.var("SANGUIS_VM_DIR") ?? ""
+    let dir = std.sys.Env.var("SANGULUM_VM_DIR") ?? ""
     if !dir.starts_with("/") || dir == "/" || std.sys.Fs.resolve(dir)? != dir {
-        fail problem("vm_unavailable", "set SANGUIS_VM_DIR to a canonical local boot bundle")
+        fail problem("vm_unavailable", "set SANGULUM_VM_DIR to a canonical local boot bundle")
     }
     require_dir(dir)?
     if (std.sys.Fs.lstat(dir)?.mode & 63) != 0 {

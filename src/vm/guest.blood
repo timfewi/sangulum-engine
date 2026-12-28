@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 priv const GUEST_FRAME_LIMIT: u64 = 32768
 

@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 priv const CPUID_CAPACITY: u32 = 256
 priv const CPUID_BYTES: u64 = 8 + 256 * 40

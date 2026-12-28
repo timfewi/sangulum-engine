@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 @derive(std.Json)
 priv struct Artifact {
@@ -16,9 +16,9 @@ priv struct Stored {
 }
 
 priv fn budget() -> u64 needs { std.sys.Env } fails { Problem } {
-    let value = std.sys.Env.var("SANGUIS_CACHE_BYTES") ?? "67108864"
+    let value = std.sys.Env.var("SANGULUM_CACHE_BYTES") ?? "67108864"
     std.num.parse_u64(value) catch {
-        _ => fail problem("usage", "SANGUIS_CACHE_BYTES must be an unsigned byte count"),
+        _ => fail problem("usage", "SANGULUM_CACHE_BYTES must be an unsigned byte count"),
     }
 }
 

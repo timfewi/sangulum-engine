@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 priv fn git_diff(cwd: str, left: str, right: str, patch: bool) -> str
     needs { std.sys.Process, std.sys.Env } fails { Problem, std.sys.IoError } {
@@ -54,7 +54,7 @@ priv fn write_patch(home: str, left: Report, right: Report, output: str) -> str
     let path = std.sys.Fs.resolve(output)?
     let root = std.path.parent(home) ?? "/"
     if path == root || path.starts_with("$root/") {
-        fail problem("unsafe_path", "export outside SANGUIS_HOME")
+        fail problem("unsafe_path", "export outside SANGULUM_HOME")
     }
     if std.sys.Fs.exists(output)? {
         fail problem("exists", "refusing to overwrite $path")

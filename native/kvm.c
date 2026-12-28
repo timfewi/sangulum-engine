@@ -5,7 +5,7 @@
 #include <linux/kvm.h>
 #endif
 
-struct sanguis_exit {
+struct sangulum_exit {
     uint64_t offset;
     uint32_t reason, count, value;
     uint16_t port;
@@ -33,27 +33,27 @@ _Static_assert(offsetof(struct kvm_sregs, gdt) == 192 && offsetof(struct kvm_sre
 _Static_assert(sizeof(struct kvm_cpuid2) == 8 && sizeof(struct kvm_cpuid_entry2) == 40,
                "x86 CPUID layout");
 
-int sanguis_kvm_supported(void) { return 1; }
-#define SANGUIS_KVM_HOST 1
-int sanguis_kvm_api(int fd) { return ioctl(fd, KVM_GET_API_VERSION, 0); }
-int sanguis_kvm_cap(int fd, int cap) { return ioctl(fd, KVM_CHECK_EXTENSION, cap); }
-int sanguis_kvm_size(int fd) { return ioctl(fd, KVM_GET_VCPU_MMAP_SIZE, 0); }
-int sanguis_kvm_vm(int fd) { return ioctl(fd, KVM_CREATE_VM, 0); }
-int sanguis_kvm_tss(int vm, uint64_t addr) { return ioctl(vm, KVM_SET_TSS_ADDR, addr); }
-int sanguis_kvm_cpu(int vm) { return ioctl(vm, KVM_CREATE_VCPU, 0); }
-int sanguis_kvm_irqchip(int vm) { return ioctl(vm, KVM_CREATE_IRQCHIP, 0); }
+int sangulum_kvm_supported(void) { return 1; }
+#define SANGULUM_KVM_HOST 1
+int sangulum_kvm_api(int fd) { return ioctl(fd, KVM_GET_API_VERSION, 0); }
+int sangulum_kvm_cap(int fd, int cap) { return ioctl(fd, KVM_CHECK_EXTENSION, cap); }
+int sangulum_kvm_size(int fd) { return ioctl(fd, KVM_GET_VCPU_MMAP_SIZE, 0); }
+int sangulum_kvm_vm(int fd) { return ioctl(fd, KVM_CREATE_VM, 0); }
+int sangulum_kvm_tss(int vm, uint64_t addr) { return ioctl(vm, KVM_SET_TSS_ADDR, addr); }
+int sangulum_kvm_cpu(int vm) { return ioctl(vm, KVM_CREATE_VCPU, 0); }
+int sangulum_kvm_irqchip(int vm) { return ioctl(vm, KVM_CREATE_IRQCHIP, 0); }
 
-int sanguis_kvm_pit(int vm) {
+int sangulum_kvm_pit(int vm) {
     struct kvm_pit_config config = {0};
     return ioctl(vm, KVM_CREATE_PIT2, &config);
 }
 
-int sanguis_kvm_irq(int vm, uint32_t line, uint32_t level) {
+int sangulum_kvm_irq(int vm, uint32_t line, uint32_t level) {
     struct kvm_irq_level irq = {.irq = line, .level = level};
     return ioctl(vm, KVM_IRQ_LINE, &irq);
 }
 
-int sanguis_kvm_cpuid(int fd, uint8_t *bytes, size_t len, int set) {
+int sangulum_kvm_cpuid(int fd, uint8_t *bytes, size_t len, int set) {
     uint32_t count;
     if (len < sizeof(struct kvm_cpuid2)) { errno = EINVAL; return -1; }
     memcpy(&count, bytes, sizeof(count));
@@ -72,22 +72,22 @@ int sanguis_kvm_cpuid(int fd, uint8_t *bytes, size_t len, int set) {
     return ioctl(fd, set ? KVM_SET_CPUID2 : KVM_GET_SUPPORTED_CPUID, bytes);
 }
 
-int sanguis_kvm_lapic(int cpu, uint8_t *bytes, size_t len, int set) {
+int sangulum_kvm_lapic(int cpu, uint8_t *bytes, size_t len, int set) {
     if (len != sizeof(struct kvm_lapic_state)) { errno = EINVAL; return -1; }
     return ioctl(cpu, set ? KVM_SET_LAPIC : KVM_GET_LAPIC, bytes);
 }
 
-int64_t sanguis_kvm_map(int fd, size_t size) {
+int64_t sangulum_kvm_map(int fd, size_t size) {
     int flags = fd < 0 ? MAP_ANONYMOUS | MAP_PRIVATE : MAP_SHARED;
     void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, flags, fd, 0);
     return p == MAP_FAILED ? -1 : (intptr_t)p;
 }
 
-int sanguis_kvm_unmap(int64_t ptr, size_t size) {
+int sangulum_kvm_unmap(int64_t ptr, size_t size) {
     return munmap((void *)(intptr_t)ptr, size);
 }
 
-int sanguis_kvm_load(int64_t ptr, size_t size, size_t at, const uint8_t *data, size_t len,
+int sangulum_kvm_load(int64_t ptr, size_t size, size_t at, const uint8_t *data, size_t len,
                      size_t offset, size_t copied, size_t total) {
     if (at > size || total > size - at || offset > len || copied > len - offset || copied > total) {
         errno = EINVAL;
@@ -99,20 +99,20 @@ int sanguis_kvm_load(int64_t ptr, size_t size, size_t at, const uint8_t *data, s
     return 0;
 }
 
-int sanguis_kvm_slot(int vm, int64_t ptr, size_t size) {
+int sangulum_kvm_slot(int vm, int64_t ptr, size_t size) {
     struct kvm_userspace_memory_region slot = {
         .slot = 0, .guest_phys_addr = 0, .memory_size = size, .userspace_addr = ptr
     };
     return ioctl(vm, KVM_SET_USER_MEMORY_REGION, &slot);
 }
 
-int sanguis_kvm_read(int64_t ptr, size_t size, size_t at, uint8_t *bytes, size_t len) {
+int sangulum_kvm_read(int64_t ptr, size_t size, size_t at, uint8_t *bytes, size_t len) {
     if (at > size || len > size - at) { errno = EINVAL; return -1; }
     memcpy(bytes, (uint8_t *)(intptr_t)ptr + at, len);
     return 0;
 }
 
-int sanguis_kvm_page(int64_t ptr, uint8_t *bytes, size_t len, int upload) {
+int sangulum_kvm_page(int64_t ptr, uint8_t *bytes, size_t len, int upload) {
     if (len != 4096) { errno = EINVAL; return -1; }
     void *ram = (void *)(intptr_t)ptr;
     if (upload) memcpy(ram, bytes, len);
@@ -120,11 +120,11 @@ int sanguis_kvm_page(int64_t ptr, uint8_t *bytes, size_t len, int upload) {
     return 0;
 }
 
-int sanguis_kvm_regs(int cpu, struct kvm_regs *regs, int set) {
+int sangulum_kvm_regs(int cpu, struct kvm_regs *regs, int set) {
     return ioctl(cpu, set ? KVM_SET_REGS : KVM_GET_REGS, regs);
 }
 
-int sanguis_kvm_sregs(int cpu, uint8_t *bytes, size_t len, int set) {
+int sangulum_kvm_sregs(int cpu, uint8_t *bytes, size_t len, int set) {
     struct kvm_sregs regs = {0};
     if (len != sizeof(regs)) { errno = EINVAL; return -1; }
     if (set) memcpy(&regs, bytes, len);
@@ -133,14 +133,14 @@ int sanguis_kvm_sregs(int cpu, uint8_t *bytes, size_t len, int set) {
     return rc;
 }
 
-int sanguis_kvm_cs(uint8_t *bytes, size_t len, uint64_t base, uint16_t selector) {
+int sangulum_kvm_cs(uint8_t *bytes, size_t len, uint64_t base, uint16_t selector) {
     if (len != sizeof(struct kvm_sregs)) { errno = EINVAL; return -1; }
     memcpy(bytes + offsetof(struct kvm_sregs, cs.base), &base, sizeof(base));
     memcpy(bytes + offsetof(struct kvm_sregs, cs.selector), &selector, sizeof(selector));
     return 0;
 }
 
-int sanguis_kvm_run(int cpu, int64_t ptr, int immediate, struct sanguis_exit *out) {
+int sangulum_kvm_run(int cpu, int64_t ptr, int immediate, struct sangulum_exit *out) {
     struct kvm_run *run = (void *)(intptr_t)ptr;
     run->immediate_exit = immediate;
     int rc = ioctl(cpu, KVM_RUN, 0);
@@ -163,7 +163,7 @@ int sanguis_kvm_run(int cpu, int64_t ptr, int immediate, struct sanguis_exit *ou
     return rc;
 }
 
-int sanguis_kvm_mmio_reply(int64_t ptr, uint32_t value) {
+int sangulum_kvm_mmio_reply(int64_t ptr, uint32_t value) {
     struct kvm_run *run = (void *)(intptr_t)ptr;
     if (run->exit_reason != KVM_EXIT_MMIO || run->mmio.is_write ||
         run->mmio.len != sizeof(value)) { errno = EINVAL; return -1; }
@@ -171,7 +171,7 @@ int sanguis_kvm_mmio_reply(int64_t ptr, uint32_t value) {
     return 0;
 }
 
-int sanguis_kvm_byte(int64_t ptr, size_t len, uint64_t offset, int input) {
+int sangulum_kvm_byte(int64_t ptr, size_t len, uint64_t offset, int input) {
     if (offset < 4096 || offset >= 8192 || offset >= len || input < -1 || input > 255) {
         errno = EINVAL;
         return -1;
@@ -182,34 +182,34 @@ int sanguis_kvm_byte(int64_t ptr, size_t len, uint64_t offset, int input) {
 }
 
 #else
-int sanguis_kvm_supported(void) { return 0; }
-int sanguis_kvm_api(int fd) { return -1; }
-int sanguis_kvm_cap(int fd, int cap) { return -1; }
-int sanguis_kvm_size(int fd) { return -1; }
-int sanguis_kvm_vm(int fd) { return -1; }
-int sanguis_kvm_tss(int vm, uint64_t addr) { return -1; }
-int sanguis_kvm_cpu(int vm) { return -1; }
-int sanguis_kvm_irqchip(int vm) { return -1; }
-int sanguis_kvm_pit(int vm) { return -1; }
-int sanguis_kvm_irq(int vm, uint32_t line, uint32_t level) { return -1; }
-int sanguis_kvm_cpuid(int fd, uint8_t *bytes, size_t len, int set) { return -1; }
-int sanguis_kvm_lapic(int cpu, uint8_t *bytes, size_t len, int set) { return -1; }
-int64_t sanguis_kvm_map(int fd, size_t size) { return -1; }
-int sanguis_kvm_unmap(int64_t ptr, size_t size) { return -1; }
-int sanguis_kvm_load(int64_t ptr, size_t size, size_t at, const uint8_t *data, size_t len,
+int sangulum_kvm_supported(void) { return 0; }
+int sangulum_kvm_api(int fd) { return -1; }
+int sangulum_kvm_cap(int fd, int cap) { return -1; }
+int sangulum_kvm_size(int fd) { return -1; }
+int sangulum_kvm_vm(int fd) { return -1; }
+int sangulum_kvm_tss(int vm, uint64_t addr) { return -1; }
+int sangulum_kvm_cpu(int vm) { return -1; }
+int sangulum_kvm_irqchip(int vm) { return -1; }
+int sangulum_kvm_pit(int vm) { return -1; }
+int sangulum_kvm_irq(int vm, uint32_t line, uint32_t level) { return -1; }
+int sangulum_kvm_cpuid(int fd, uint8_t *bytes, size_t len, int set) { return -1; }
+int sangulum_kvm_lapic(int cpu, uint8_t *bytes, size_t len, int set) { return -1; }
+int64_t sangulum_kvm_map(int fd, size_t size) { return -1; }
+int sangulum_kvm_unmap(int64_t ptr, size_t size) { return -1; }
+int sangulum_kvm_load(int64_t ptr, size_t size, size_t at, const uint8_t *data, size_t len,
                      size_t offset, size_t copied, size_t total) { return -1; }
-int sanguis_kvm_slot(int vm, int64_t ptr, size_t size) { return -1; }
-int sanguis_kvm_read(int64_t ptr, size_t size, size_t at, uint8_t *bytes, size_t len) { return -1; }
-int sanguis_kvm_mmio_reply(int64_t ptr, uint32_t value) { return -1; }
-int sanguis_kvm_page(int64_t ptr, uint8_t *bytes, size_t len, int upload) { return -1; }
-int sanguis_kvm_regs(int cpu, void *regs, int set) { return -1; }
-int sanguis_kvm_sregs(int cpu, uint8_t *bytes, size_t len, int set) { return -1; }
-int sanguis_kvm_cs(uint8_t *bytes, size_t len, uint64_t base, uint16_t selector) { return -1; }
-int sanguis_kvm_run(int cpu, int64_t ptr, int immediate, struct sanguis_exit *out) { return -1; }
-int sanguis_kvm_byte(int64_t ptr, size_t len, uint64_t offset, int input) { return -1; }
+int sangulum_kvm_slot(int vm, int64_t ptr, size_t size) { return -1; }
+int sangulum_kvm_read(int64_t ptr, size_t size, size_t at, uint8_t *bytes, size_t len) { return -1; }
+int sangulum_kvm_mmio_reply(int64_t ptr, uint32_t value) { return -1; }
+int sangulum_kvm_page(int64_t ptr, uint8_t *bytes, size_t len, int upload) { return -1; }
+int sangulum_kvm_regs(int cpu, void *regs, int set) { return -1; }
+int sangulum_kvm_sregs(int cpu, uint8_t *bytes, size_t len, int set) { return -1; }
+int sangulum_kvm_cs(uint8_t *bytes, size_t len, uint64_t base, uint16_t selector) { return -1; }
+int sangulum_kvm_run(int cpu, int64_t ptr, int immediate, struct sangulum_exit *out) { return -1; }
+int sangulum_kvm_byte(int64_t ptr, size_t len, uint64_t offset, int input) { return -1; }
 #endif
 
-#if defined(SANGUIS_KVM_HOST) && defined(KVM_GET_XSAVE2) && defined(KVM_SET_XSAVE) && defined(KVM_CAP_XSAVE2) && \
+#if defined(SANGULUM_KVM_HOST) && defined(KVM_GET_XSAVE2) && defined(KVM_SET_XSAVE) && defined(KVM_CAP_XSAVE2) && \
     defined(KVM_GET_SREGS2) && defined(KVM_SET_SREGS2) && defined(KVM_GET_CPUID2) && \
     defined(KVM_GET_TSC_KHZ) && defined(KVM_GET_XCRS) && defined(KVM_SET_XCRS) && \
     defined(KVM_GET_VCPU_EVENTS) && defined(KVM_SET_VCPU_EVENTS) && defined(KVM_VCPUEVENT_VALID_SHADOW) && \
@@ -227,10 +227,10 @@ _Static_assert(offsetof(struct kvm_vcpu_events, flags) == 20 &&
                KVM_VCPUEVENT_VALID_NMI_PENDING == 1 && KVM_VCPUEVENT_VALID_SIPI_VECTOR == 2 &&
                KVM_VCPUEVENT_VALID_SHADOW == 4, "x86 event layout");
 
-int sanguis_kvm_state_supported(void) { return 1; }
-int sanguis_kvm_tsc_khz(int cpu) { return ioctl(cpu, KVM_GET_TSC_KHZ, 0); }
+int sangulum_kvm_state_supported(void) { return 1; }
+int sangulum_kvm_tsc_khz(int cpu) { return ioctl(cpu, KVM_GET_TSC_KHZ, 0); }
 
-int sanguis_kvm_indices(int fd, uint8_t *bytes, size_t len) {
+int sangulum_kvm_indices(int fd, uint8_t *bytes, size_t len) {
     uint32_t count;
     if (len < sizeof(count)) { errno = EINVAL; return -1; }
     memcpy(&count, bytes, sizeof(count));
@@ -238,7 +238,7 @@ int sanguis_kvm_indices(int fd, uint8_t *bytes, size_t len) {
     return ioctl(fd, KVM_GET_MSR_INDEX_LIST, bytes);
 }
 
-int sanguis_kvm_msrs(int cpu, uint8_t *bytes, size_t len, int set) {
+int sangulum_kvm_msrs(int cpu, uint8_t *bytes, size_t len, int set) {
     uint32_t count;
     if (len < sizeof(struct kvm_msrs)) { errno = EINVAL; return -1; }
     memcpy(&count, bytes, sizeof(count));
@@ -249,14 +249,14 @@ int sanguis_kvm_msrs(int cpu, uint8_t *bytes, size_t len, int set) {
     return ioctl(cpu, set ? KVM_SET_MSRS : KVM_GET_MSRS, bytes);
 }
 
-int sanguis_kvm_xsave(int vm, int cpu, uint8_t *bytes, size_t len, int set) {
+int sangulum_kvm_xsave(int vm, int cpu, uint8_t *bytes, size_t len, int set) {
     int size = ioctl(vm, KVM_CHECK_EXTENSION, KVM_CAP_XSAVE2);
     if (size < 0) return -1;
     if (len < sizeof(struct kvm_xsave) || len != (size_t)size) { errno = EINVAL; return -1; }
     return ioctl(cpu, set ? KVM_SET_XSAVE : KVM_GET_XSAVE2, bytes);
 }
 
-int sanguis_kvm_state(int fd, uint32_t part, uint8_t *bytes, size_t len, int set) {
+int sangulum_kvm_state(int fd, uint32_t part, uint8_t *bytes, size_t len, int set) {
 #define STATE(id, type, name) \
     case id: \
         if (len != sizeof(struct type)) break; \
@@ -276,10 +276,10 @@ int sanguis_kvm_state(int fd, uint32_t part, uint8_t *bytes, size_t len, int set
     return -1;
 }
 #else
-int sanguis_kvm_state_supported(void) { return 0; }
-int sanguis_kvm_tsc_khz(int cpu) { return -1; }
-int sanguis_kvm_indices(int fd, uint8_t *bytes, size_t len) { return -1; }
-int sanguis_kvm_msrs(int cpu, uint8_t *bytes, size_t len, int set) { return -1; }
-int sanguis_kvm_xsave(int vm, int cpu, uint8_t *bytes, size_t len, int set) { return -1; }
-int sanguis_kvm_state(int fd, uint32_t part, uint8_t *bytes, size_t len, int set) { return -1; }
+int sangulum_kvm_state_supported(void) { return 0; }
+int sangulum_kvm_tsc_khz(int cpu) { return -1; }
+int sangulum_kvm_indices(int fd, uint8_t *bytes, size_t len) { return -1; }
+int sangulum_kvm_msrs(int cpu, uint8_t *bytes, size_t len, int set) { return -1; }
+int sangulum_kvm_xsave(int vm, int cpu, uint8_t *bytes, size_t len, int set) { return -1; }
+int sangulum_kvm_state(int fd, uint32_t part, uint8_t *bytes, size_t len, int set) { return -1; }
 #endif

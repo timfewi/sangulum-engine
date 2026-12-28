@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 priv const MIB: u64 = 1048576
 priv const MAX_WORKERS: u64 = 256

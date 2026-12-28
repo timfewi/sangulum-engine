@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 priv const LINUX_MIB: u64 = 96
 priv const LINUX_RAM: u64 = LINUX_MIB * 1024 * 1024

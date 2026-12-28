@@ -19,13 +19,13 @@ class LinuxClient(unittest.TestCase):
     timeout = 15
 
     def setUp(self):
-        self.bundle = Path(os.environ["SANGUIS_VM_DIR"])
-        tmp = tempfile.TemporaryDirectory(prefix="sanguis-boot-")
+        self.bundle = Path(os.environ["SANGULUM_VM_DIR"])
+        tmp = tempfile.TemporaryDirectory(prefix="sangulum-boot-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
 
     def start(self, *args, bundle=None):
-        env = {} if bundle is None else {"SANGUIS_VM_DIR": str(bundle)}
+        env = {} if bundle is None else {"SANGULUM_VM_DIR": str(bundle)}
         proc = subprocess.Popen(
             [CLI, "--json", self.operation, *args], env=env, cwd=self.root,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,

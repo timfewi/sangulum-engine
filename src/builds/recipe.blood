@@ -1,4 +1,4 @@
-namespace sanguis
+namespace sangulum
 
 @derive(std.Json)
 priv struct Work {
@@ -255,7 +255,7 @@ priv fn build_spec(home: str, req: Request, report: Report) -> Build
         }
     }
     let path = std.text.join(dirs, ":")
-    if build.eligible && path != (std.sys.Env.var("SANGUIS_BLOOD_V1_PATH") ?? "") {
+    if build.eligible && path != (std.sys.Env.var("SANGULUM_BLOOD_V1_PATH") ?? "") {
         build.eligible = false
         build.bypass = "unverified_toolchain"
     }

@@ -1,4 +1,4 @@
-# Sanguis [ˈsaŋ.ɡʷɪs] Engine
+# Sangulum Engine
 
 Forkable local execution environments for coding agents. The project targets
 Linux and uses [Blood](https://github.com/anomalyco/blood).
@@ -9,28 +9,33 @@ and do not isolate processes or access to the host. On Linux x86-64,
 Firecracker and the experimental direct KVM backend restore full guest
 checkpoints. Use trusted workloads only.
 
+When upgrading from a pre-rename build, use a fresh `SANGULUM_HOME` and
+rebuild the guest bundle with this checkout's `guest/setup.py`. The guest
+environment and tree digest prefix have changed. Keep older state with
+the binary and boot bundle that created it.
+
 ## Local forks
 
-After `just build` in the development shell, set `SANGUIS_HOME` to a fresh
+After `just build` in the development shell, set `SANGULUM_HOME` to a fresh
 absolute path outside the source checkout. From a Git project:
 
 ```sh
-export SANGUIS_HOME="$(mktemp -d)"
-sanguis prepare --source . --rev HEAD --name dev --json
-sanguis fork dev --name trial --json
-sanguis exec trial --json -- pwd
-sanguis inspect trial --json
-sanguis checkpoint trial --name saved --json
-sanguis list --json
-sanguis drop trial --json
-sanguis gc --dry-run --json
+export SANGULUM_HOME="$(mktemp -d)"
+sangulum prepare --source . --rev HEAD --name dev --json
+sangulum fork dev --name trial --json
+sangulum exec trial --json -- pwd
+sangulum inspect trial --json
+sangulum checkpoint trial --name saved --json
+sangulum list --json
+sangulum drop trial --json
+sangulum gc --dry-run --json
 ```
 
 Edit the branch's `workspace_path` directly. Append `-- COMMAND ...` to
 `prepare` for a one-time setup. Git archive attributes apply, including
 `export-ignore` and `export-subst`; submodule contents are excluded.
-Use `sanguis replay RUN_ID --name fresh --json` to repeat an `exec` from
-its input. `sanguis diff dev saved --json` compares the two workspaces.
+Use `sangulum replay RUN_ID --name fresh --json` to repeat an `exec` from
+its input. `sangulum diff dev saved --json` compares the two workspaces.
 Only `export` writes a patch, and applying it is up to the caller.
 
 Each execution stores a copy of the workspace and private roots. Use
@@ -38,18 +43,18 @@ Each execution stores a copy of the workspace and private roots. Use
 bases require explicit expiry. See [CLI v1](docs/cli-v1.md) for replay
 comparisons, retention, private paths, logs and exit codes.
 
-`sanguis limits --json` reports project storage and optional local capacity
+`sangulum limits --json` reports project storage and optional local capacity
 limits. [Project admission](docs/cli-v1.md#project-admission) is off by default.
 Set budgets while idle to bound simultaneous clients sharing one state root.
 
-[Sanguis Build Tuner](https://github.com/timfewi/sanguis-build-tuner) uses
+[Sangulum Build Tuner](https://github.com/timfewi/sangulum-build-tuner) uses
 the public CLI to compare compiler settings on fresh workspace forks.
 
 ## Local VM forks
 
 Follow the [offline Firecracker setup](docs/firecracker.md) to assemble
-the pinned guest outside the checkout. With `SANGUIS_VM_DIR` set, check
-`sanguis capabilities --backend firecracker --json` and run
+the pinned guest outside the checkout. With `SANGULUM_VM_DIR` set, check
+`sangulum capabilities --backend firecracker --json` and run
 `just test-firecracker` after building. These tests require real KVM.
 Use `prepare --backend firecracker` to opt in and `exec BRANCH --backend
 firecracker -- COMMAND ...` to require guest execution. VM workspace paths
@@ -58,18 +63,18 @@ are inside the guest; read command results from the host log paths.
 For the [experimental direct monitor](docs/cli-v1.md#experimental-kvm-backend),
 use the same bundle or assemble just `kernel`, `initrd` and `mkfs`.
 Use the [offline setup](docs/firecracker.md#local-setup) inputs for the
-kernel, BusyBox, TinyCC and formatter. Set `SANGUIS_VM_DIR` to a new
+kernel, BusyBox, TinyCC and formatter. Set `SANGULUM_VM_DIR` to a new
 absolute path outside the checkout and engine state for this packer command:
 
 ```sh
-python3 guest/setup.py --backend kvm --out "$SANGUIS_VM_DIR" \
+python3 guest/setup.py --backend kvm --out "$SANGULUM_VM_DIR" \
   --kernel "$KERNEL" --busybox "$BUSYBOX" --tcc "$TCC" --mkfs "$MKFS"
-sanguis capabilities --backend kvm --json
+sangulum capabilities --backend kvm --json
 just test-kvm-backend --shared
 just test-kvm-backend --specific
-sanguis prepare --backend kvm --source . --rev HEAD --name boot --json
-sanguis fork boot --name trial --json
-sanguis exec trial --backend kvm --json -- pwd
+sangulum prepare --backend kvm --source . --rev HEAD --name boot --json
+sangulum fork boot --name trial --json
+sangulum exec trial --backend kvm --json -- pwd
 ```
 
 Run both test commands for full coverage in two shorter sessions. `--shared`
@@ -85,26 +90,26 @@ for a TinyCC example and how to choose where to checkpoint.
 
 ## Experimental direct KVM diagnostics
 
-After `just build`, run `sanguis kvm-selftest --json` on Linux x86-64
+After `just build`, run `sangulum kvm-selftest --json` on Linux x86-64
 with read/write access to `/dev/kvm`. Run `just test-kvm` for the opt-in
-hardware tests. Neither needs a boot bundle or `SANGUIS_HOME`.
+hardware tests. Neither needs a boot bundle or `SANGULUM_HOME`.
 The [self-test](docs/cli-v1.md#experimental-direct-kvm-self-test) runs
 one built-in serial guest, then restores it twice with different inputs.
 It does not boot Linux.
 
 For the [Linux boot check](docs/cli-v1.md#experimental-direct-linux-boot),
-set `SANGUIS_VM_DIR` to the private [local bundle](docs/firecracker.md#local-setup).
-Only `kernel` and `initrd` are read. Run `sanguis kvm-boot --json` or
+set `SANGULUM_VM_DIR` to the private [local bundle](docs/firecracker.md#local-setup).
+Only `kernel` and `initrd` are read. Run `sangulum kvm-boot --json` or
 `just test-kvm-boot` to boot the pinned guest directly, wait for its serial
 handshake and shut it down.
 
 The [private disk check](docs/cli-v1.md#experimental-direct-disk-witness)
 also needs the bundle's `mkfs`, Linux `memfd_create` and access to `/proc`
-file descriptors. Run `sanguis kvm-disk --json` or `just test-kvm-disk`.
+file descriptors. Run `sangulum kvm-disk --json` or `just test-kvm-disk`.
 The guest builds and runs a fixed TinyCC program on two independent disks
 and runs it again after cold boots. All disks are temporary.
 
-With the same bundle, run `sanguis kvm-restore --json` or
+With the same bundle, run `sangulum kvm-restore --json` or
 `just test-kvm-restore` for the [full Linux checkpoint check](docs/cli-v1.md#experimental-direct-linux-restore).
 It needs a readable host boot ID, stable guest TSC frequency and KVM
 state support including SREGS2 and XSAVE2. One boot produces two writable
@@ -112,19 +117,19 @@ forks. Each fork and the original resume in fresh VMs on the same host.
 The images are private, temporary and contain duplicated guest entropy.
 
 These diagnostics accept no user commands, provide no execution backend
-and require no `SANGUIS_HOME`.
+and require no `SANGULUM_HOME`.
 Directory builds and tests require neither KVM headers nor a KVM device.
 
 ## Shared builds
 
 Use `--reuse observe` on `prepare` or `exec` to measure duplicate work
 while still running it. For the [standalone Blood recipe](docs/cli-v1.md#optional-shared-builds),
-run in the pinned shell with a private `SANGUIS_HOME`:
+run in the pinned shell with a private `SANGULUM_HOME`:
 
 ```sh
-sanguis prepare --source . --rev HEAD --name hello --recipe blood-v1 --package fixtures/hello --reuse artifact --json
-sanguis fork hello --name example --json
-sanguis exec example --json -- sh -ec '"$SANGUIS_OUTPUT_DIR/program"'
+sangulum prepare --source . --rev HEAD --name hello --recipe blood-v1 --package fixtures/hello --reuse artifact --json
+sangulum fork hello --name example --json
+sangulum exec example --json -- sh -ec '"$SANGULUM_OUTPUT_DIR/program"'
 ```
 
 Only the named build can share work. Use distinct names and `--reuse coalesce`
@@ -143,11 +148,11 @@ just hooks                 # once per clone
 just doctor
 just start --help          # run from source
 just test                  # use --list to inspect discovery
-just build                 # writes build/sanguis
+just build                 # writes build/sangulum
 just test-clients          # exercise the compiled CLI
 just measure               # compare two builds, forks and program checks per mode
-sanguis --version
-sanguis --help
+sangulum --version
+sangulum --help
 ```
 
 `just fmt` formats supported files. Blood has no native formatter yet, so
@@ -161,7 +166,7 @@ same checks plus a native build, parallel client tests and `nix flake check`. Se
 
 ## License
 
-Sanguis Engine is licensed under the [Apache License, Version 2.0](LICENSE).
+Sangulum Engine is licensed under the [Apache License, Version 2.0](LICENSE).
 The project tooling adapted from [repo-scaffold](https://github.com/timfewi/repo-scaffold)
 retains its [MIT license](LICENSE.repo-scaffold).
 
