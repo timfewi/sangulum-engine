@@ -5,7 +5,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     if args.is_empty() || (args[0].starts_with("-") && !args.contains("--json")) {
         return help()
     }
-    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, std.sys.ProcSys, Kvm } {
         if args.len() == 2 && args[0] == "__build" && valid_id(args[1]) {
             return try {
                 let home = state_home("")?
@@ -45,6 +45,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
 priv fn help() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let spec = cli.root("sanguis", "Sanguis Engine: local execution environments for coding agents.")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "capabilities", "[--backend directory|firecracker]")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "kvm-selftest", "Experimental x86-64 serial diagnostic [--hold-ms 0..1000]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "prepare", "--source DIR --rev REV --name BASE [--backend directory|firecracker] [--recipe blood-v1 --package DIR --reuse MODE | -- SETUP...]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "fork", "BASE --name BRANCH [--copy auto|full] [--backend TYPE]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "exec", "BRANCH [--backend directory|firecracker] -- COMMAND [ARG...]")
@@ -70,7 +71,7 @@ priv fn help() -> u8 needs { std.sys.Env, std.sys.Stdio } {
 }
 
 priv fn dispatch(args: Vec<str>) -> u8
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.ProcSys, Kvm } {
     let start = std.sys.Clock.now()
     let options: Vec<str> = []
     let argv: Vec<str> = []
@@ -90,6 +91,14 @@ priv fn dispatch(args: Vec<str>) -> u8
     let op = options.get_cloned(0) ?? ""
     let report = try {
         let req = parse(options, separated, move argv)?
+        if op == "kvm-selftest" {
+            let proof = kvm_selftest(req.hold_ms)?
+            let text = if json { std.json.encode(proof) } else {
+                "experimental KVM: ${proof.serial} at RIP ${proof.checkpoint_rip}; restored ${proof.forks[0].serial} and ${proof.forks[1].serial} (HLT)"
+            }
+            std.sys.Stdio.write_out("$text\n")?
+            return 0
+        }
         if op == "capabilities" {
             let info = backend_info(req.backend)
             let text = if json { std.json.encode(info) } else { "${info.backend}: ${info.reason}" }

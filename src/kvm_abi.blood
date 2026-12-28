@@ -1,0 +1,64 @@
+namespace sanguis
+
+priv const KVM_CAP_USER_MEMORY: i32 = 3
+priv const KVM_CAP_SET_TSS_ADDR: i32 = 4
+priv const KVM_CAP_IMMEDIATE_EXIT: i32 = 136
+priv const KVM_EXIT_IO: u32 = 2
+priv const KVM_EXIT_HLT: u32 = 5
+priv const KVM_PIO_START: u64 = 4096
+priv const KVM_PIO_END: u64 = 8192
+priv const SREG_BYTES: u64 = 312
+
+@repr(C)
+@derive(Eq, std.Json)
+priv struct KvmRegs {
+    rax: u64 = 0,
+    rbx: u64 = 0,
+    rcx: u64 = 0,
+    rdx: u64 = 0,
+    rsi: u64 = 0,
+    rdi: u64 = 0,
+    rsp: u64 = 0,
+    rbp: u64 = 0,
+    r8: u64 = 0,
+    r9: u64 = 0,
+    r10: u64 = 0,
+    r11: u64 = 0,
+    r12: u64 = 0,
+    r13: u64 = 0,
+    r14: u64 = 0,
+    r15: u64 = 0,
+    rip: u64 = 0,
+    rflags: u64 = 2,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct KvmExit {
+    offset: u64 = 0,
+    reason: u32 = 0,
+    count: u32 = 0,
+    port: u16 = 0,
+    direction: u8 = 0,
+    width: u8 = 0,
+}
+
+priv extern service Kvm {
+    fn supported() -> i32 = "sanguis_kvm_supported";
+    fn api(fd: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_api";
+    fn cap(fd: i32, id: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_cap";
+    fn run_size(fd: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_size";
+    fn create_vm(fd: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_vm";
+    fn tss(vm: i32, addr: u64) -> i32 fails { std.os.Errno } = "sanguis_kvm_tss";
+    fn create_cpu(vm: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_cpu";
+    fn map(fd: i32, size: u64) -> i64 fails { std.os.Errno } = "sanguis_kvm_map";
+    fn unmap(ptr: i64, size: u64) -> i32 fails { std.os.Errno } = "sanguis_kvm_unmap";
+    fn slot(vm: i32, ptr: i64, size: u64) -> i32 fails { std.os.Errno } = "sanguis_kvm_slot";
+    fn page(ptr: i64, mut data: [u8], upload: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_page";
+    fn regs(cpu: i32, mut regs: KvmRegs, set: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_regs";
+    fn sregs(cpu: i32, mut bytes: [u8], set: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_sregs";
+    fn cs(mut bytes: [u8], base: u64, selector: u16) -> i32 fails { std.os.Errno } = "sanguis_kvm_cs";
+    fn run(cpu: i32, ptr: i64, immediate: i32, mut event: KvmExit) -> i32 fails { std.os.Errno } = "sanguis_kvm_run";
+    fn io_byte(ptr: i64, size: u64, offset: u64, input: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_byte";
+    fn alarm(seconds: u32) -> u32 = "alarm";
+}

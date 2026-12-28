@@ -89,6 +89,7 @@ priv struct Report {
 
 priv struct Request {
     operation: str,
+    hold_ms: u64 = 0,
     backend: str = "",
     name: str = "",
     base: str = "",
@@ -124,7 +125,7 @@ priv fn valid_name(name: str) -> bool {
 
 priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Request fails { Problem } {
     let op = options.get_cloned(0) ?? ""
-    let verbs: Vec<str> = ["prepare", "fork", "exec", "inspect", "drop", "checkpoint", "list", "replay", "gc", "diff", "export", "capabilities"]
+    let verbs: Vec<str> = ["prepare", "fork", "exec", "inspect", "drop", "checkpoint", "list", "replay", "gc", "diff", "export", "capabilities", "kvm-selftest"]
     if !verbs.contains(op) {
         fail problem("usage", "unknown operation '$op'; see sanguis --help")
     }
@@ -135,6 +136,17 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
         fail problem("usage", "exec requires -- COMMAND [ARG...]")
     }
     let req = Request { operation: op.clone(), argv: move argv }
+    if op == "kvm-selftest" {
+        if options.len() == 1 { return req }
+        if options.len() == 3 && options[1] == "--hold-ms" {
+            let ms = std.num.parse_u64(options[2]) ?? 1001
+            if ms <= 1000 && options[2] == "$ms" {
+                req.hold_ms = ms
+                return req
+            }
+        }
+        fail problem("usage", "expected kvm-selftest [--hold-ms 0..1000]")
+    }
     if op == "list" {
         if options.len() != 1 {
             fail problem("usage", "list takes no operands")

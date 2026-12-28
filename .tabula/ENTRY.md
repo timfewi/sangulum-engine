@@ -8,7 +8,7 @@ and examples are upstream references, not project sources or tests.
 
 ## CLI and toolchain
 
-The [manifest](../package.blood) restricts sources to `src` and enables local
+The [manifest](../package.blood) restricts Blood sources to `src` and enables local
 filesystem, environment, standard I/O, clock, random and process services.
 The runner uses `std.os.Libc` for polling its parent pipe. The
 [entry point](../src/main.blood) splits options from literal argv and renders
@@ -63,6 +63,20 @@ bind replies to instance, request and resumed sequence. `just test-firecracker`
 runs [real KVM clients](../tests/firecracker.py) including parallel cold
 starts, overlapping restores, interruption and [TinyCC builds](../fixtures/tiny/build.sh)
 against both backends. These checks are opt-in.
+
+## Experimental direct KVM diagnostic
+
+The [monitor](../src/kvm.blood) runs only its embedded real-mode serial
+guest. It completes the final output with an immediate exit, validates the
+stopped CPU and page, then restores two fresh machines from the same
+in-memory encoding. It owns I/O checks, watchdog, mappings and descriptor
+lifetimes. [Blood bindings](../src/kvm_abi.blood) use a Linux-only
+[ABI shim](../native/kvm.c) for typed ioctls and memory access. Non-x86
+Linux builds and builds without KVM headers use the unavailable path.
+The [diagnostic contract](../docs/cli-v1.md#experimental-direct-kvm-self-test)
+is separate from backend capabilities and named snapshots. [Blood tests](../src/kvm_tests.blood)
+exercise bounds, missing device and invalid state. `just test-kvm` runs
+[real KVM checks](../tests/kvm.py) including cancellation and teardown.
 
 ## Checkpoints and replay
 

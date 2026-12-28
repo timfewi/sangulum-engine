@@ -61,6 +61,11 @@ test-clients *args:
 test-firecracker *args:
     @python3 -B tests/firecracker.py "$@"
 
+# Exercise the experimental direct serial diagnostic on real x86-64 KVM.
+[group('Development')]
+test-kvm *args:
+    @python3 -B tests/kvm.py "$@"
+
 # Compare observed, concurrent and cached builds using the compiled CLI.
 [group('Development')]
 measure:

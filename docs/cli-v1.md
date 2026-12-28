@@ -30,6 +30,7 @@ and opaque IDs for comparisons. Unknown options and invalid names fail.
   The response has `schema_version: 1`, `operation: "capabilities"`, `ok`,
   `backend`, `available`, `reason` and `capabilities`. A successful query
   can report `available: false`. Check it before selecting a backend.
+- `kvm-selftest [--hold-ms N] --json` is a separate [experimental diagnostic](#experimental-direct-kvm-self-test).
 - `prepare` and `capabilities` default to `directory`. `fork`, `checkpoint`,
   `exec`, `inspect` and `drop` inherit the named object's backend. On these
   operations `--backend` asserts a match (`backend_mismatch` otherwise).
@@ -111,6 +112,53 @@ command's process group on client loss, not processes in separate sessions.
 Do not pass secrets in argv. Use relative build outputs or
 `SANGUIS_OUTPUT_DIR`. Copied caches can be path-sensitive; check actual tool
 behavior rather than assuming a warm hit.
+
+## Experimental direct KVM self-test
+
+`sanguis kvm-selftest --json` runs a fixed real-mode guest directly on
+Linux x86-64. It accepts no commands, images, checkpoint files or backend
+options. It needs no state home, external monitor or boot bundle. Build
+with x86 KVM headers and run with read/write access to `/dev/kvm`, API 12,
+user memory, TSS address and immediate-exit support. On Arm64 or without
+the headers the CLI builds with the diagnostic disabled. An unavailable
+host, device or required extension returns `kvm_unavailable` (exit 1).
+There is no fallback. `capabilities` still describes only execution backends.
+
+The success object has `schema_version: 1`, `operation: "kvm-selftest"`,
+`ok: true`, `experimental: true`, `architecture: "x86_64"`, `api_version: 12`,
+`vcpus: 1` and `ram_bytes: 4096`. Check the following observations:
+
+1. The guest starts at `0x100`, emits `serial: "KVM"` on COM1, and stops
+   immediately after the third `OUT`. As required by the
+   [KVM run interface](https://docs.kernel.org/virt/kvm/api.html#the-kvm-run-structure),
+   the monitor re-enters `KVM_RUN` with `immediate_exit` to complete pending
+   I/O before reading registers or RAM. It requires `drain: "immediate_exit/EINTR"`,
+   `checkpoint_rip: 276` (`0x114`), `checkpoint_rbx: 58` (`:`) and
+   `checkpoint_ram_byte: 82` (`R` at `0x800`).
+2. The in-memory `checkpoint_version: 1` encoding contains general and
+   special registers, RAM and the serial prefix. `checkpoint_sha256` covers
+   that encoding; `checkpoint_ram_sha256` covers the raw page. The monitor
+   tears down the first VM and decodes the checkpoint independently for
+   two sequential restores into fresh VMs. It checks register readback
+   before continuing at the saved instruction.
+3. Each entry in `forks` reports `input`, `serial`, `ram_byte`, `ram_sha256`,
+   `rip` and `exit`. The guest reads the saved `R` and `:`, then reads one
+   input byte and changes its case. Inputs `a` and `b` yield exactly `R:A`
+   and `R:B`, storing 65 and 66 respectively at `0x801`. Both end with
+   `exit: "hlt"` at `rip: 294`. The monitor checks each entire RAM page.
+
+Only single-byte COM1 transfers in the x86 port I/O page are accepted.
+Unexpected exits, including MMIO, fail the test. The vCPU mapping must be
+page-aligned in size, between 8 KiB and 1 MiB. `--hold-ms N` pauses the
+stopped original with its descriptors live for inspection (decimal 0–1000,
+default 0). A four-second `SIGALRM` watchdog covers device access through
+teardown. Signal termination, including the watchdog, can end the process
+without JSON. The kernel then reclaims its mappings and descriptors.
+
+This checkpoint is private to one invocation on one host. It covers only
+the state used by this guest, with no interrupts, floating point, timers
+or disk. It does not support Linux boot, migration or workload isolation.
+`just test-kvm` requires real KVM and `/proc` access to the child CLI.
 
 ## Checkpoints and replay (additive v1 operations)
 

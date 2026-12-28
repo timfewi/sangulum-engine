@@ -1,0 +1,81 @@
+namespace sanguis
+
+test "a missing KVM device fails closed without creating a device" {
+    provide { std.sys.MemFs } {
+        let code = try {
+            let fd = kvm_device()?
+            std.sys.Fs.close_quiet(move fd)
+            ""
+        } catch {
+            Problem { code, .. } => code,
+        }
+        assert code == "kvm_unavailable"
+        assert !std.sys.Fs.exists("/dev/kvm")?
+    }
+}
+
+test "only one byte of COM1 data inside the run mapping is accessible" {
+    let event = KvmExit { offset: 4096, reason: 2, count: 1, port: 0x3f8, direction: 1, width: 1 }
+    check_serial(event, 8192, 1)?
+    assert (try check_serial(event, 8192, 0)).is_err()
+    let offsets: Vec<u64> = [0, 4095, 8192, std.u64.MAX]
+    for offset in offsets {
+        event.offset = offset
+        assert (try check_serial(event, 12288, 1)).is_err()
+    }
+    event.offset = 8191
+    assert (try check_serial(event, 8191, 1)).is_err()
+    check_serial(event, 8192, 1)?
+    event.count = 2
+    assert (try check_serial(event, 8192, 1)).is_err()
+    event.count = 1
+    event.width = 4
+    assert (try check_serial(event, 8192, 1)).is_err()
+    event.width = 1
+    event.port = 0x3f9
+    assert (try check_serial(event, 8192, 1)).is_err()
+    event.port = 0x3f8
+    event.reason = 6
+    assert (try check_serial(event, 8192, 1)).is_err()
+}
+
+test "the stopped guest rejects reset or partial state and invalid mapping sizes" {
+    let state = StoppedGuest {
+        version: 1, regs: KvmRegs {}, sregs: Vec.filled<u8>(312, 0), ram: tiny_ram(), serial: "KVM",
+    }
+    check_machine(12288, state, 1000)?
+    let sizes: Vec<u64> = [0, 4096, 8193, 1048576 + 4096]
+    for size in sizes {
+        assert (try check_machine(size, state, 0)).is_err()
+    }
+    assert (try check_machine(12288, state, 1001)).is_err()
+    assert (try validate_stop(state)).is_err()
+    state.regs = KvmRegs { rip: 0x114, rax: 'M', rbx: ':', rdx: 0x3f8 }
+    assert (try validate_stop(state)).is_err()
+    state.ram[0x800] = 'R'
+    validate_stop(state)?
+    state.regs.rip -= 1
+    assert (try validate_stop(state)).is_err()
+    state.regs.rip += 1
+    state.version = 2
+    assert (try validate_stop(state)).is_err()
+    state.version = 1
+    state.ram[0x100] = 0
+    assert (try validate_stop(state)).is_err()
+    let _ = state.ram.pop()?
+    assert (try check_machine(12288, state, 0)).is_err()
+    state.ram = tiny_ram()
+    let _ = state.sregs.pop()?
+    assert (try check_machine(12288, state, 0)).is_err()
+}
+
+test "the diagnostic cannot run commands, select a backend or hold indefinitely" {
+    assert parse(["kvm-selftest"], false, [])?.hold_ms == 0
+    assert parse(["kvm-selftest", "--hold-ms", "1000"], false, [])?.hold_ms == 1000
+    for value in ["-1", "1001", "01", "1.5", "18446744073709551616"] {
+        assert (try parse(["kvm-selftest", "--hold-ms", value.clone()], false, [])).is_err()
+    }
+    assert (try parse(["kvm-selftest"], true, ["pwd"])).is_err()
+    assert (try parse(["kvm-selftest", "--backend", "directory"], false, [])).is_err()
+    assert (try parse(["capabilities", "--backend", "kvm"], false, [])).is_err()
+}

@@ -51,6 +51,16 @@ Use `prepare --backend firecracker` to opt in and `exec BRANCH --backend
 firecracker -- COMMAND ...` to require guest execution. VM workspace paths
 are inside the guest; read command results from the host log paths.
 
+## Experimental direct KVM self-test
+
+After `just build`, run `sanguis kvm-selftest --json` on Linux x86-64
+with read/write access to `/dev/kvm`. Run `just test-kvm` for the opt-in
+hardware tests. Neither needs a boot bundle or `SANGUIS_HOME`.
+The [diagnostic](docs/cli-v1.md#experimental-direct-kvm-self-test) runs
+one built-in serial guest, then restores it twice with different inputs.
+It cannot run Linux or user commands and adds no execution backend.
+Directory builds and tests require neither KVM headers nor a KVM device.
+
 ## Shared builds
 
 Use `--reuse observe` on `prepare` or `exec` to measure duplicate work

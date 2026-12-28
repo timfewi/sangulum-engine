@@ -1,0 +1,288 @@
+namespace sanguis
+
+priv const KVM_COM1: u16 = 0x3f8
+priv const TINY_PAGE: u64 = 4096
+priv const TINY_ENTRY: u64 = 0x100
+priv const TINY_STOP: u64 = 0x114
+priv const TINY_HALT: u64 = 0x126
+priv const TINY_MARKER: u64 = 0x800
+priv const TINY_RESULT: u64 = 0x801
+priv const SIGALRM: i32 = 14
+
+@derive(std.Json)
+priv struct StoppedGuest {
+    version: u64,
+    regs: KvmRegs,
+    sregs: Vec<u8>,
+    ram: Vec<u8>,
+    serial: str,
+}
+
+@derive(std.Json)
+priv struct KvmFork {
+    input: str,
+    serial: str,
+    ram_byte: u8,
+    ram_sha256: str,
+    rip: u64,
+    exit: str,
+}
+
+@derive(std.Json)
+priv struct KvmProof {
+    schema_version: u64 = 1,
+    operation: str = "kvm-selftest",
+    ok: bool = true,
+    experimental: bool = true,
+    architecture: str = "x86_64",
+    api_version: i32,
+    vcpus: u64 = 1,
+    ram_bytes: u64,
+    checkpoint_version: u64,
+    checkpoint_sha256: str,
+    checkpoint_rip: u64,
+    checkpoint_rbx: u64,
+    checkpoint_ram_byte: u8,
+    checkpoint_ram_sha256: str,
+    serial: str,
+    drain: str = "immediate_exit/EINTR",
+    forks: Vec<KvmFork>,
+}
+
+@derive(Copy)
+priv struct KvmCpu {
+    fd: i32,
+    run: i64,
+    size: u64,
+}
+
+priv fn tiny_ram() -> Vec<u8> {
+    let program: Vec<u8> = [
+        0xba, 0xf8, 0x03,
+        0xb0, 'K', 0xee,
+        0xb0, 'V', 0xee,
+        0xc6, 0x06, 0x00, 0x08, 'R',
+        0xbb, ':', 0x00,
+        0xb0, 'M', 0xee,
+        0xa0, 0x00, 0x08, 0xee,
+        0x88, 0xd8, 0xee,
+        0xec, 0x34, 0x20,
+        0xa2, 0x01, 0x08,
+        0xa0, 0x01, 0x08, 0xee,
+        0xf4,
+    ]
+    let page = Vec.filled<u8>(TINY_PAGE, 0)
+    for i in 0..program.len() { page[TINY_ENTRY + i] = program[i] }
+    page
+}
+
+priv fn validate_stop(state: StoppedGuest) fails { Problem } {
+    let expected = tiny_ram()
+    expected[TINY_MARKER] = 'R'
+    let regs = KvmRegs { rip: TINY_STOP, rax: 'M', rbx: ':', rdx: KVM_COM1.to_u64() }
+    if state.version != 1 || state.sregs.len() != SREG_BYTES || state.ram != expected
+        || state.regs != regs || state.serial != "KVM" {
+        fail problem("kvm_checkpoint", "invalid stopped serial guest")
+    }
+}
+
+priv fn check_serial(event: KvmExit, size: u64, direction: u8) fails { Problem } {
+    if event.reason != KVM_EXIT_IO || event.port != KVM_COM1 || event.direction != direction
+        || event.width != 1 || event.count != 1 || event.offset < KVM_PIO_START
+        || event.offset >= KVM_PIO_END || event.offset >= size {
+        fail problem("kvm_exit", "unexpected KVM exit ${event.reason} or invalid serial access")
+    }
+}
+
+priv fn serial_byte(cpu: KvmCpu, input: i32) -> u8 needs { Kvm } fails { Problem, std.os.Errno } {
+    let event = KvmExit {}
+    let _ = Kvm.run(cpu.fd, cpu.run, 0, mut event)?
+    check_serial(event, cpu.size, if input < 0 { 1 } else { 0 })?
+    Kvm.io_byte(cpu.run, cpu.size, event.offset, input)?.to_u8()
+}
+
+priv fn drain_io(cpu: KvmCpu) needs { Kvm } fails { Problem, std.os.Errno } {
+    let event = KvmExit {}
+    let _ = Kvm.run(cpu.fd, cpu.run, 1, mut event) catch {
+        error => {
+            if error.code == std.os.EINTR { return }
+            fail error
+        },
+    }
+    fail problem("kvm_checkpoint", "expected immediate exit while completing serial I/O")
+}
+
+priv fn exercise_cpu(cpu: KvmCpu, mut state: StoppedGuest, input: u8)
+    needs { Kvm } fails { Problem, std.os.Errno } {
+    if input == 0 {
+        let _ = Kvm.sregs(cpu.fd, mut state.sregs.items.slice_mut(0, SREG_BYTES), 0)?
+        let _ = Kvm.cs(mut state.sregs.items.slice_mut(0, SREG_BYTES), 0, 0)?
+    }
+    let _ = Kvm.sregs(cpu.fd, mut state.sregs.items.slice_mut(0, SREG_BYTES), 1)?
+    let _ = Kvm.regs(cpu.fd, mut state.regs, 1)?
+    let current = KvmRegs {}
+    let special = Vec.filled<u8>(SREG_BYTES, 0)
+    let _ = Kvm.regs(cpu.fd, mut current, 0)?
+    let _ = Kvm.sregs(cpu.fd, mut special.items.slice_mut(0, SREG_BYTES), 0)?
+    if current != state.regs || special != state.sregs {
+        fail problem("kvm_cpu", "vCPU register readback differs from requested state")
+    }
+    let bytes: Vec<u8> = []
+    for i in 0..3 {
+        if input != 0 && i == 2 {
+            let _ = serial_byte(cpu, input.to_i32())?
+        }
+        bytes.push(serial_byte(cpu, -1)?)
+    }
+    if input == 0 {
+        drain_io(cpu)?
+    } else {
+        let event = KvmExit {}
+        let _ = Kvm.run(cpu.fd, cpu.run, 0, mut event)?
+        if event.reason != KVM_EXIT_HLT { fail problem("kvm_exit", "expected guest HLT, got ${event.reason}") }
+    }
+    let _ = Kvm.regs(cpu.fd, mut state.regs, 0)?
+    let _ = Kvm.sregs(cpu.fd, mut state.sregs.items.slice_mut(0, SREG_BYTES), 0)?
+    state.serial = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail problem("kvm_serial", "invalid serial output"),
+    }
+}
+
+priv fn run_cpu(vm: i32, size: u64, mut state: StoppedGuest, input: u8, hold_ms: u64)
+    needs { Kvm, std.os.Libc, std.sys.Clock } fails { Problem, std.os.Errno } {
+    let vcpu = std.os.from_raw(Kvm.create_cpu(vm)?)
+    defer std.os.close_quiet(move vcpu)
+    let fd = vcpu.borrow().raw_fd()
+    let run = Kvm.map(fd, size)?
+    exercise_cpu(KvmCpu { fd, run, size }, mut state, input) catch {
+        error => {
+            let _ = Kvm.unmap(run, size)?
+            fail error
+        },
+    }
+    if hold_ms > 0 { std.sys.Clock.sleep(std.time.nanos(hold_ms * 1_000_000)) }
+    let _ = Kvm.unmap(run, size)?
+}
+
+priv fn run_machine(kvm: i32, size: u64, ram: i64, mut state: StoppedGuest, input: u8, hold_ms: u64)
+    needs { Kvm, std.os.Libc, std.sys.Clock } fails { Problem, std.os.Errno } {
+    let vm = std.os.from_raw(Kvm.create_vm(kvm)?)
+    defer std.os.close_quiet(move vm)
+    let fd = vm.borrow().raw_fd()
+    let _ = Kvm.tss(fd, 0xfffbd000)?
+    let _ = Kvm.page(ram, mut state.ram.items.slice_mut(0, TINY_PAGE), 1)?
+    let _ = Kvm.slot(fd, ram, TINY_PAGE)?
+    run_cpu(fd, size, mut state, input, hold_ms)?
+    let _ = Kvm.page(ram, mut state.ram.items.slice_mut(0, TINY_PAGE), 0)?
+}
+
+priv fn check_machine(size: u64, state: StoppedGuest, hold_ms: u64) fails { Problem } {
+    if state.ram.len() != TINY_PAGE || state.sregs.len() != SREG_BYTES || size < KVM_PIO_END
+        || size > 1048576 || size % TINY_PAGE != 0 || hold_ms > 1000 {
+        fail problem("kvm_bounds", "invalid guest or vCPU mapping limits")
+    }
+}
+
+priv fn step_machine(kvm: i32, size: u64, mut state: StoppedGuest, input: u8, hold_ms: u64)
+    needs { Kvm, std.os.Libc, std.sys.Clock } fails { Problem, std.os.Errno } {
+    check_machine(size, state, hold_ms)?
+    let ram = Kvm.map(-1, TINY_PAGE)?
+    run_machine(kvm, size, ram, mut state, input, hold_ms) catch {
+        error => {
+            let _ = Kvm.unmap(ram, TINY_PAGE)?
+            fail error
+        },
+    }
+    let _ = Kvm.unmap(ram, TINY_PAGE)?
+}
+
+priv fn restore_tiny(kvm: i32, size: u64, checkpoint: str, input: str) -> KvmFork
+    needs { Kvm, std.os.Libc, std.sys.Clock } fails { Problem, std.os.Errno } {
+    let state = std.json.decode<StoppedGuest>(checkpoint) catch {
+        std.json.Bad { .. } => fail problem("kvm_checkpoint", "cannot decode checkpoint"),
+    }
+    validate_stop(state)?
+    if std.json.encode(state) != checkpoint || (input != "a" && input != "b") {
+        fail problem("kvm_checkpoint", "unexpected checkpoint roundtrip or fork input")
+    }
+    let expected = if input == "a" { "R:A" } else { "R:B" }
+    step_machine(kvm, size, mut state, input.byte(0), 0)?
+    let ram = tiny_ram()
+    ram[TINY_MARKER] = 'R'
+    ram[TINY_RESULT] = expected.byte(2)
+    if state.serial != expected || state.regs.rip != TINY_HALT || state.ram != ram {
+        fail problem("kvm_restore", "resumed serial output, instruction pointer or RAM mismatch")
+    }
+    KvmFork {
+        input: input.clone(), serial: state.serial.clone(), ram_byte: state.ram[TINY_RESULT],
+        ram_sha256: std.enc.hex_32(std.crypto.sha256(state.ram)), rip: state.regs.rip, exit: "hlt",
+    }
+}
+
+priv fn prove_kvm(kvm: i32, hold_ms: u64) -> KvmProof
+    needs { Kvm, std.os.Libc, std.sys.Clock } fails { Problem, std.os.Errno } {
+    let api = Kvm.api(kvm) catch {
+        error => fail problem("kvm_unavailable", "KVM_GET_API_VERSION: ${error.name()}"),
+    }
+    if api != 12 || Kvm.cap(kvm, KVM_CAP_USER_MEMORY)? == 0 || Kvm.cap(kvm, KVM_CAP_SET_TSS_ADDR)? == 0
+        || Kvm.cap(kvm, KVM_CAP_IMMEDIATE_EXIT)? == 0 {
+        fail problem("kvm_unavailable", "requires KVM API 12, user memory, TSS and immediate exit")
+    }
+    let size = Kvm.run_size(kvm)?.to_u64()
+    let base = StoppedGuest {
+        version: 1, regs: KvmRegs { rip: TINY_ENTRY }, sregs: Vec.filled<u8>(SREG_BYTES, 0),
+        ram: tiny_ram(), serial: "",
+    }
+    step_machine(kvm, size, mut base, 0, hold_ms)?
+    validate_stop(base)?
+    let checkpoint = std.json.encode(base)
+    let left = restore_tiny(kvm, size, checkpoint, "a")?
+    let right = restore_tiny(kvm, size, checkpoint, "b")?
+    if left.ram_sha256 == right.ram_sha256 || base.ram[TINY_RESULT] != 0 {
+        fail problem("kvm_restore", "fork independence check failed")
+    }
+    KvmProof {
+        api_version: api, ram_bytes: base.ram.len(), checkpoint_version: base.version,
+        checkpoint_sha256: fingerprint(checkpoint), checkpoint_rip: base.regs.rip,
+        checkpoint_rbx: base.regs.rbx, checkpoint_ram_byte: base.ram[TINY_MARKER],
+        checkpoint_ram_sha256: std.enc.hex_32(std.crypto.sha256(base.ram)),
+        serial: base.serial.clone(), forks: [left, right],
+    }
+}
+
+priv fn arm_watchdog() needs { Kvm, std.sys.ProcSys } fails { Problem } {
+    let mask = std.sys.SigSet { words: [0; 16] }
+    mask.words[0] = 1 << (SIGALRM - 1).to_u64()
+    let previous = std.sys.SigSet { words: [0; 16] }
+    if std.sys.ProcSys.signal(SIGALRM, std.os.SIG_DFL) == std.u64.MAX
+        || std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut mask, mut previous) != 0 {
+        fail problem("kvm_unavailable", "cannot arm the diagnostic watchdog")
+    }
+    let _ = Kvm.alarm(4)
+}
+
+priv fn cancel_alarm() needs { Kvm } {
+    let _ = Kvm.alarm(0)
+}
+
+priv fn kvm_device() -> std.os.Fd needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.open("/dev/kvm", .ReadWriteNoFollow) catch {
+        error => fail problem("kvm_unavailable", "/dev/kvm: ${std.text.show(error.kind)}"),
+    }
+}
+
+priv fn kvm_selftest(hold_ms: u64) -> KvmProof
+    needs { Kvm, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock } fails { Problem } {
+    if !(std.os.target() is .Linux) || std.os.uname_arch() != .Some(std.os.CpuArch.X86_64)
+        || Kvm.supported() != 1 {
+        fail problem("kvm_unavailable", "requires Linux x86-64 with KVM headers")
+    }
+    arm_watchdog()?
+    defer cancel_alarm()
+    let device = kvm_device()?
+    defer std.sys.Fs.close_quiet(move device)
+    prove_kvm(device.borrow().raw_fd(), hold_ms) catch {
+        std.os.Errno { code } => fail problem("kvm_io", "KVM ioctl or memory mapping failed (errno $code)"),
+        error => fail error,
+    }
+}

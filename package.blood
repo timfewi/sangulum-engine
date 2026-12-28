@@ -4,5 +4,8 @@ Package {
     src: "src"
     entry: "sanguis.main"
     caps: [.Env, .Stdio, .Fs, .Process, .Clock, .Random]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["sanguis_kvm_*", "alarm"]
+        linux: Link { c_sources: ["native/kvm.c"] }
+    }
 }
