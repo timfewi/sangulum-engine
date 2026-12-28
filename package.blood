@@ -5,7 +5,7 @@ Package {
     entry: "sanguis.main"
     caps: [.Env, .Stdio, .Fs, .Process, .Clock, .Random]
     ffi: Ffi {
-        symbols: ["sanguis_kvm_*", "alarm"]
+        symbols: ["sanguis_kvm_*", "alarm", "getppid", "prctl"]
         linux: Link { c_sources: ["native/kvm.c"] }
     }
 }

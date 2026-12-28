@@ -23,6 +23,13 @@ _Static_assert(offsetof(struct kvm_regs, rip) == 16 * sizeof(uint64_t), "x86 RIP
 _Static_assert(sizeof(struct kvm_sregs) == 312, "x86 special registers");
 _Static_assert(sizeof(struct kvm_run) <= 4096, "KVM run header");
 _Static_assert(KVM_PIO_PAGE_OFFSET == 1, "x86 port I/O page");
+_Static_assert(sizeof(struct kvm_segment) == 24 && offsetof(struct kvm_segment, selector) == 12,
+               "x86 segment layout");
+_Static_assert(offsetof(struct kvm_sregs, gdt) == 192 && offsetof(struct kvm_sregs, cr0) == 224 &&
+               offsetof(struct kvm_sregs, cr3) == 240 && offsetof(struct kvm_sregs, cr4) == 248 &&
+               offsetof(struct kvm_sregs, efer) == 264, "x86 long mode layout");
+_Static_assert(sizeof(struct kvm_cpuid2) == 8 && sizeof(struct kvm_cpuid_entry2) == 40,
+               "x86 CPUID layout");
 
 int sanguis_kvm_supported(void) { return 1; }
 int sanguis_kvm_api(int fd) { return ioctl(fd, KVM_GET_API_VERSION, 0); }
@@ -31,6 +38,33 @@ int sanguis_kvm_size(int fd) { return ioctl(fd, KVM_GET_VCPU_MMAP_SIZE, 0); }
 int sanguis_kvm_vm(int fd) { return ioctl(fd, KVM_CREATE_VM, 0); }
 int sanguis_kvm_tss(int vm, uint64_t addr) { return ioctl(vm, KVM_SET_TSS_ADDR, addr); }
 int sanguis_kvm_cpu(int vm) { return ioctl(vm, KVM_CREATE_VCPU, 0); }
+int sanguis_kvm_irqchip(int vm) { return ioctl(vm, KVM_CREATE_IRQCHIP, 0); }
+
+int sanguis_kvm_pit(int vm) {
+    struct kvm_pit_config config = {0};
+    return ioctl(vm, KVM_CREATE_PIT2, &config);
+}
+
+int sanguis_kvm_irq(int vm, uint32_t line, uint32_t level) {
+    struct kvm_irq_level irq = {.irq = line, .level = level};
+    return ioctl(vm, KVM_IRQ_LINE, &irq);
+}
+
+int sanguis_kvm_cpuid(int fd, uint8_t *bytes, size_t len, int set) {
+    uint32_t count;
+    if (len < sizeof(struct kvm_cpuid2)) { errno = EINVAL; return -1; }
+    memcpy(&count, bytes, sizeof(count));
+    if (count > (len - sizeof(struct kvm_cpuid2)) / sizeof(struct kvm_cpuid_entry2)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return ioctl(fd, set ? KVM_SET_CPUID2 : KVM_GET_SUPPORTED_CPUID, bytes);
+}
+
+int sanguis_kvm_lapic(int cpu, uint8_t *bytes, size_t len, int set) {
+    if (len != sizeof(struct kvm_lapic_state)) { errno = EINVAL; return -1; }
+    return ioctl(cpu, set ? KVM_SET_LAPIC : KVM_GET_LAPIC, bytes);
+}
 
 int64_t sanguis_kvm_map(int fd, size_t size) {
     int flags = fd < 0 ? MAP_ANONYMOUS | MAP_PRIVATE : MAP_SHARED;
@@ -40,6 +74,18 @@ int64_t sanguis_kvm_map(int fd, size_t size) {
 
 int sanguis_kvm_unmap(int64_t ptr, size_t size) {
     return munmap((void *)(intptr_t)ptr, size);
+}
+
+int sanguis_kvm_load(int64_t ptr, size_t size, size_t at, const uint8_t *data, size_t len,
+                     size_t offset, size_t copied, size_t total) {
+    if (at > size || total > size - at || offset > len || copied > len - offset || copied > total) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint8_t *dest = (uint8_t *)(intptr_t)ptr + at;
+    if (copied) memcpy(dest, data + offset, copied);
+    memset(dest + copied, 0, total - copied);
+    return 0;
 }
 
 int sanguis_kvm_slot(int vm, int64_t ptr, size_t size) {
@@ -112,8 +158,15 @@ int sanguis_kvm_size(int fd) { return -1; }
 int sanguis_kvm_vm(int fd) { return -1; }
 int sanguis_kvm_tss(int vm, uint64_t addr) { return -1; }
 int sanguis_kvm_cpu(int vm) { return -1; }
+int sanguis_kvm_irqchip(int vm) { return -1; }
+int sanguis_kvm_pit(int vm) { return -1; }
+int sanguis_kvm_irq(int vm, uint32_t line, uint32_t level) { return -1; }
+int sanguis_kvm_cpuid(int fd, uint8_t *bytes, size_t len, int set) { return -1; }
+int sanguis_kvm_lapic(int cpu, uint8_t *bytes, size_t len, int set) { return -1; }
 int64_t sanguis_kvm_map(int fd, size_t size) { return -1; }
 int sanguis_kvm_unmap(int64_t ptr, size_t size) { return -1; }
+int sanguis_kvm_load(int64_t ptr, size_t size, size_t at, const uint8_t *data, size_t len,
+                     size_t offset, size_t copied, size_t total) { return -1; }
 int sanguis_kvm_slot(int vm, int64_t ptr, size_t size) { return -1; }
 int sanguis_kvm_page(int64_t ptr, uint8_t *bytes, size_t len, int upload) { return -1; }
 int sanguis_kvm_regs(int cpu, void *regs, int set) { return -1; }

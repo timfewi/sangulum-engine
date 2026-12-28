@@ -125,7 +125,7 @@ priv fn valid_name(name: str) -> bool {
 
 priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Request fails { Problem } {
     let op = options.get_cloned(0) ?? ""
-    let verbs: Vec<str> = ["prepare", "fork", "exec", "inspect", "drop", "checkpoint", "list", "replay", "gc", "diff", "export", "capabilities", "kvm-selftest"]
+    let verbs: Vec<str> = ["prepare", "fork", "exec", "inspect", "drop", "checkpoint", "list", "replay", "gc", "diff", "export", "capabilities", "kvm-selftest", "kvm-boot"]
     if !verbs.contains(op) {
         fail problem("usage", "unknown operation '$op'; see sanguis --help")
     }
@@ -147,9 +147,9 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
         }
         fail problem("usage", "expected kvm-selftest [--hold-ms 0..1000]")
     }
-    if op == "list" {
+    if op == "list" || op == "kvm-boot" {
         if options.len() != 1 {
-            fail problem("usage", "list takes no operands")
+            fail problem("usage", "$op takes no operands")
         }
         return req
     }

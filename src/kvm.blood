@@ -176,10 +176,16 @@ priv fn run_machine(kvm: i32, size: u64, ram: i64, mut state: StoppedGuest, inpu
     let _ = Kvm.page(ram, mut state.ram.items.slice_mut(0, TINY_PAGE), 0)?
 }
 
+priv fn check_run_size(size: u64) fails { Problem } {
+    if size < KVM_PIO_END || size > 1048576 || size % 4096 != 0 {
+        fail problem("kvm_bounds", "invalid vCPU mapping size")
+    }
+}
+
 priv fn check_machine(size: u64, state: StoppedGuest, hold_ms: u64) fails { Problem } {
-    if state.ram.len() != TINY_PAGE || state.sregs.len() != SREG_BYTES || size < KVM_PIO_END
-        || size > 1048576 || size % TINY_PAGE != 0 || hold_ms > 1000 {
-        fail problem("kvm_bounds", "invalid guest or vCPU mapping limits")
+    check_run_size(size)?
+    if state.ram.len() != TINY_PAGE || state.sregs.len() != SREG_BYTES || hold_ms > 1000 {
+        fail problem("kvm_bounds", "invalid guest dimensions or hold time")
     }
 }
 
@@ -219,8 +225,7 @@ priv fn restore_tiny(kvm: i32, size: u64, checkpoint: str, input: str) -> KvmFor
     }
 }
 
-priv fn prove_kvm(kvm: i32, hold_ms: u64) -> KvmProof
-    needs { Kvm, std.os.Libc, std.sys.Clock } fails { Problem, std.os.Errno } {
+priv fn check_kvm_api(kvm: i32) -> i32 needs { Kvm } fails { Problem, std.os.Errno } {
     let api = Kvm.api(kvm) catch {
         error => fail problem("kvm_unavailable", "KVM_GET_API_VERSION: ${error.name()}"),
     }
@@ -228,6 +233,12 @@ priv fn prove_kvm(kvm: i32, hold_ms: u64) -> KvmProof
         || Kvm.cap(kvm, KVM_CAP_IMMEDIATE_EXIT)? == 0 {
         fail problem("kvm_unavailable", "requires KVM API 12, user memory, TSS and immediate exit")
     }
+    api
+}
+
+priv fn prove_kvm(kvm: i32, hold_ms: u64) -> KvmProof
+    needs { Kvm, std.os.Libc, std.sys.Clock } fails { Problem, std.os.Errno } {
+    let api = check_kvm_api(kvm)?
     let size = Kvm.run_size(kvm)?.to_u64()
     let base = StoppedGuest {
         version: 1, regs: KvmRegs { rip: TINY_ENTRY }, sregs: Vec.filled<u8>(SREG_BYTES, 0),
@@ -250,7 +261,7 @@ priv fn prove_kvm(kvm: i32, hold_ms: u64) -> KvmProof
     }
 }
 
-priv fn arm_watchdog() needs { Kvm, std.sys.ProcSys } fails { Problem } {
+priv fn arm_watchdog(seconds: u32) needs { Kvm, std.sys.ProcSys } fails { Problem } {
     let mask = std.sys.SigSet { words: [0; 16] }
     mask.words[0] = 1 << (SIGALRM - 1).to_u64()
     let previous = std.sys.SigSet { words: [0; 16] }
@@ -258,7 +269,7 @@ priv fn arm_watchdog() needs { Kvm, std.sys.ProcSys } fails { Problem } {
         || std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut mask, mut previous) != 0 {
         fail problem("kvm_unavailable", "cannot arm the diagnostic watchdog")
     }
-    let _ = Kvm.alarm(4)
+    let _ = Kvm.alarm(seconds)
 }
 
 priv fn cancel_alarm() needs { Kvm } {
@@ -271,13 +282,17 @@ priv fn kvm_device() -> std.os.Fd needs { std.sys.Fs } fails { Problem } {
     }
 }
 
-priv fn kvm_selftest(hold_ms: u64) -> KvmProof
-    needs { Kvm, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock } fails { Problem } {
+priv fn check_kvm_host() needs { Kvm, std.sys.Env, std.os.Libc } fails { Problem } {
     if !(std.os.target() is .Linux) || std.os.uname_arch() != .Some(std.os.CpuArch.X86_64)
         || Kvm.supported() != 1 {
         fail problem("kvm_unavailable", "requires Linux x86-64 with KVM headers")
     }
-    arm_watchdog()?
+}
+
+priv fn kvm_selftest(hold_ms: u64) -> KvmProof
+    needs { Kvm, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.ProcSys, std.sys.Clock } fails { Problem } {
+    check_kvm_host()?
+    arm_watchdog(4)?
     defer cancel_alarm()
     let device = kvm_device()?
     defer std.sys.Fs.close_quiet(move device)

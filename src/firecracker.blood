@@ -79,7 +79,7 @@ priv fn cold_boot(socket: str, bundle: str, mut child: std.sys.IoChild)
     needs { std.os.Libc, std.sys.Clock } fails { Problem, std.sys.IoError } {
     let kernel = std.json.encode("$bundle/kernel")
     let initrd = std.json.encode("$bundle/initrd")
-    let args = "console=ttyS0 reboot=k panic=1 pci=off quiet rdinit=/init"
+    let args = linux_arguments()
     let endpoint = "machine-config"
     let fd = start_api(socket, endpoint, mut child)?
     fc_exchange(move fd, .Put, endpoint, "{\"vcpu_count\":1,\"mem_size_mib\":96}")?

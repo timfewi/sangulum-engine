@@ -16,6 +16,7 @@ test "help lists the available options" {
         let help = std.sys.Stdio.Capture.stdout_text()?
         assert help.contains("Usage: sanguis")
         assert help.contains("kvm-selftest")
+        assert help.contains("kvm-boot")
         assert help.contains("--help")
         assert help.contains("--version")
         assert std.sys.Stdio.Capture.stderr_text()?.is_empty()

@@ -31,6 +31,7 @@ and opaque IDs for comparisons. Unknown options and invalid names fail.
   `backend`, `available`, `reason` and `capabilities`. A successful query
   can report `available: false`. Check it before selecting a backend.
 - `kvm-selftest [--hold-ms N] --json` is a separate [experimental diagnostic](#experimental-direct-kvm-self-test).
+- `kvm-boot --json` checks [direct Linux boot and shutdown](#experimental-direct-linux-boot).
 - `prepare` and `capabilities` default to `directory`. `fork`, `checkpoint`,
   `exec`, `inspect` and `drop` inherit the named object's backend. On these
   operations `--backend` asserts a match (`backend_mismatch` otherwise).
@@ -159,6 +160,56 @@ This checkpoint is private to one invocation on one host. It covers only
 the state used by this guest, with no interrupts, floating point, timers
 or disk. It does not support Linux boot, migration or workload isolation.
 `just test-kvm` requires real KVM and `/proc` access to the child CLI.
+
+## Experimental direct Linux boot
+
+Run `sanguis kvm-boot --json` with `SANGUIS_VM_DIR` set to the canonical
+absolute path of a private [boot bundle](firecracker.md#local-setup).
+The monitor reads only `kernel` and `initrd`, checks the length and SHA-256
+of the bytes it loads and accepts only the pinned Linux 5.10.271-no-acpi
+ELF and initramfs. No `SANGUIS_HOME`, external VMM or disk image is needed.
+The [self-test prerequisites](#experimental-direct-kvm-self-test) apply,
+plus `/proc`, an in-kernel interrupt controller, PIT2 and extended CPUID.
+`just test-kvm-boot` runs the real launch, invalid-image and interruption
+tests against the compiled CLI.
+
+The monitor loads four `PT_LOAD` ranges by physical address, zeroes their
+memory tails and places the initramfs above the kernel in 96 MiB of RAM.
+It enters the ELF's `startup_64` at `0x1000000` directly. The extra `0x200`
+offset in the [64-bit boot protocol](https://docs.kernel.org/arch/x86/boot.html#the-64-bit-boot-protocol)
+applies to a boot image, not this ELF entry. The monitor supplies a flat
+GDT, identity paging, a zero page with an E820 map in RSI, and the same
+command line as the reference guest:
+
+```text
+console=ttyS0 reboot=k panic=1 pci=off quiet rdinit=/init
+```
+
+Only a complete `SG1 READY` line from the [guest](../guest/init.sh) enables
+the five bytes `STOP\n` on COM1. The worker must see them consumed, then
+observe the kernel restart message and the i8042 reset request. It tears
+down the VM at that request instead of rebooting it. A premature reset,
+triple fault or unexpected KVM exit fails the diagnostic. The guest never
+mounts a workspace. There are no block or network devices, user commands,
+Linux checkpoints or backend capabilities here.
+
+Success returns `schema_version: 1`, `operation: "kvm-boot"`, `ok: true`,
+`experimental: true`, `architecture: "x86_64"`, `api_version: 12`,
+`vcpus: 1`, `memory_mib: 96`, the physical `entry`, `command_line`,
+`kernel_sha256` and `initrd_sha256`. `serial: "SG1 READY"`, `serial_bytes`,
+`stop_bytes: 5` and `exit: "i8042_reset"` describe the exchange. `ready_ns`
+measures first run to readiness, `shutdown_ns` readiness to reset, and
+`duration_ns` the supervised operation including loading and teardown.
+`runs` counts `KVM_RUN` calls. Probes of the absent keyboard controller can
+dominate that count. PCI and keyboard probe warnings are not control frames.
+
+The CLI supervises a short-lived copy of itself. The worker exits on client
+loss. It checks a six-second and 200,000-exit budget between runs; a
+ten-second alarm and twelve-second parent timeout also bound blocked runs.
+Expect exit 1 with `kvm_timeout` on timeout, `kvm_unavailable` for unsupported
+hosts, `vm_unavailable` for an unset bundle, `invalid_image` for a digest
+mismatch or `io` for unreadable files. There is no fallback. Operands and
+image overrides are usage errors (exit 2).
 
 ## Checkpoints and replay (additive v1 operations)
 

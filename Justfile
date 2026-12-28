@@ -66,6 +66,11 @@ test-firecracker *args:
 test-kvm *args:
     @python3 -B tests/kvm.py "$@"
 
+# Boot the pinned Linux kernel directly on x86-64 KVM and check serial shutdown.
+[group('Development')]
+test-kvm-boot *args:
+    @python3 -B tests/kvm_boot.py "$@"
+
 # Compare observed, concurrent and cached builds using the compiled CLI.
 [group('Development')]
 measure:

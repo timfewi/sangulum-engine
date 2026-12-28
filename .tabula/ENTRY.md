@@ -64,19 +64,23 @@ runs [real KVM clients](../tests/firecracker.py) including parallel cold
 starts, overlapping restores, interruption and [TinyCC builds](../fixtures/tiny/build.sh)
 against both backends. These checks are opt-in.
 
-## Experimental direct KVM diagnostic
+## Experimental direct KVM diagnostics
 
-The [monitor](../src/kvm.blood) runs only its embedded real-mode serial
-guest. It completes the final output with an immediate exit, validates the
-stopped CPU and page, then restores two fresh machines from the same
-in-memory encoding. It owns I/O checks, watchdog, mappings and descriptor
-lifetimes. [Blood bindings](../src/kvm_abi.blood) use a Linux-only
-[ABI shim](../native/kvm.c) for typed ioctls and memory access. Non-x86
-Linux builds and builds without KVM headers use the unavailable path.
-The [diagnostic contract](../docs/cli-v1.md#experimental-direct-kvm-self-test)
-is separate from backend capabilities and named snapshots. [Blood tests](../src/kvm_tests.blood)
-exercise bounds, missing device and invalid state. `just test-kvm` runs
-[real KVM checks](../tests/kvm.py) including cancellation and teardown.
+[Blood bindings](../src/kvm_abi.blood) use a Linux-only [ABI shim](../native/kvm.c)
+for typed ioctls and memory. Arm64 and headerless builds report unavailable.
+The [real-mode self-test](../src/kvm.blood) drains I/O before capturing
+registers and RAM, then restores two independent serial guests.
+[Unit tests](../src/kvm_tests.blood) check bounds and invalid state;
+`just test-kvm` runs [hardware checks](../tests/kvm.py).
+
+The [Linux diagnostic](../docs/cli-v1.md#experimental-direct-linux-boot)
+is separate from backends and snapshots. Its [worker](../src/linux_boot.blood)
+owns watchdogs and teardown. The [loader](../src/linux_loader.blood) uses
+[bundle pins](../src/vm.blood), physical ELF ranges and a bounded initramfs.
+[CPU setup](../src/linux_cpu.blood) enters long mode. [COM1](../src/linux_serial.blood)
+gates STOP on guest readiness and checks restart before reset.
+[Boot tests](../src/linux_tests.blood) cover layout and framing;
+`just test-kvm-boot` runs [launch and interruption tests](../tests/kvm_boot.py).
 
 ## Checkpoints and replay
 

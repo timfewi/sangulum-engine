@@ -1,0 +1,126 @@
+namespace sanguis
+
+priv const LINUX_MIB: u64 = 96
+priv const LINUX_RAM: u64 = LINUX_MIB * 1024 * 1024
+priv const LINUX_ENTRY: u64 = 0x1000000
+priv const LINUX_END: u64 = 0x262c000
+priv const BOOT_GDT: u64 = 0x500
+priv const BOOT_PARAMS: u64 = 0x7000
+priv const BOOT_PML4: u64 = 0x9000
+priv const BOOT_CMD: u64 = 0x20000
+
+@derive(Copy)
+priv struct LinuxSegment {
+    address: u64,
+    offset: u64,
+    file_size: u64,
+    memory_size: u64,
+}
+
+priv fn pinned_bytes(path: str, size: u64, digest: str) -> Vec<u8>
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path)?
+    if !(info.kind is .File) || info.nlink != 1 || info.len != size {
+        fail problem("invalid_image", "expected a regular $size-byte boot image: $path")
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)? != info { fail problem("invalid_image", "boot image changed: $path") }
+    let data = std.sys.Fs.read_exact_at(fd, 0, size)?
+    if std.sys.Fs.stat_fd(fd)? != info || std.enc.hex_32(std.crypto.sha256(data)) != digest {
+        fail problem("invalid_image", "boot image differs from the pinned digest: $path")
+    }
+    data
+}
+
+priv fn linux_segments(kernel: [u8]) -> Vec<LinuxSegment> fails { Problem } {
+    if kernel.len() < 64 + 5 * 56 || std.bytes.load_u32_le(kernel, 0) != 0x464c457f
+        || kernel[4] != 2 || kernel[5] != 1 || kernel[6] != 1
+        || std.bytes.load_u16_le(kernel, 16) != 2 || std.bytes.load_u16_le(kernel, 18) != 62
+        || std.bytes.load_u32_le(kernel, 20) != 1 || std.bytes.load_u64_le(kernel, 24) != LINUX_ENTRY
+        || std.bytes.load_u64_le(kernel, 32) != 64 || std.bytes.load_u16_le(kernel, 52) != 64
+        || std.bytes.load_u16_le(kernel, 54) != 56 || std.bytes.load_u16_le(kernel, 56) != 5 {
+        fail problem("invalid_image", "expected the pinned x86-64 ELF entry and program header table")
+    }
+    let loads: Vec<LinuxSegment> = []
+    let end = LINUX_ENTRY
+    for i in 0..5 {
+        let at = 64 + i * 56
+        let kind = std.bytes.load_u32_le(kernel, at)
+        if kind == 4 { continue }
+        let flags = std.bytes.load_u32_le(kernel, at + 4)
+        let offset = std.bytes.load_u64_le(kernel, at + 8)
+        let address = std.bytes.load_u64_le(kernel, at + 24)
+        let file_size = std.bytes.load_u64_le(kernel, at + 32)
+        let memory_size = std.bytes.load_u64_le(kernel, at + 40)
+        if kind != 1 || address < end || address > LINUX_END || memory_size > LINUX_END - address
+            || file_size == 0 || file_size > memory_size || offset > kernel.len()
+            || file_size > kernel.len() - offset || (loads.is_empty() && (address != LINUX_ENTRY || (flags & 1) == 0)) {
+            fail problem("invalid_image", "invalid or overlapping Linux ELF segment $i")
+        }
+        loads.push(LinuxSegment { address, offset, file_size, memory_size })
+        end = address + memory_size
+    }
+    if loads.len() != 4 || end != LINUX_END {
+        fail problem("invalid_image", "unexpected Linux ELF physical layout")
+    }
+    loads
+}
+
+priv fn initrd_address(size: u64) -> u64 fails { Problem } {
+    if size == 0 || size > LINUX_RAM - LINUX_END {
+        fail problem("invalid_image", "initramfs does not fit above the kernel")
+    }
+    (LINUX_RAM - size) / 4096 * 4096
+}
+
+priv fn boot_memory(initrd_size: u64) -> std.bytes.Bytes fails { Problem } {
+    let initrd = initrd_address(initrd_size)?
+    let low = std.bytes.Bytes.zeroed(BOOT_CMD + 4096)
+    low.put_u64_le(BOOT_GDT + 16, 0x00af9b000000ffff)
+    low.put_u64_le(BOOT_GDT + 24, 0x00cf93000000ffff)
+    low.put_u64_le(BOOT_PML4, 0xa003)
+    low.put_u64_le(0xa000, 0xb003)
+    for i in 0..(LINUX_RAM / 0x200000) {
+        low.put_u64_le(0xb000 + i * 8, i * 0x200000 + 0x83)
+    }
+    let args = linux_arguments()
+    if args.is_empty() || args.len() >= 2048 || args.contains("\0") {
+        fail problem("kvm_boot", "invalid Linux command line")
+    }
+    low.copy_from_str(BOOT_CMD, args, 0, args.len())
+    low.put_u16_le(BOOT_PARAMS + 0x1fe, 0xaa55)
+    low.put_u32_le(BOOT_PARAMS + 0x202, 0x53726448)
+    low.put_u16_le(BOOT_PARAMS + 0x206, 0x20c)
+    low.set(BOOT_PARAMS + 0x210, 0xff)
+    low.set(BOOT_PARAMS + 0x211, 1)
+    low.put_u32_le(BOOT_PARAMS + 0x218, initrd.to_u32())
+    low.put_u32_le(BOOT_PARAMS + 0x21c, initrd_size.to_u32())
+    low.put_u32_le(BOOT_PARAMS + 0x228, BOOT_CMD.to_u32())
+    low.put_u32_le(BOOT_PARAMS + 0x230, 0x200000)
+    low.put_u16_le(BOOT_PARAMS + 0x236, 1)
+    low.put_u32_le(BOOT_PARAMS + 0x238, 2047)
+    low.put_u32_le(BOOT_PARAMS + 0x260, (LINUX_END - LINUX_ENTRY).to_u32())
+    low.set(BOOT_PARAMS + 0x1e8, 2)
+    let e820 = BOOT_PARAMS + 0x2d0
+    low.put_u64_le(e820 + 8, 0x9fc00)
+    low.put_u32_le(e820 + 16, 1)
+    low.put_u64_le(e820 + 20, 0x100000)
+    low.put_u64_le(e820 + 28, LINUX_RAM - 0x100000)
+    low.put_u32_le(e820 + 36, 1)
+    low
+}
+
+priv fn load_linux(ram: i64, dir: str) needs { Kvm, std.sys.Fs }
+    fails { Problem, std.sys.IoError, std.os.Errno } {
+    let kernel = pinned_bytes("$dir/kernel", 39232192, kernel_pin())?
+    let initrd = pinned_bytes("$dir/initrd", 1868800, initrd_pin())?
+    let loads = linux_segments(kernel)?
+    let address = initrd_address(initrd.len())?
+    let low = boot_memory(initrd.len())?
+    let _ = Kvm.load(ram, LINUX_RAM, 0, low.view_of(), 0, low.len(), low.len())?
+    for part in loads {
+        let _ = Kvm.load(ram, LINUX_RAM, part.address, kernel, part.offset, part.file_size, part.memory_size)?
+    }
+    let _ = Kvm.load(ram, LINUX_RAM, address, initrd, 0, initrd.len(), initrd.len())?
+}

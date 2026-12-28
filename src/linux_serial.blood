@@ -1,0 +1,141 @@
+namespace sanguis
+
+priv struct BootSerial {
+    divisor: u8 = 1,
+    divisor_high: u8 = 0,
+    line_control: u8 = 3,
+    modem_control: u8 = 0,
+    scratch: u8 = 0,
+    interrupts: u8 = 0,
+    fifo: bool = false,
+    tx_pending: bool = false,
+    irq: bool = false,
+    line: Vec<u8> = [],
+    bytes: u64 = 0,
+    ready_at: u64 = 0,
+    consumed: u64 = 0,
+    restarting: bool = false,
+}
+
+priv fn boot_output(mut uart: BootSerial, byte: u8, now: u64) fails { Problem } {
+    uart.bytes += 1
+    if uart.bytes > 65536 { fail problem("kvm_serial", "Linux serial output limit exceeded") }
+    if byte == '\n' {
+        if uart.line == std.bytes.of_str("SG1 READY") {
+            if uart.ready_at != 0 { fail problem("kvm_serial", "duplicate guest readiness") }
+            uart.ready_at = now
+        } else if std.bytes.starts_with(uart.line, "SG1 ") {
+            fail problem("kvm_serial", "unexpected guest control frame")
+        } else if std.bytes.ends_with(uart.line, "reboot: Restarting system\r") {
+            if uart.ready_at == 0 || uart.consumed != "STOP\n".len() {
+                fail problem("kvm_boot", "Linux restarted before consuming STOP")
+            }
+            uart.restarting = true
+        }
+        uart.line.clear()
+    } else {
+        if uart.line.len() >= 512 { fail problem("kvm_serial", "Linux serial line limit exceeded") }
+        uart.line.push(byte)
+    }
+}
+
+priv fn boot_rx(uart: BootSerial) -> bool {
+    uart.ready_at != 0 && uart.consumed < "STOP\n".len()
+}
+
+priv fn uart_cause(uart: BootSerial) -> u8 {
+    if (uart.interrupts & 1) != 0 && boot_rx(uart) { return 4 }
+    if (uart.interrupts & 2) != 0 && uart.tx_pending { return 2 }
+    1
+}
+
+priv fn uart_read(mut uart: BootSerial, reg: u16) -> u8 {
+    if (uart.line_control & 0x80) != 0 {
+        if reg == 0 { return uart.divisor }
+        if reg == 1 { return uart.divisor_high }
+    }
+    if reg == 0 {
+        if !boot_rx(uart) { return 0 }
+        let byte = "STOP\n".byte(uart.consumed)
+        uart.consumed += 1
+        return byte
+    }
+    if reg == 1 { return uart.interrupts }
+    if reg == 2 {
+        let cause = uart_cause(uart)
+        if cause == 2 { uart.tx_pending = false }
+        return if uart.fifo { 0xc0 | cause } else { cause }
+    }
+    if reg == 3 { return uart.line_control }
+    if reg == 4 { return uart.modem_control }
+    if reg == 5 { return if boot_rx(uart) { 0x61 } else { 0x60 } }
+    if reg == 6 {
+        let control = uart.modem_control
+        if (control & 0x10) == 0 { return 0xb0 }
+        return ((control & 2) << 3) | ((control & 1) << 5) | ((control & 12) << 4)
+    }
+    uart.scratch
+}
+
+priv fn uart_write(mut uart: BootSerial, reg: u16, byte: u8, now: u64) fails { Problem } {
+    if (uart.line_control & 0x80) != 0 {
+        if reg == 0 {
+            uart.divisor = byte
+            return
+        }
+        if reg == 1 {
+            uart.divisor_high = byte
+            return
+        }
+    }
+    if reg == 0 {
+        boot_output(mut uart, byte, now)?
+        uart.tx_pending = true
+    } else if reg == 1 {
+        if (byte & 2) != 0 && (uart.interrupts & 2) == 0 { uart.tx_pending = true }
+        uart.interrupts = byte & 15
+    } else if reg == 2 {
+        uart.fifo = (byte & 1) != 0
+    } else if reg == 3 {
+        uart.line_control = byte
+    } else if reg == 4 {
+        uart.modem_control = byte & 31
+    } else if reg == 7 {
+        uart.scratch = byte
+    }
+}
+
+priv fn linux_port(vm: i32, cpu: KvmCpu, event: KvmExit, mut uart: BootSerial, now: u64) -> bool
+    needs { Kvm } fails { Problem, std.os.Errno } {
+    let port = event.port
+    let serial = port >= KVM_COM1 && port < KVM_COM1 + 8
+    let len = event.width.to_u64() * event.count.to_u64()
+    if event.direction > 1 || (event.width != 1 && event.width != 2 && event.width != 4)
+        || len == 0 || event.offset < KVM_PIO_START || event.offset >= KVM_PIO_END
+        || len > KVM_PIO_END - event.offset || (serial && len != 1) {
+        fail problem("kvm_exit", "invalid Linux port access at $port")
+    }
+    if event.direction == 0 {
+        for i in 0..len {
+            let byte: u8 = if serial { uart_read(mut uart, port - KVM_COM1) }
+                else if port == 0x64 { 0 } else { 0xff }
+            let _ = Kvm.io_byte(cpu.run, cpu.size, event.offset + i, byte.to_i32())?
+        }
+    } else if serial || (port == 0x64 && len == 1) {
+        let byte = Kvm.io_byte(cpu.run, cpu.size, event.offset, -1)?.to_u8()
+        if serial {
+            uart_write(mut uart, port - KVM_COM1, byte, now)?
+        } else if byte == 0xfe {
+            if !uart.restarting {
+                fail problem("kvm_boot", "unexpected reset without a guest restart message")
+            }
+            return true
+        }
+    }
+    let level = uart_cause(uart) != 1
+    if level != uart.irq {
+        let _ = Kvm.irq(vm, 4, if level { 1 } else { 0 })?
+        uart.irq = level
+    }
+    false
+}

@@ -1,0 +1,81 @@
+namespace sanguis
+
+priv const CPUID_CAPACITY: u32 = 256
+priv const CPUID_BYTES: u64 = 8 + 256 * 40
+
+priv fn linux_cpuid(kvm: i32, cpu: i32) needs { Kvm } fails { Problem, std.os.Errno } {
+    let data = std.bytes.Bytes.zeroed(CPUID_BYTES)
+    data.put_u32_le(0, CPUID_CAPACITY)
+    let _ = Kvm.cpuid(kvm, mut data.slice_mut(0, CPUID_BYTES), 0)?
+    let count = std.bytes.load_u32_le(data.view_of(), 0).to_u64()
+    if count == 0 || count > CPUID_CAPACITY.to_u64() { fail problem("kvm_cpu", "invalid supported CPUID count") }
+    let long_mode = false
+    for i in 0..count {
+        let at = 8 + i * 40
+        let leaf = std.bytes.load_u32_le(data.view_of(), at)
+        if leaf == 1 {
+            let ebx = std.bytes.load_u32_le(data.view_of(), at + 16)
+            let ecx = std.bytes.load_u32_le(data.view_of(), at + 20)
+            data.put_u32_le(at + 16, (ebx & 0xffff) | 0x10000)
+            data.put_u32_le(at + 20, ecx | 0x80000000)
+        } else if leaf == 0x80000001 {
+            long_mode = (std.bytes.load_u32_le(data.view_of(), at + 24) & 0x20000000) != 0
+        }
+    }
+    if !long_mode { fail problem("kvm_unavailable", "guest CPUID lacks long mode") }
+    let _ = Kvm.cpuid(cpu, mut data.slice_mut(0, CPUID_BYTES), 1)?
+}
+
+priv fn linux_lapic(cpu: i32) needs { Kvm } fails { std.os.Errno } {
+    let apic = std.bytes.Bytes.zeroed(1024)
+    let _ = Kvm.lapic(cpu, mut apic.slice_mut(0, 1024), 0)?
+    for i in 0..2 {
+        let at = 0x350 + 16 * i
+        let value = std.bytes.load_u32_le(apic.view_of(), at)
+        let delivery: u32 = if i == 0 { 0x700 } else { 0x400 }
+        apic.put_u32_le(at, (value & 0xfffff8ff) | delivery)
+    }
+    let _ = Kvm.lapic(cpu, mut apic.slice_mut(0, 1024), 1)?
+}
+
+priv fn long_mode(mut regs: std.bytes.Bytes) {
+    for i in 0..6 {
+        let at = i * 24
+        regs.put_u64_le(at, 0)
+        regs.put_u32_le(at + 8, 0xffffffff)
+        regs.put_u16_le(at + 12, if i == 0 { 0x10 } else { 0x18 })
+        regs.set(at + 14, if i == 0 { 11 } else { 3 })
+        regs.set(at + 15, 1)
+        regs.set(at + 16, 0)
+        regs.set(at + 17, if i == 0 { 0 } else { 1 })
+        regs.set(at + 18, 1)
+        regs.set(at + 19, if i == 0 { 1 } else { 0 })
+        regs.set(at + 20, 1)
+        regs.set(at + 21, 0)
+        regs.set(at + 22, 0)
+    }
+    regs.put_u64_le(192, BOOT_GDT)
+    regs.put_u16_le(200, 31)
+    regs.put_u64_le(224, 0x80010033)
+    regs.put_u64_le(240, BOOT_PML4)
+    regs.put_u64_le(248, 0x20)
+    regs.put_u64_le(264, 0x500)
+}
+
+priv fn linux_cpu(kvm: i32, cpu: i32) needs { Kvm } fails { Problem, std.os.Errno } {
+    linux_cpuid(kvm, cpu)?
+    linux_lapic(cpu)?
+    let special = std.bytes.Bytes.zeroed(SREG_BYTES)
+    let _ = Kvm.sregs(cpu, mut special.slice_mut(0, SREG_BYTES), 0)?
+    long_mode(mut special)
+    let _ = Kvm.sregs(cpu, mut special.slice_mut(0, SREG_BYTES), 1)?
+    let regs = KvmRegs { rip: LINUX_ENTRY, rsp: 0x8000, rsi: BOOT_PARAMS }
+    let _ = Kvm.regs(cpu, mut regs, 1)?
+    let check = KvmRegs {}
+    let restored = std.bytes.Bytes.zeroed(SREG_BYTES)
+    let _ = Kvm.regs(cpu, mut check, 0)?
+    let _ = Kvm.sregs(cpu, mut restored.slice_mut(0, SREG_BYTES), 0)?
+    if check != regs || restored.view_of() != special.view_of() {
+        fail problem("kvm_cpu", "Linux entry register readback mismatch")
+    }
+}

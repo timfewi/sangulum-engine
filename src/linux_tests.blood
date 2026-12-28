@@ -1,0 +1,109 @@
+namespace sanguis
+
+priv fn test_elf() -> Vec<u8> {
+    let image = Vec.zeroed_u8(512)
+    image.put_u32_le(0, 0x464c457f)
+    image[4] = 2
+    image[5] = 1
+    image[6] = 1
+    image.put_u16_le(16, 2)
+    image.put_u16_le(18, 62)
+    image.put_u32_le(20, 1)
+    image.put_u64_le(24, LINUX_ENTRY)
+    image.put_u64_le(32, 64)
+    image.put_u16_le(52, 64)
+    image.put_u16_le(54, 56)
+    image.put_u16_le(56, 5)
+    for i in 0..4 {
+        let at = 64 + i * 56
+        image.put_u32_le(at, 1)
+        image.put_u32_le(at + 4, 5)
+        image.put_u64_le(at + 8, 448 + i * 16)
+        image.put_u64_le(at + 24, LINUX_ENTRY + i * 4096)
+        image.put_u64_le(at + 32, 16)
+        image.put_u64_le(at + 40, 4096)
+    }
+    image.put_u64_le(64 + 3 * 56 + 24, LINUX_END - 4096)
+    image.put_u32_le(64 + 4 * 56, 4)
+    image
+}
+
+test "Linux ELF checks physical ranges, entry, short files and BSS overlap" {
+    let image = test_elf()
+    let loads = linux_segments(image)?
+    assert loads.len() == 4 && loads[2].address == LINUX_ENTRY + 8192
+    assert loads[3].file_size == 16 && loads[3].memory_size == 4096
+    assert (try linux_segments(image.slice(0, 343))).is_err()
+    assert (try linux_segments(image.slice(0, 511))).is_err()
+    let offsets: Vec<u64> = [24, 32, 64 + 8, 64 + 24, 64 + 32, 64 + 40]
+    for offset in offsets {
+        let bad = image.clone()
+        bad.put_u64_le(offset, std.u64.MAX)
+        assert (try linux_segments(bad)).is_err()
+    }
+    image.put_u64_le(64 + 56 + 24, LINUX_ENTRY + 16)
+    assert (try linux_segments(image)).is_err()
+    image.put_u64_le(64 + 56 + 24, LINUX_ENTRY + 4096)
+    image.put_u32_le(64 + 4, 4)
+    assert (try linux_segments(image)).is_err()
+}
+
+test "Linux entry maps RAM and hands off a bounded initramfs and terminated command line" {
+    assert (try initrd_address(0)).is_err()
+    assert (try initrd_address(LINUX_RAM - LINUX_END + 1)).is_err()
+    assert (try initrd_address(std.u64.MAX)).is_err()
+    assert initrd_address(LINUX_RAM - LINUX_END)? == LINUX_END
+    let low = boot_memory(4097)?
+    assert std.bytes.load_u32_le(low.view_of(), BOOT_PARAMS + 0x218) == LINUX_RAM.to_u32() - 8192
+    assert std.bytes.load_u32_le(low.view_of(), BOOT_PARAMS + 0x21c) == 4097
+    assert std.bytes.load_u32_le(low.view_of(), BOOT_PARAMS + 0x228) == BOOT_CMD.to_u32()
+    let args = "console=ttyS0 reboot=k panic=1 pci=off quiet rdinit=/init\0"
+    assert std.bytes.starts_with(low.view_of()[BOOT_CMD..low.len()], args)
+    assert std.bytes.load_u64_le(low.view_of(), 0xb000 + 47 * 8) == 0x5e00083
+    assert std.bytes.load_u64_le(low.view_of(), 0xb000 + 48 * 8) == 0
+    let regs = std.bytes.Bytes.zeroed(SREG_BYTES)
+    long_mode(mut regs)
+    assert std.bytes.load_u16_le(regs.view_of(), 12) == 0x10
+    assert std.bytes.load_u16_le(regs.view_of(), 36) == 0x18
+    assert std.bytes.load_u64_le(regs.view_of(), 240) == BOOT_PML4
+    assert std.bytes.load_u64_le(regs.view_of(), 264) == 0x500
+}
+
+priv fn feed_boot(mut uart: BootSerial, text: str) fails { Problem } {
+    for i in 0..text.len() { uart_write(mut uart, 0, text.byte(i), 42)? }
+}
+
+test "COM1 gates STOP on a complete guest line and checks restart order" {
+    let uart = BootSerial {}
+    uart_write(mut uart, 1, 1, 1)?
+    feed_boot(mut uart, "kernel: SG1 READY\r\nSG1 READY")?
+    assert !boot_rx(uart) && uart_read(mut uart, 0) == 0 && uart.consumed == 0
+    feed_boot(mut uart, "\n")?
+    assert uart.ready_at == 42 && uart_cause(uart) == 4
+    for i in 0..5 {
+        assert uart_read(mut uart, 0) == "STOP\n".byte(i)
+    }
+    assert !boot_rx(uart) && uart_cause(uart) == 1
+    feed_boot(mut uart, "[ 1.0] reboot: Restarting system\r\n")?
+    assert uart.restarting
+    assert (try feed_boot(mut uart, "SG1 READY\n")).is_err()
+    let early = BootSerial {}
+    assert (try feed_boot(mut early, "SG1 READY\nreboot: Restarting system\r\n")).is_err()
+    let invalid = BootSerial {}
+    assert (try feed_boot(mut invalid, "SG1 READY extra\n")).is_err()
+    assert !boot_rx(invalid)
+}
+
+test "Linux boot requires the in-kernel interrupt controller, timer and CPUID" {
+    linux_extensions(1, 1, 1)?
+    assert (try linux_extensions(0, 1, 1)).is_err()
+    assert (try linux_extensions(1, 0, 1)).is_err()
+    assert (try linux_extensions(1, 1, 0)).is_err()
+}
+
+test "Linux diagnostic rejects image overrides and user workloads" {
+    assert parse(["kvm-boot"], false, [])?.operation == "kvm-boot"
+    assert (try parse(["kvm-boot", "--kernel", "other"], false, [])).is_err()
+    assert (try parse(["kvm-boot"], true, ["id"])).is_err()
+    assert (try parse(["capabilities", "--backend", "kvm-boot"], false, [])).is_err()
+}

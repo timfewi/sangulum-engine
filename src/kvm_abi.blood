@@ -1,7 +1,10 @@
 namespace sanguis
 
+priv const KVM_CAP_IRQCHIP: i32 = 0
 priv const KVM_CAP_USER_MEMORY: i32 = 3
 priv const KVM_CAP_SET_TSS_ADDR: i32 = 4
+priv const KVM_CAP_EXT_CPUID: i32 = 7
+priv const KVM_CAP_PIT2: i32 = 33
 priv const KVM_CAP_IMMEDIATE_EXIT: i32 = 136
 priv const KVM_EXIT_IO: u32 = 2
 priv const KVM_EXIT_HLT: u32 = 5
@@ -51,8 +54,14 @@ priv extern service Kvm {
     fn create_vm(fd: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_vm";
     fn tss(vm: i32, addr: u64) -> i32 fails { std.os.Errno } = "sanguis_kvm_tss";
     fn create_cpu(vm: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_cpu";
+    fn irqchip(vm: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_irqchip";
+    fn pit(vm: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_pit";
+    fn irq(vm: i32, line: u32, level: u32) -> i32 fails { std.os.Errno } = "sanguis_kvm_irq";
+    fn cpuid(fd: i32, mut data: [u8], set: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_cpuid";
+    fn lapic(cpu: i32, mut data: [u8], set: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_lapic";
     fn map(fd: i32, size: u64) -> i64 fails { std.os.Errno } = "sanguis_kvm_map";
     fn unmap(ptr: i64, size: u64) -> i32 fails { std.os.Errno } = "sanguis_kvm_unmap";
+    fn load(ptr: i64, size: u64, at: u64, data: [u8], offset: u64, copied: u64, total: u64) -> i32 fails { std.os.Errno } = "sanguis_kvm_load";
     fn slot(vm: i32, ptr: i64, size: u64) -> i32 fails { std.os.Errno } = "sanguis_kvm_slot";
     fn page(ptr: i64, mut data: [u8], upload: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_page";
     fn regs(cpu: i32, mut regs: KvmRegs, set: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_regs";
@@ -61,4 +70,6 @@ priv extern service Kvm {
     fn run(cpu: i32, ptr: i64, immediate: i32, mut event: KvmExit) -> i32 fails { std.os.Errno } = "sanguis_kvm_run";
     fn io_byte(ptr: i64, size: u64, offset: u64, input: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_byte";
     fn alarm(seconds: u32) -> u32 = "alarm";
+    fn parent() -> i32 = "getppid";
+    fn prctl(option: i32, ...arg: u64) -> i32 fails { std.os.Errno } = "prctl";
 }
