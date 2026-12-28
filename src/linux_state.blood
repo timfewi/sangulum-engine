@@ -1,0 +1,281 @@
+namespace sanguis
+
+priv const KVM_CAP_XSAVE2: i32 = 208
+priv const MSR_CAPACITY: u32 = 1024
+priv const MSR_TSC: u32 = 0x10
+priv const MSR_VP_RUNTIME: u32 = 0x40000010
+priv const MSR_REFERENCE_TIME: u32 = 0x40000020
+
+@derive(std.Json)
+priv struct LinuxProfile {
+    host_boot: str,
+    cpuid: Vec<u8>,
+    indices: Vec<u32>,
+    tsc_khz: u64,
+    xsave_bytes: u64,
+}
+
+@derive(std.Json)
+priv struct LinuxMachine {
+    profile: LinuxProfile,
+    regs: KvmRegs,
+    special: Vec<u8>,
+    debug: Vec<u8>,
+    xcrs: Vec<u8>,
+    xsave: Vec<u8>,
+    msrs: Vec<u8>,
+    cpuid: Vec<u8>,
+    events: Vec<u8>,
+    mp: Vec<u8>,
+    lapic: Vec<u8>,
+    master: Vec<u8>,
+    slave: Vec<u8>,
+    ioapic: Vec<u8>,
+    pit: Vec<u8>,
+    clock: Vec<u8>,
+}
+
+priv fn state_error(message: str) -> Problem {
+    problem("kvm_checkpoint", message)
+}
+
+priv fn state_headers() needs { Kvm } fails { Problem } {
+    if Kvm.state_supported() != 1 { fail problem("kvm_unavailable", "requires KVM XSAVE2 and SREGS2 headers") }
+}
+
+priv fn msr_indices(kvm: i32) -> Vec<u32> needs { Kvm } fails { Problem, std.os.Errno } {
+    let size = 4 + 4 * MSR_CAPACITY.to_u64()
+    let list = Vec.zeroed_u8(size)
+    list.put_u32_le(0, MSR_CAPACITY)
+    let _ = Kvm.indices(kvm, mut list.items.slice_mut(0, size))?
+    let n = std.bytes.load_u32_le(list, 0)
+    if n == 0 || n > MSR_CAPACITY { fail state_error("unsupported KVM MSR count $n") }
+    let indices: Vec<u32> = []
+    for i in 0..n.to_u64() {
+        let index = std.bytes.load_u32_le(list, 4 + i * 4)
+        if indices.contains(index) { fail state_error("duplicate MSR index $index") }
+        indices.push(index)
+    }
+    if !indices.contains(MSR_TSC) { fail problem("kvm_unavailable", "KVM does not expose the guest TSC") }
+    indices
+}
+
+priv fn linux_profile(kvm: i32, vm: i32, cpu: i32) -> LinuxProfile
+    needs { Kvm, std.sys.Fs } fails { Problem, std.os.Errno, std.sys.IoError } {
+    state_headers()?
+    let required: Vec<(i32, str)> = [(105, "CHECK_EXTENSION_VM"), (14, "MP_STATE"), (35, "PIT_STATE2"),
+        (39, "ADJUST_CLOCK"), (41, "VCPU_EVENTS"), (50, "DEBUGREGS"),
+        (55, "XSAVE"), (56, "XCRS"), (61, "GET_TSC_KHZ"), (200, "SREGS2")]
+    for (id, name) in required {
+        if Kvm.cap(kvm, id)? <= 0 { fail problem("kvm_unavailable", "restore requires KVM_CAP_$name") }
+    }
+    let xsave = Kvm.cap(vm, KVM_CAP_XSAVE2)?
+    if xsave < 4096 || xsave > 65536 { fail problem("kvm_unavailable", "unsupported VM XSAVE2 size $xsave") }
+    let khz = Kvm.tsc_khz(cpu) catch {
+        error => fail problem("kvm_unavailable", "KVM_GET_TSC_KHZ: ${error.name()}"),
+    }
+    if khz <= 0 { fail problem("kvm_unavailable", "invalid guest TSC frequency") }
+    let boot = host_boot_id()?
+    LinuxProfile {
+        host_boot: fingerprint(boot), cpuid: linux_cpuid(kvm)?, indices: msr_indices(kvm)?,
+        xsave_bytes: xsave.to_u64(), tsc_khz: khz.to_u64(),
+    }
+}
+
+priv fn host_boot_id() -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let boot = std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") catch {
+        std.Malformed { .. } => fail state_error("invalid host boot ID"),
+        e => fail e,
+    }
+    if !valid_id(boot.trim()) { fail state_error("missing host boot ID") }
+    boot.trim()
+}
+
+priv const STATE_IRQCHIP: u32 = 1
+priv const STATE_PIT: u32 = 2
+priv const STATE_CLOCK: u32 = 3
+priv const STATE_MP: u32 = 4
+priv const STATE_SREGS: u32 = 5
+priv const STATE_DEBUG: u32 = 6
+priv const STATE_XCRS: u32 = 7
+priv const STATE_EVENTS: u32 = 8
+
+priv fn get_part(fd: i32, part: u32, length: u64, chip: u32 = 0) -> Vec<u8>
+    needs { Kvm } fails { Problem } {
+    let data = Vec.zeroed_u8(length)
+    if part == STATE_IRQCHIP { data.put_u32_le(0, chip) }
+    let _ = Kvm.state(fd, part, mut data.items.slice_mut(0, length), 0) catch {
+        error => fail boot_error("read KVM state part $part", error),
+    }
+    data
+}
+
+priv fn set_part(fd: i32, part: u32, data: Vec<u8>) needs { Kvm } fails { Problem } {
+    let bytes = data.clone()
+    let _ = Kvm.state(fd, part, mut bytes.items.slice_mut(0, data.len()), 1) catch {
+        error => fail boot_error("write KVM state part $part", error),
+    }
+}
+
+priv fn check_msr_count(count: i32, indices: Vec<u32>, action: str) fails { Problem } {
+    if count < 0 || count.to_u64() != indices.len() {
+        fail state_error("short KVM $action: $count of ${indices.len()} MSRs")
+    }
+}
+
+priv fn get_msrs(cpu: i32, indices: Vec<u32>) -> Vec<u8> needs { Kvm } fails { Problem, std.os.Errno } {
+    let n = indices.len()
+    let bytes = Vec.zeroed_u8(8 + 16 * n)
+    bytes.put_u32_le(0, n.to_u32())
+    for i in 0..n { bytes.put_u32_le(8 + 16 * i, indices[i]) }
+    let count = Kvm.msrs(cpu, mut bytes.items.slice_mut(0, 8 + 16 * n), 0)?
+    check_msr_count(count, indices, "get")?
+    bytes
+}
+
+priv fn check_linux_machine(s: LinuxMachine, profile: LinuxProfile) fails { Problem } {
+    if s.profile.host_boot != profile.host_boot { fail problem("unsupported_snapshot", "host boot changed") }
+    if s.profile.tsc_khz != profile.tsc_khz { fail problem("unsupported_snapshot", "TSC frequency changed") }
+    if s.profile.indices != profile.indices { fail problem("unsupported_snapshot", "MSR list changed") }
+    if s.profile.xsave_bytes != profile.xsave_bytes { fail problem("unsupported_snapshot", "XSAVE size changed") }
+    if s.profile.cpuid != profile.cpuid { fail problem("unsupported_snapshot", "host CPUID changed") }
+    let n = profile.indices.len()
+    if n == 0 || n > MSR_CAPACITY.to_u64() || !profile.indices.contains(MSR_TSC)
+        || profile.cpuid.len() < 48 || profile.cpuid.len() > CPUID_BYTES
+        || profile.tsc_khz == 0 || profile.tsc_khz > std.i32.MAX.to_u64()
+        || profile.cpuid.len() != 8 + 40 * std.bytes.load_u32_le(profile.cpuid, 0).to_u64()
+        || profile.xsave_bytes < 4096 || profile.xsave_bytes > 65536
+        || s.master.len() != 520 || s.slave.len() != 520 || s.ioapic.len() != 520
+        || s.pit.len() != 112 || s.clock.len() != 48 || s.lapic.len() != 1024
+        || s.mp.len() != 4 || s.special.len() != 320 || s.debug.len() != 128
+        || s.xcrs.len() != 392 || s.events.len() != 64 || s.xsave.len() != profile.xsave_bytes
+        || s.msrs.len() != 8 + n * 16 || s.cpuid.len() != profile.cpuid.len() {
+        fail state_error("invalid KVM state length")
+    }
+    if std.bytes.load_u32_le(s.master, 0) != 0 || std.bytes.load_u32_le(s.slave, 0) != 1
+        || std.bytes.load_u32_le(s.ioapic, 0) != 2 || std.bytes.load_u32_le(s.mp, 0) != 0
+        || std.bytes.load_u32_le(s.xcrs, 0) > 16 || std.bytes.load_u32_le(s.msrs, 0).to_u64() != n
+        || std.bytes.load_u32_le(s.cpuid, 0) != std.bytes.load_u32_le(profile.cpuid, 0) {
+        fail state_error("invalid IRQ chip, MP state or register counts")
+    }
+    if (std.bytes.load_u32_le(s.events, 20) & 4) == 0 {
+        fail problem("kvm_unavailable", "KVM did not provide a valid interrupt shadow")
+    }
+    for i in 0..n {
+        if std.bytes.load_u32_le(s.msrs, 8 + 16 * i) != profile.indices[i] {
+            fail state_error("MSR index mismatch at slot $i")
+        }
+    }
+}
+
+priv fn get_machine(vm: i32, cpu: i32, profile: LinuxProfile) -> LinuxMachine
+    needs { Kvm } fails { Problem, std.os.Errno } {
+    let regs = KvmRegs {}
+    let _ = Kvm.regs(cpu, mut regs, 0)?
+    let lapic = Vec.zeroed_u8(1024)
+    let _ = Kvm.lapic(cpu, mut lapic.items.slice_mut(0, 1024), 0)?
+    let xsave = Vec.zeroed_u8(profile.xsave_bytes)
+    let _ = Kvm.xsave(vm, cpu, mut xsave.items.slice_mut(0, profile.xsave_bytes), 0)?
+    let cpuid = Vec.zeroed_u8(profile.cpuid.len())
+    cpuid.put_u32_le(0, std.bytes.load_u32_le(profile.cpuid, 0))
+    let _ = Kvm.cpuid(cpu, mut cpuid.items.slice_mut(0, profile.cpuid.len()), 2)?
+    let state = LinuxMachine {
+        profile: profile.clone(), regs, lapic, cpuid, xsave,
+        special: get_part(cpu, STATE_SREGS, 320)?, mp: get_part(cpu, STATE_MP, 4)?,
+        debug: get_part(cpu, STATE_DEBUG, 128)?, xcrs: get_part(cpu, STATE_XCRS, 392)?,
+        events: get_part(cpu, STATE_EVENTS, 64)?, pit: get_part(vm, STATE_PIT, 112)?,
+        master: get_part(vm, STATE_IRQCHIP, 520)?, slave: get_part(vm, STATE_IRQCHIP, 520, 1)?,
+        ioapic: get_part(vm, STATE_IRQCHIP, 520, 2)?, clock: get_part(vm, STATE_CLOCK, 48)?,
+        msrs: get_msrs(cpu, profile.indices)?,
+    }
+    check_linux_machine(state, profile)?
+    state
+}
+
+priv fn check_time(name: str, before: u64, after: u64, maximum: u64) fails { Problem } {
+    if after < before || after - before > maximum {
+        fail state_error("$name moved outside restore window")
+    }
+}
+
+priv fn check_readback(s: LinuxMachine, check: LinuxMachine, start: u64, end: u64) fails { Problem } {
+    let elapsed = end - start
+    if elapsed > 6_000_000_000 { fail state_error("state restore exceeded time budget") }
+    let window = elapsed + 10_000_000
+    check_time("kvmclock", std.bytes.load_u64_le(s.clock, 0), std.bytes.load_u64_le(check.clock, 0), window)?
+    for i in 0..s.profile.indices.len() {
+        let id = s.profile.indices[i]
+        let a = std.bytes.load_u64_le(s.msrs, 16 + 16 * i)
+        let b = std.bytes.load_u64_le(check.msrs, 16 + 16 * i)
+        if id == MSR_TSC {
+            check_time("TSC", a, b, (window / 1000 + 1) * s.profile.tsc_khz / 1000)?
+        } else if id == MSR_VP_RUNTIME {
+            check_time("VP runtime", a, b, window / 100)?
+        } else if id == MSR_REFERENCE_TIME {
+            check_time("reference time", a, b, window / 100)?
+        } else if a != b { fail state_error("MSR $id readback mismatch") }
+    }
+    if s.regs != check.regs { fail state_error("general register readback mismatch") }
+    equal_part("CPUID", s.cpuid, check.cpuid)?
+    equal_part("SREGS2", s.special, check.special)?
+    equal_part("DEBUGREGS", s.debug, check.debug)?
+    equal_part("XCRS", s.xcrs, check.xcrs)?
+    equal_part("XSAVE2", s.xsave, check.xsave)?
+    equal_part("MP", s.mp, check.mp)?
+    equal_part("events", s.events, check.events)?
+    equal_part("LAPIC", s.lapic, check.lapic)?
+    equal_part("master PIC", s.master, check.master)?
+    equal_part("slave PIC", s.slave, check.slave)?
+    equal_part("IOAPIC", s.ioapic, check.ioapic)?
+    let pit = check.pit.clone()
+    for channel in 1..3 {
+        let at = channel * 24 + 16
+        let stamp = std.bytes.load_u64_le(pit, at)
+        let prior = std.bytes.load_u64_le(s.pit, at)
+        if stamp < prior || stamp < start || stamp > end {
+            fail state_error("PIT channel $channel reload outside restore window")
+        }
+        pit.put_u64_le(at, prior)
+    }
+    equal_part("PIT", s.pit, pit)?
+}
+
+priv fn equal_part(name: str, a: [u8], b: [u8]) fails { Problem } {
+    if a.len != b.len { fail state_error("$name readback length mismatch") }
+    for i in 0..a.len {
+        if a[i] != b[i] { fail state_error("$name readback mismatch at byte $i") }
+    }
+}
+
+priv fn set_machine(vm: i32, cpu: i32, profile: LinuxProfile, s: LinuxMachine)
+    needs { Kvm, std.sys.Clock } fails { Problem, std.os.Errno } {
+    check_linux_machine(s, profile)?
+    let start = std.sys.Clock.now()
+    let cpuid = profile.cpuid.clone()
+    let _ = Kvm.cpuid(cpu, mut cpuid.items.slice_mut(0, profile.cpuid.len()), 1)?
+    set_part(vm, STATE_PIT, s.pit)?
+    set_part(vm, STATE_IRQCHIP, s.master)?
+    set_part(vm, STATE_IRQCHIP, s.slave)?
+    set_part(vm, STATE_IRQCHIP, s.ioapic)?
+    let clock = s.clock.clone()
+    clock.put_u32_le(8, 0)
+    set_part(vm, STATE_CLOCK, clock)?
+    set_part(cpu, STATE_MP, s.mp)?
+    set_part(cpu, STATE_SREGS, s.special)?
+    let regs = s.regs.clone()
+    let _ = Kvm.regs(cpu, mut regs, 1)?
+    set_part(cpu, STATE_XCRS, s.xcrs)?
+    let xsave = s.xsave.clone()
+    let _ = Kvm.xsave(vm, cpu, mut xsave.items.slice_mut(0, profile.xsave_bytes), 1)?
+    set_part(cpu, STATE_DEBUG, s.debug)?
+    let lapic = s.lapic.clone()
+    let _ = Kvm.lapic(cpu, mut lapic.items.slice_mut(0, 1024), 1)?
+    let msrs = s.msrs.clone()
+    let count = Kvm.msrs(cpu, mut msrs.items.slice_mut(0, s.msrs.len()), 1)?
+    check_msr_count(count, profile.indices, "set")?
+    let events = s.events.clone()
+    events.put_u32_le(20, std.bytes.load_u32_le(s.events, 20) | 3)
+    set_part(cpu, STATE_EVENTS, events)?
+    let check = get_machine(vm, cpu, profile)?
+    check_readback(s, check, start, std.sys.Clock.now())?
+}

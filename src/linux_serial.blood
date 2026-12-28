@@ -1,11 +1,13 @@
 namespace sanguis
 
+@derive(std.Json)
 priv struct SerialCommand {
     nonce: str,
     frame: str,
     expected: str,
 }
 
+@derive(std.Json)
 priv struct BootSerial {
     divisor: u8 = 1,
     divisor_high: u8 = 0,
@@ -26,6 +28,9 @@ priv struct BootSerial {
     input: str = "",
     consumed: u64 = 0,
     restarting: bool = false,
+    checkpoint: bool = false,
+    sequence: u64 = 0,
+    reply: Option<GuestReply> = .None,
 }
 
 priv fn serial_next(mut uart: BootSerial, now: u64) {
@@ -45,6 +50,17 @@ priv fn serial_reply(mut uart: BootSerial, now: u64) fails { Problem } {
     }
     let line = std.text.from_utf8_slice(uart.line) catch {
         std.Malformed { .. } => fail problem("guest_protocol", "invalid serial encoding"),
+    }
+    if uart.checkpoint {
+        if uart.reply.is_some() || uart.sequence >= 2147483647 || uart.commands.len() != 1 {
+            fail problem("guest_protocol", "invalid checkpoint sequence or command count")
+        }
+        let reply = guest_reply(line, uart.commands[0].nonce, uart.instance, uart.sequence + 1)?
+        uart.reply = .Some(move reply)
+        uart.sequence += 1
+        uart.input = ""
+        uart.consumed = 0
+        return
     }
     let reply = guest_reply(line, uart.commands[i].nonce, uart.instance, i + 1)?
     let output = std.text.from_utf8_slice(reply.out) catch {
@@ -75,7 +91,8 @@ priv fn boot_output(mut uart: BootSerial, byte: u8, now: u64) fails { Problem } 
         }
         uart.line.clear()
     } else {
-        if uart.line.len() >= 512 { fail problem("kvm_serial", "Linux serial line limit exceeded") }
+        let limit: u64 = if uart.checkpoint { GUEST_FRAME_LIMIT - 1 } else { 512 }
+        if uart.line.len() >= limit { fail problem("kvm_serial", "Linux serial line limit exceeded") }
         uart.line.push(byte)
     }
 }
@@ -173,10 +190,14 @@ priv fn linux_port(vm: i32, cpu: KvmCpu, event: KvmExit, mut uart: BootSerial, n
             return true
         }
     }
+    uart_irq(vm, mut uart)?
+    false
+}
+
+priv fn uart_irq(vm: i32, mut uart: BootSerial) needs { Kvm } fails { std.os.Errno } {
     let level = uart_cause(uart) != 1
     if level != uart.irq {
         let _ = Kvm.irq(vm, 4, if level { 1 } else { 0 })?
         uart.irq = level
     }
-    false
 }

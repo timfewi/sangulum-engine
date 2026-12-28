@@ -107,3 +107,127 @@ test "Linux diagnostic rejects image overrides and user workloads" {
     assert (try parse(["kvm-boot"], true, ["id"])).is_err()
     assert (try parse(["capabilities", "--backend", "kvm-boot"], false, [])).is_err()
 }
+
+priv fn test_linux_machine() -> LinuxMachine {
+    let cpuid = Vec.zeroed_u8(48)
+    cpuid.put_u32_le(0, 1)
+    let profile = LinuxProfile {
+        host_boot: "host", cpuid: cpuid.clone(), indices: [MSR_TSC, MSR_VP_RUNTIME, MSR_REFERENCE_TIME, 27],
+        xsave_bytes: 4096, tsc_khz: 3000000,
+    }
+    let msrs = Vec.zeroed_u8(72)
+    msrs.put_u32_le(0, 4)
+    for i in 0..4 { msrs.put_u32_le(8 + i * 16, profile.indices[i]) }
+    let events = Vec.zeroed_u8(64)
+    events.put_u32_le(20, 4)
+    let slave = Vec.zeroed_u8(520)
+    slave.put_u32_le(0, 1)
+    let ioapic = Vec.zeroed_u8(520)
+    ioapic.put_u32_le(0, 2)
+    LinuxMachine {
+        profile, cpuid, msrs, events, slave, ioapic, regs: KvmRegs {}, master: Vec.zeroed_u8(520),
+        clock: Vec.zeroed_u8(48), pit: Vec.zeroed_u8(112), lapic: Vec.zeroed_u8(1024), mp: Vec.zeroed_u8(4),
+        special: Vec.zeroed_u8(320), debug: Vec.zeroed_u8(128), xcrs: Vec.zeroed_u8(392), xsave: Vec.zeroed_u8(4096),
+    }
+}
+
+test "Linux restore rejects partial MSR transfers, mismatched hosts and malformed register state" {
+    let s = test_linux_machine()
+    let host = s.profile.clone()
+    check_linux_machine(s, host)?
+    check_msr_count(4, host.indices, "get")?
+    assert (try check_msr_count(3, host.indices, "get")).is_err()
+    assert (try check_msr_count(0, host.indices, "set")).is_err()
+    host.host_boot = "other"
+    assert (try check_linux_machine(s, host)).is_err()
+    host = s.profile.clone()
+    host.cpuid[20] = 1
+    assert (try check_linux_machine(s, host)).is_err()
+    host = s.profile.clone()
+    host.tsc_khz += 1
+    assert (try check_linux_machine(s, host)).is_err()
+    host = s.profile.clone()
+    s.msrs.put_u32_le(8, 999)
+    assert (try check_linux_machine(s, host)).is_err()
+    s.msrs.put_u32_le(8, MSR_TSC)
+    s.events[20] = 0
+    assert (try check_linux_machine(s, host)).is_err()
+    s.events[20] = 4
+    s.xsave = Vec.zeroed_u8(4095)
+    assert (try check_linux_machine(s, host)).is_err()
+}
+
+test "only time registers and the two PIT reload timestamps may advance within bounds" {
+    let s = test_linux_machine()
+    let check = s.clone()
+    check.msrs.put_u64_le(16, 3000000)
+    check.msrs.put_u64_le(32, 5000)
+    check.msrs.put_u64_le(48, 10000)
+    check.clock.put_u64_le(0, 1000000)
+    check.pit.put_u64_le(40, 100)
+    check.pit.put_u64_le(64, 200)
+    check_readback(s, check, 1, 1000001)?
+    assert (try check_time("clock", 3, 2, 10)).is_err()
+    check.msrs.put_u64_le(64, 1)
+    assert (try check_readback(s, check, 1, 1000001)).is_err()
+    check.msrs.put_u64_le(64, 0)
+    check.pit.put_u64_le(64, 2000000)
+    assert (try check_readback(s, check, 1, 1000001)).is_err()
+    check.pit.put_u64_le(64, 200)
+    check.msrs.put_u64_le(16, std.u64.MAX)
+    assert (try check_readback(s, check, 1, 1000001)).is_err()
+}
+
+test "full images bind state, RAM and disk bytes and reject an undrained split queue" {
+    let q = SplitQueue { ready: true, size: 8, desc: 4096, avail: 8192, used: 12288 }
+    let block = BlockDevice { status: 15, version: 1, features: BLOCK_FLUSH, queue: q }
+    let uart = BootSerial { checkpoint: true, ready_at: 1, sequence: 1 }
+    let session = LinuxSession { uart, block, machine: .Some(test_linux_machine()) }
+    let ram = Vec.zeroed_u8(LINUX_RAM)
+    let disk = Vec.zeroed_u8(DISK_BYTES)
+    let image = save_linux(move session, move ram, move disk)?
+    let decoded = decode_linux(image)?
+    image.ram[LINUX_RAM - 1] = 1
+    assert (try decode_linux(image)).is_err()
+    image.ram[LINUX_RAM - 1] = 0
+    image.disk[DISK_BYTES - 1] = 1
+    assert (try decode_linux(image)).is_err()
+    image.disk[DISK_BYTES - 1] = 0
+    image.state.push(" ")
+    assert (try decode_linux(image)).is_err()
+    decoded.format = "unknown"
+    image.state = std.json.encode(decoded)
+    image.sha256 = fingerprint(image.state)
+    assert (try decode_linux(image)).is_err()
+    image.ram.put_u16_le(q.avail + 2, 1)
+    assert (try check_devices(decoded.session, image.ram)).is_err()
+    image.ram.put_u16_le(q.avail + 2, 0)
+    decoded.session.block.queue.index = std.u64.MAX
+    assert (try check_devices(decoded.session, image.ram)).is_err()
+    decoded.session.block.queue.index = 0
+    decoded.session.uart.sequence = std.u64.MAX
+    assert (try check_devices(decoded.session, image.ram)).is_err()
+}
+
+test "checkpoint UART accepts full binary streams exactly once without sending STOP" {
+    let bytes = Vec.zeroed_u8(8192)
+    bytes[8191] = 255
+    let field = "x${std.enc.base64_str(bytes, .Standard)}"
+    let command = SerialCommand { nonce: "request", frame: "input", expected: "" }
+    let uart = BootSerial { instance: "instance", commands: [command], checkpoint: true, sequence: 7, ready_at: 1 }
+    serial_next(mut uart, 0)
+    for i in 0..5 { assert uart_read(mut uart, 0) == "input".byte(i) }
+    let body = "SG1 request instance 8 127 $field $field"
+    feed_boot(mut uart, "$body ${fingerprint(body)}\n")?
+    assert !boot_rx(uart) && uart.stop_at == 0 && uart.sequence == 8
+    let .Some(reply) = uart.reply else { fail state_error("missing binary reply") }
+    assert reply.out == bytes && reply.err == bytes && reply.code == 127
+    assert (try feed_boot(mut uart, "$body ${fingerprint(body)}\n")).is_err()
+}
+
+test "direct restore accepts neither snapshot input nor a backend selection" {
+    assert parse(["kvm-restore"], false, [])?.operation == "kvm-restore"
+    assert (try parse(["kvm-restore", "state"], false, [])).is_err()
+    assert (try parse(["kvm-restore"], true, ["id"])).is_err()
+    assert (try parse(["capabilities", "--backend", "kvm"], false, [])).is_err()
+}

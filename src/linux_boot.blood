@@ -36,9 +36,11 @@ priv struct LinuxBoot {
     duration_ns: u64 = 0,
 }
 
+@derive(std.Json)
 priv struct LinuxSession {
     uart: BootSerial = BootSerial {},
     block: BlockDevice = BlockDevice {},
+    machine: Option<LinuxMachine> = .None,
 }
 
 priv fn boot_loop(vm: i32, cpu: KvmCpu, ram: i64, disk: Option<std.os.BorrowedFd>, mut session: LinuxSession) -> LinuxBoot
@@ -70,6 +72,16 @@ priv fn boot_loop(vm: i32, cpu: KvmCpu, ram: i64, disk: Option<std.os.BorrowedFd
         if waiting && session.uart.ready_at != 0 && !session.uart.commands.is_empty() {
             check_block_ready(session.block)?
         }
+        if session.uart.reply.is_some() {
+            if runs == 200000 { fail problem("kvm_timeout", "no remaining KVM run for I/O drain") }
+            drain_io(cpu)?
+            return LinuxBoot {
+                kernel_sha256: kernel_pin(), initrd_sha256: initrd_pin(), command_line: linux_arguments(true),
+                serial: "SG1", serial_bytes: session.uart.bytes, stop_bytes: 0, exit: "sg1_checkpoint",
+                runs: runs + 1, ready_ns: if session.uart.sequence == 1 { session.uart.ready_at - start } else { 0 },
+                shutdown_ns: 0,
+            }
+        }
         if reset {
             return LinuxBoot {
                 kernel_sha256: kernel_pin(), initrd_sha256: initrd_pin(), command_line: linux_arguments(disk.is_some()),
@@ -80,8 +92,8 @@ priv fn boot_loop(vm: i32, cpu: KvmCpu, ram: i64, disk: Option<std.os.BorrowedFd
     }
 }
 
-priv fn boot_machine(kvm: i32, ram: i64, size: u64, disk: Option<std.os.BorrowedFd>, mut session: LinuxSession) -> LinuxBoot
-    needs { Kvm, std.os.Libc, std.sys.Clock } fails { Problem, std.os.Errno } {
+priv fn boot_machine(kvm: i32, ram: i64, size: u64, disk: Option<std.os.BorrowedFd>, mut session: LinuxSession, resume: bool = false) -> LinuxBoot
+    needs { Kvm, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Problem, std.os.Errno, std.sys.IoError } {
     let vm = std.os.from_raw(Kvm.create_vm(kvm) catch {
         error => fail boot_error("KVM_CREATE_VM", error),
     })
@@ -96,9 +108,19 @@ priv fn boot_machine(kvm: i32, ram: i64, size: u64, disk: Option<std.os.Borrowed
     })
     defer std.os.close_quiet(move vcpu)
     let cpu = vcpu.borrow().raw_fd()
-    linux_cpu(kvm, cpu) catch {
-        std.os.Errno { code } => fail problem("kvm_io", "Linux vCPU setup failed (errno $code)"),
-        error => fail error,
+    let profile: Option<LinuxProfile> = if session.uart.checkpoint { .Some(linux_profile(kvm, fd, cpu)?) } else { .None }
+    if resume {
+        let .Some(saved) = session.machine else { fail state_error("missing saved machine") }
+        let .Some(host) = profile else { fail state_error("missing host profile") }
+        set_machine(fd, cpu, host, saved)?
+        serial_next(mut session.uart, 0)
+        uart_irq(fd, mut session.uart)?
+    } else {
+        if session.machine.is_some() || session.uart.sequence != 0 { fail state_error("attempted cold boot of a checkpoint") }
+        linux_cpu(kvm, cpu) catch {
+            std.os.Errno { code } => fail problem("kvm_io", "Linux vCPU setup failed (errno $code)"),
+            error => fail error,
+        }
     }
     let run = Kvm.map(cpu, size)?
     let proof = boot_loop(fd, KvmCpu { fd: cpu, run, size }, ram, disk, mut session) catch {
@@ -108,15 +130,27 @@ priv fn boot_machine(kvm: i32, ram: i64, size: u64, disk: Option<std.os.Borrowed
         },
     }
     let _ = Kvm.unmap(run, size)?
+    if profile is .Some(host) {
+        if proof.exit != "sg1_checkpoint" { fail state_error("guest stopped outside the checkpoint boundary") }
+        if session.block.irq || session.block.io.interrupts != session.block.io.acknowledgements {
+            fail state_error("block interrupt still pending at checkpoint")
+        }
+        session.machine = .Some(get_machine(fd, cpu, host)?)
+    }
     proof
 }
 
-priv fn boot_pinned(kvm: i32, dir: str, disk: Option<std.os.BorrowedFd>, mut session: LinuxSession) -> LinuxBoot
-    needs { Kvm, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Problem, std.os.Errno, std.sys.IoError } {
+priv fn linux_run_size(kvm: i32) -> u64 needs { Kvm } fails { Problem, std.os.Errno } {
     let _ = check_kvm_api(kvm)?
     linux_extensions(Kvm.cap(kvm, KVM_CAP_IRQCHIP)?, Kvm.cap(kvm, KVM_CAP_PIT2)?, Kvm.cap(kvm, KVM_CAP_EXT_CPUID)?)?
     let size = Kvm.run_size(kvm)?.to_u64()
     check_run_size(size)?
+    size
+}
+
+priv fn boot_pinned(kvm: i32, dir: str, disk: Option<std.os.BorrowedFd>, mut session: LinuxSession) -> LinuxBoot
+    needs { Kvm, std.os.Libc, std.sys.Clock, std.sys.Fs } fails { Problem, std.os.Errno, std.sys.IoError } {
+    let size = linux_run_size(kvm)?
     let ram = Kvm.map(-1, LINUX_RAM)?
     let proof = try {
         load_linux(ram, dir, disk.is_some())?
@@ -135,7 +169,7 @@ priv fn linux_worker(parent: str, op: str) -> u8
     needs { Kvm, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Process, std.sys.Random } {
     let proof = try {
         check_kvm_host()?
-        arm_watchdog(if op == "kvm-disk" { 30 } else { 10 })?
+        arm_watchdog(if op == "kvm-boot" { 10 } else { 30 })?
         defer cancel_alarm()
         let _ = Kvm.prctl(PR_SET_PDEATHSIG, std.sys.SIGKILL.to_u64()) catch {
             error => fail problem("kvm_unavailable", "cannot bind boot worker to client: ${error.name()}"),
@@ -145,7 +179,9 @@ priv fn linux_worker(parent: str, op: str) -> u8
         defer std.sys.Fs.close_quiet(move device)
         let dir = boot_directory()?
         let kvm = device.borrow().raw_fd()
-        if op == "kvm-disk" {
+        if op == "kvm-restore" {
+            std.json.encode(restore_witness(kvm, dir)?)
+        } else if op == "kvm-disk" {
             std.json.encode(disk_witness(kvm, dir)?)
         } else {
             let session = LinuxSession {}
@@ -162,8 +198,14 @@ priv fn linux_worker(parent: str, op: str) -> u8
 
 priv fn linux_operation(op: str) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
     let cmd = std.sys.command("/proc/self/exe")
-    cmd.args = [if op == "kvm-disk" { "__kvm_disk" } else { "__kvm_boot" }, "${std.os.current_pid()}"]
-    cmd.timeout_ns = if op == "kvm-disk" { 32_000_000_000 } else { 12_000_000_000 }
+    let worker = match op {
+        "kvm-boot" => "__kvm_boot",
+        "kvm-disk" => "__kvm_disk",
+        "kvm-restore" => "__kvm_restore",
+        _ => fail problem("usage", "unknown Linux diagnostic"),
+    }
+    cmd.args = [worker, "${std.os.current_pid()}"]
+    cmd.timeout_ns = if op == "kvm-boot" { 12_000_000_000 } else { 32_000_000_000 }
     let result = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { kind: .TimedOut, .. } => fail problem("kvm_timeout", "Linux boot worker timed out"),
         error => fail error,

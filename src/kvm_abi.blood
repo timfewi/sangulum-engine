@@ -50,6 +50,12 @@ priv struct KvmExit {
 
 priv extern service Kvm {
     fn supported() -> i32 = "sanguis_kvm_supported";
+    fn state_supported() -> i32 = "sanguis_kvm_state_supported";
+    fn tsc_khz(cpu: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_tsc_khz";
+    fn indices(kvm: i32, mut data: [u8]) -> i32 fails { std.os.Errno } = "sanguis_kvm_indices";
+    fn msrs(cpu: i32, mut data: [u8], set: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_msrs";
+    fn xsave(vm: i32, cpu: i32, mut data: [u8], set: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_xsave";
+    fn state(fd: i32, part: u32, mut data: [u8], set: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_state";
     fn api(fd: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_api";
     fn cap(fd: i32, id: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_cap";
     fn run_size(fd: i32) -> i32 fails { std.os.Errno } = "sanguis_kvm_size";

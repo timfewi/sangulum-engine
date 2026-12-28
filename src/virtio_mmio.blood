@@ -4,7 +4,7 @@ priv const BLOCK_BASE: u64 = 0xc0001000
 priv const BLOCK_IRQ: u32 = 5
 priv const BLOCK_FLUSH: u32 = 1 << 9
 
-@derive(std.Json)
+@derive(std.Json, Eq)
 priv struct BlockStats {
     mmio: u64 = 0,
     kicks: u64 = 0,
@@ -17,6 +17,7 @@ priv struct BlockStats {
     written_bytes: u64 = 0,
 }
 
+@derive(std.Json)
 priv struct BlockDevice {
     status: u32 = 0,
     device_word: u32 = 0,

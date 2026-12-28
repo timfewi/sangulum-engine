@@ -3,7 +3,7 @@ namespace sanguis
 priv const CPUID_CAPACITY: u32 = 256
 priv const CPUID_BYTES: u64 = 8 + 256 * 40
 
-priv fn linux_cpuid(kvm: i32, cpu: i32) needs { Kvm } fails { Problem, std.os.Errno } {
+priv fn linux_cpuid(kvm: i32) -> Vec<u8> needs { Kvm } fails { Problem, std.os.Errno } {
     let data = std.bytes.Bytes.zeroed(CPUID_BYTES)
     data.put_u32_le(0, CPUID_CAPACITY)
     let _ = Kvm.cpuid(kvm, mut data.slice_mut(0, CPUID_BYTES), 0)?
@@ -18,12 +18,14 @@ priv fn linux_cpuid(kvm: i32, cpu: i32) needs { Kvm } fails { Problem, std.os.Er
             let ecx = std.bytes.load_u32_le(data.view_of(), at + 20)
             data.put_u32_le(at + 16, (ebx & 0xffff) | 0x10000)
             data.put_u32_le(at + 20, ecx | 0x80000000)
+        } else if leaf == 0xb || leaf == 0x1f {
+            data.put_u32_le(at + 24, 0)
         } else if leaf == 0x80000001 {
             long_mode = (std.bytes.load_u32_le(data.view_of(), at + 24) & 0x20000000) != 0
         }
     }
     if !long_mode { fail problem("kvm_unavailable", "guest CPUID lacks long mode") }
-    let _ = Kvm.cpuid(cpu, mut data.slice_mut(0, CPUID_BYTES), 1)?
+    std.bytes.Bytes.into_vec(move data).slice(0, 8 + count * 40)
 }
 
 priv fn linux_lapic(cpu: i32) needs { Kvm } fails { std.os.Errno } {
@@ -63,7 +65,8 @@ priv fn long_mode(mut regs: std.bytes.Bytes) {
 }
 
 priv fn linux_cpu(kvm: i32, cpu: i32) needs { Kvm } fails { Problem, std.os.Errno } {
-    linux_cpuid(kvm, cpu)?
+    let data = linux_cpuid(kvm)?
+    let _ = Kvm.cpuid(cpu, mut data.items.slice_mut(0, data.len()), 1)?
     linux_lapic(cpu)?
     let special = std.bytes.Bytes.zeroed(SREG_BYTES)
     let _ = Kvm.sregs(cpu, mut special.slice_mut(0, SREG_BYTES), 0)?

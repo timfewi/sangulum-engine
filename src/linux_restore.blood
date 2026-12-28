@@ -1,0 +1,149 @@
+namespace sanguis
+
+@derive(std.Json)
+priv struct RestoreStep {
+    name: str,
+    source_sha256: str,
+    state_sha256: str,
+    ram_sha256: str,
+    disk_sha256: str,
+    state_bytes: u64,
+    instance: str,
+    sequence: u64,
+    boot_id: str,
+    ram_value: str,
+    value: u64,
+    program_sha256: str,
+    queue_index: u64,
+    runs: u64,
+    serial_bytes: u64,
+    io: BlockStats,
+    ready_ns: u64,
+    prepare_ns: u64,
+    machine_ns: u64,
+    guest_ns: u64,
+    save_ns: u64,
+}
+
+@derive(std.Json)
+priv struct RestoreProof {
+    schema_version: u64 = 1,
+    operation: str = "kvm-restore",
+    ok: bool = true,
+    experimental: bool = true,
+    architecture: str = "x86_64",
+    format: str = LINUX_FORMAT,
+    drain: str = "immediate_exit/EINTR",
+    vcpus: u64 = 1,
+    memory_mib: u64 = LINUX_MIB,
+    disk_bytes: u64 = DISK_BYTES,
+    kernel_sha256: str,
+    initrd_sha256: str,
+    command_line: str,
+    msr_count: u64 = 0,
+    cpuid_count: u64 = 0,
+    tsc_khz: u64 = 0,
+    xsave_bytes: u64 = 0,
+    steps: Vec<RestoreStep> = [],
+    duration_ns: u64 = 0,
+}
+
+priv fn restore_script(value: u64, resume: bool, write: bool) -> str {
+    let probe = "cat /tmp/branch value\nresult=0\n./tiny || result=$$?\necho \"$$result\"\nsha256sum tiny\n"
+    let script = "cat /proc/sys/kernel/random/boot_id\necho \"$$SANGUIS_INSTANCE_ID $$SANGUIS_SEQUENCE\"\n"
+    if resume {
+        script.push(probe)
+    } else {
+        script.push("test ! -e /tmp/branch\ntest ! -e tiny\ncat value\nsha256sum tiny.c\n")
+    }
+    if write {
+        script.push("tcc -nostdlib -static -DVALUE=$value tiny.c -o tiny\n")
+        script.push("echo \"$$SANGUIS_INSTANCE_ID\" >/tmp/branch\n")
+        script.push("printf 'sanguis-disk-value=$value\\n' | dd of=value conv=notrunc 2>/dev/null\n")
+        script.push(probe)
+    }
+    script
+}
+
+priv fn probe_output(ram: str, value: u64, digest: str) -> str {
+    "$ram\n${marker(value)}$value\n$digest  tiny\n"
+}
+
+priv fn restore_step(kvm: i32, dir: str, image: LinuxImage, name: str, value: u64, write: bool,
+    at: u64, mut proof: RestoreProof) -> LinuxImage
+    needs { Kvm, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc }
+    fails { Problem, std.os.Errno, std.sys.IoError } {
+    let resume = !proof.steps.is_empty()
+    let id = fresh_id()?
+    let sequence: u64 = 1
+    let prior = "${marker(41)}${fingerprint(tiny_source())}  tiny.c\n"
+    let ram_value = id.clone()
+    for step in proof.steps {
+        if step.instance == id { fail state_error("duplicate restore instance") }
+        if step.state_sha256 == image.sha256 {
+            sequence = step.sequence + 1
+            prior = probe_output(step.ram_value, step.value, step.program_sha256)
+            if !write { ram_value = step.ram_value.clone() }
+        }
+    }
+    if resume && sequence == 1 { fail state_error("unknown parent checkpoint") }
+    let command = disk_command(id, restore_script(value, resume, write), "")?
+    let result = checkpoint_run(kvm, dir, image, resume, id, move command)?
+    check_block_io(result.io, false)?
+    let output = std.text.from_utf8_slice(result.reply.out) catch {
+        std.Malformed { .. } => fail state_error("malformed restore witness output"),
+    }
+    if result.reply.code != 0 || !result.reply.err.is_empty() {
+        fail problem("guest_command", "$name command failed with status ${result.reply.code}")
+    }
+    let lines = output.lines()
+    if lines.len() < 3 || !valid_id(lines[0]) || (resume && lines[0] != proof.steps[0].boot_id) {
+        fail state_error("guest boot ID missing or changed on $name")
+    }
+    let program = lines[lines.len() - 1].split(" ")[0].clone()
+    let expected = "${lines[0]}\n$id $sequence\n$prior"
+    if write { expected.push(probe_output(ram_value, value, program)) }
+    if program.len() != 64 || (try std.enc.hex_decode_vec(program)).is_err() || output != expected {
+        fail state_error("unexpected RAM, sequence or executable on $name")
+    }
+    let saved = decode_linux(result.image)?
+    let .Some(machine) = saved.session.machine else { fail state_error("missing saved CPU") }
+    if saved.session.uart.sequence != sequence
+        || !std.bytes.starts_with(result.image.disk.view_of()[at..DISK_BYTES], marker(value)) {
+        fail state_error("host disk or sequence mismatch on $name")
+    }
+    if !resume {
+        proof.msr_count = machine.profile.indices.len()
+        proof.cpuid_count = std.bytes.load_u32_le(machine.profile.cpuid, 0).to_u64()
+        proof.tsc_khz = machine.profile.tsc_khz
+        proof.xsave_bytes = machine.profile.xsave_bytes
+    }
+    proof.steps.push(RestoreStep {
+        name: name.clone(), source_sha256: image.sha256.clone(), state_sha256: result.image.sha256.clone(),
+        ram_sha256: saved.ram_sha256, disk_sha256: saved.disk_sha256, state_bytes: result.image.state.len(),
+        instance: id, sequence, boot_id: lines[0].clone(), ram_value, value, program_sha256: program,
+        queue_index: saved.session.block.queue.index, runs: result.runs, serial_bytes: result.serial_bytes,
+        io: result.io, ready_ns: result.ready_ns, prepare_ns: result.prepare_ns, machine_ns: result.machine_ns,
+        save_ns: result.save_ns, guest_ns: result.guest_ns,
+    })
+    result.image
+}
+
+priv fn restore_witness(kvm: i32, dir: str) -> RestoreProof
+    needs { Kvm, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Process }
+    fails { Problem, std.os.Errno, std.sys.IoError } {
+    state_headers()?
+    let fixture = LinuxImage { disk: disk_fixture(dir)? }
+    let at = std.bytes.find(fixture.disk, 0, DISK_BYTES, marker(41))
+    if at == DISK_BYTES || std.bytes.find(fixture.disk, at + 1, DISK_BYTES, marker(41)) != DISK_BYTES {
+        fail state_error("missing unique fixture marker")
+    }
+    let proof = RestoreProof { kernel_sha256: kernel_pin(), initrd_sha256: initrd_pin(), command_line: linux_arguments(true) }
+    let parent = restore_step(kvm, dir, fixture, "parent", 41, true, at, mut proof)?
+    let left = restore_step(kvm, dir, parent, "left", 42, true, at, mut proof)?
+    let right = restore_step(kvm, dir, parent, "right", 43, true, at, mut proof)?
+    let _ = restore_step(kvm, dir, left, "left-probe", 42, false, at, mut proof)?
+    let _ = restore_step(kvm, dir, right, "right-probe", 43, false, at, mut proof)?
+    let _ = restore_step(kvm, dir, parent, "parent-probe", 41, false, at, mut proof)?
+    proof
+}

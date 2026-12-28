@@ -4,7 +4,7 @@ priv const QUEUE_MAX: u64 = 128
 priv const DISK_BYTES: u64 = 32 * 1024 * 1024
 priv const REQUEST_MAX: u64 = 1024 * 1024
 
-@derive(Copy)
+@derive(Copy, std.Json)
 priv struct SplitQueue {
     size: u64 = 0,
     desc: u64 = LINUX_RAM,
@@ -197,7 +197,7 @@ priv fn service_queue(ram: i64, disk: std.os.BorrowedFd, mut q: SplitQueue, mut 
         transfer_block(ram, disk, req, mut io)?
         guest_write(ram, req.chain[req.chain.len() - 1].at, "\0")?
         guest_write(ram, q.used + 4 + 8 * (q.index % q.size), used_entry(req))?
-        q.index += 1
+        q.index = (q.index + 1) % 65536
     }
     let index = Vec.zeroed_u8(2)
     index.put_u16_le(0, (q.index % 65536).to_u16())

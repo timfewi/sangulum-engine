@@ -76,6 +76,11 @@ test-kvm-boot *args:
 test-kvm-disk *args:
     @python3 -B tests/kvm_disk.py "$@"
 
+# Verify full same-host Linux checkpoints and independent KVM continuations.
+[group('Development')]
+test-kvm-restore *args:
+    @python3 -B tests/kvm_restore.py "$@"
+
 # Compare observed, concurrent and cached builds using the compiled CLI.
 [group('Development')]
 measure:

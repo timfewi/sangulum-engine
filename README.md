@@ -72,6 +72,13 @@ file descriptors. Run `sanguis kvm-disk --json` or `just test-kvm-disk`.
 The guest builds and runs a fixed TinyCC program on two independent disks
 and runs it again after cold boots. All disks are temporary.
 
+With the same bundle, run `sanguis kvm-restore --json` or
+`just test-kvm-restore` for the [full Linux checkpoint check](docs/cli-v1.md#experimental-direct-linux-restore).
+It needs a readable host boot ID, stable guest TSC frequency and KVM
+state support including SREGS2 and XSAVE2. One boot produces two writable
+forks. Each fork and the original resume in fresh VMs on the same host.
+The images are private, temporary and contain duplicated guest entropy.
+
 These diagnostics accept no user commands, provide no execution backend
 and require no `SANGUIS_HOME`.
 Directory builds and tests require neither KVM headers nor a KVM device.

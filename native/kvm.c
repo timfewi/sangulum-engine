@@ -34,6 +34,7 @@ _Static_assert(sizeof(struct kvm_cpuid2) == 8 && sizeof(struct kvm_cpuid_entry2)
                "x86 CPUID layout");
 
 int sanguis_kvm_supported(void) { return 1; }
+#define SANGUIS_KVM_HOST 1
 int sanguis_kvm_api(int fd) { return ioctl(fd, KVM_GET_API_VERSION, 0); }
 int sanguis_kvm_cap(int fd, int cap) { return ioctl(fd, KVM_CHECK_EXTENSION, cap); }
 int sanguis_kvm_size(int fd) { return ioctl(fd, KVM_GET_VCPU_MMAP_SIZE, 0); }
@@ -56,9 +57,17 @@ int sanguis_kvm_cpuid(int fd, uint8_t *bytes, size_t len, int set) {
     uint32_t count;
     if (len < sizeof(struct kvm_cpuid2)) { errno = EINVAL; return -1; }
     memcpy(&count, bytes, sizeof(count));
-    if (count > (len - sizeof(struct kvm_cpuid2)) / sizeof(struct kvm_cpuid_entry2)) {
+    if (len != sizeof(struct kvm_cpuid2) + (size_t)count * sizeof(struct kvm_cpuid_entry2)) {
         errno = EINVAL;
         return -1;
+    }
+    if (set == 2) {
+#ifdef KVM_GET_CPUID2
+        return ioctl(fd, KVM_GET_CPUID2, bytes);
+#else
+        errno = ENOTSUP;
+        return -1;
+#endif
     }
     return ioctl(fd, set ? KVM_SET_CPUID2 : KVM_GET_SUPPORTED_CPUID, bytes);
 }
@@ -198,4 +207,79 @@ int sanguis_kvm_sregs(int cpu, uint8_t *bytes, size_t len, int set) { return -1;
 int sanguis_kvm_cs(uint8_t *bytes, size_t len, uint64_t base, uint16_t selector) { return -1; }
 int sanguis_kvm_run(int cpu, int64_t ptr, int immediate, struct sanguis_exit *out) { return -1; }
 int sanguis_kvm_byte(int64_t ptr, size_t len, uint64_t offset, int input) { return -1; }
+#endif
+
+#if defined(SANGUIS_KVM_HOST) && defined(KVM_GET_XSAVE2) && defined(KVM_SET_XSAVE) && defined(KVM_CAP_XSAVE2) && \
+    defined(KVM_GET_SREGS2) && defined(KVM_SET_SREGS2) && defined(KVM_GET_CPUID2) && \
+    defined(KVM_GET_TSC_KHZ) && defined(KVM_GET_XCRS) && defined(KVM_SET_XCRS) && \
+    defined(KVM_GET_VCPU_EVENTS) && defined(KVM_SET_VCPU_EVENTS) && defined(KVM_VCPUEVENT_VALID_SHADOW) && \
+    defined(KVM_GET_PIT2) && defined(KVM_SET_PIT2) && defined(KVM_GET_CLOCK) && defined(KVM_SET_CLOCK) && \
+    defined(KVM_GET_DEBUGREGS) && defined(KVM_SET_DEBUGREGS) && defined(KVM_GET_MP_STATE) && defined(KVM_SET_MP_STATE) && \
+    defined(KVM_GET_IRQCHIP) && defined(KVM_SET_IRQCHIP) && defined(KVM_GET_MSR_INDEX_LIST) && \
+    defined(KVM_GET_MSRS) && defined(KVM_SET_MSRS)
+_Static_assert(sizeof(struct kvm_msr_list) == 4 && sizeof(struct kvm_msrs) == 8 &&
+               sizeof(struct kvm_msr_entry) == 16 && offsetof(struct kvm_msr_entry, data) == 8,
+               "x86 MSR layout");
+_Static_assert(offsetof(struct kvm_clock_data, flags) == 8 &&
+               offsetof(struct kvm_pit_channel_state, count_load_time) == 16 &&
+               sizeof(struct kvm_pit_channel_state) == 24, "x86 clock layout");
+_Static_assert(offsetof(struct kvm_vcpu_events, flags) == 20 &&
+               KVM_VCPUEVENT_VALID_NMI_PENDING == 1 && KVM_VCPUEVENT_VALID_SIPI_VECTOR == 2 &&
+               KVM_VCPUEVENT_VALID_SHADOW == 4, "x86 event layout");
+
+int sanguis_kvm_state_supported(void) { return 1; }
+int sanguis_kvm_tsc_khz(int cpu) { return ioctl(cpu, KVM_GET_TSC_KHZ, 0); }
+
+int sanguis_kvm_indices(int fd, uint8_t *bytes, size_t len) {
+    uint32_t count;
+    if (len < sizeof(count)) { errno = EINVAL; return -1; }
+    memcpy(&count, bytes, sizeof(count));
+    if (len != sizeof(count) + (size_t)count * sizeof(uint32_t)) { errno = EINVAL; return -1; }
+    return ioctl(fd, KVM_GET_MSR_INDEX_LIST, bytes);
+}
+
+int sanguis_kvm_msrs(int cpu, uint8_t *bytes, size_t len, int set) {
+    uint32_t count;
+    if (len < sizeof(struct kvm_msrs)) { errno = EINVAL; return -1; }
+    memcpy(&count, bytes, sizeof(count));
+    if (len != sizeof(struct kvm_msrs) + (size_t)count * sizeof(struct kvm_msr_entry)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return ioctl(cpu, set ? KVM_SET_MSRS : KVM_GET_MSRS, bytes);
+}
+
+int sanguis_kvm_xsave(int vm, int cpu, uint8_t *bytes, size_t len, int set) {
+    int size = ioctl(vm, KVM_CHECK_EXTENSION, KVM_CAP_XSAVE2);
+    if (size < 0) return -1;
+    if (len < sizeof(struct kvm_xsave) || len != (size_t)size) { errno = EINVAL; return -1; }
+    return ioctl(cpu, set ? KVM_SET_XSAVE : KVM_GET_XSAVE2, bytes);
+}
+
+int sanguis_kvm_state(int fd, uint32_t part, uint8_t *bytes, size_t len, int set) {
+#define STATE(id, type, name) \
+    case id: \
+        if (len != sizeof(struct type)) break; \
+        return ioctl(fd, set ? KVM_SET_##name : KVM_GET_##name, bytes)
+    switch (part) {
+        STATE(1, kvm_irqchip, IRQCHIP);
+        STATE(2, kvm_pit_state2, PIT2);
+        STATE(3, kvm_clock_data, CLOCK);
+        STATE(4, kvm_mp_state, MP_STATE);
+        STATE(5, kvm_sregs2, SREGS2);
+        STATE(6, kvm_debugregs, DEBUGREGS);
+        STATE(7, kvm_xcrs, XCRS);
+        STATE(8, kvm_vcpu_events, VCPU_EVENTS);
+    }
+#undef STATE
+    errno = EINVAL;
+    return -1;
+}
+#else
+int sanguis_kvm_state_supported(void) { return 0; }
+int sanguis_kvm_tsc_khz(int cpu) { return -1; }
+int sanguis_kvm_indices(int fd, uint8_t *bytes, size_t len) { return -1; }
+int sanguis_kvm_msrs(int cpu, uint8_t *bytes, size_t len, int set) { return -1; }
+int sanguis_kvm_xsave(int vm, int cpu, uint8_t *bytes, size_t len, int set) { return -1; }
+int sanguis_kvm_state(int fd, uint32_t part, uint8_t *bytes, size_t len, int set) { return -1; }
 #endif

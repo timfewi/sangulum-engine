@@ -1,5 +1,8 @@
 namespace sanguis
 
+priv const GUEST_FRAME_LIMIT: u64 = 32768
+
+@derive(std.Json)
 priv struct GuestReply {
     code: u8,
     out: Vec<u8>,
@@ -29,7 +32,7 @@ priv fn guest_line(mut child: std.sys.IoChild) -> str needs { std.sys.Clock } fa
         if child.read_stdout_within(mut buffer, 15_000_000_000 - elapsed)? == 0 {
             fail problem("guest_protocol", "guest exited before completing its response")
         }
-        if buffer.len() > 32768 { fail problem("guest_limit", "guest frame too large") }
+        if buffer.len() > GUEST_FRAME_LIMIT { fail problem("guest_limit", "guest frame too large") }
         if buffer.view_of()[buffer.len() - 1] != '\n' { continue }
         let text = buffer.to_str() catch {
             std.Malformed { .. } => fail problem("guest_protocol", "invalid serial encoding"),

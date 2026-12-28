@@ -1,0 +1,163 @@
+namespace sanguis
+
+priv const LINUX_FORMAT: str = "kvm-x86_64-linux-full-v1"
+priv const LINUX_STATE_MAX: u64 = 524288
+
+priv struct LinuxImage {
+    state: str = "",
+    sha256: str = "",
+    ram: Vec<u8> = [],
+    disk: Vec<u8>,
+}
+
+@derive(std.Json)
+priv struct LinuxManifest {
+    format: str,
+    kernel_sha256: str,
+    initrd_sha256: str,
+    command_line: str,
+    ram_sha256: str,
+    disk_sha256: str,
+    session: LinuxSession,
+}
+
+priv struct CheckpointResult {
+    image: LinuxImage,
+    reply: GuestReply,
+    io: BlockStats,
+    runs: u64,
+    serial_bytes: u64,
+    ready_ns: u64,
+    prepare_ns: u64,
+    machine_ns: u64,
+    save_ns: u64,
+    guest_ns: u64,
+}
+
+priv fn full_digest(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn check_devices(session: LinuxSession, ram: [u8]) fails { Problem } {
+    let uart = session.uart
+    if !uart.checkpoint || uart.sequence == 0 || uart.sequence > 2147483647
+        || uart.ready_at != 1 || uart.stop_at != 0 || uart.restarting || uart.bytes != 0
+        || !uart.line.is_empty() || !uart.input.is_empty() || uart.consumed != 0
+        || !uart.instance.is_empty() || !uart.commands.is_empty() || !uart.replies.is_empty()
+        || uart.reply.is_some() || uart.interrupts > 15 || uart.modem_control > 31
+        || uart.irq != (uart_cause(uart) != 1) {
+        fail state_error("invalid stopped UART or SG1 sequence")
+    }
+    let dev = session.block
+    check_block_ready(dev)?
+    if dev.irq || dev.version != 1 || dev.features != BLOCK_FLUSH || dev.queue.index >= 65536
+        || dev.io != (BlockStats {}) || ram.len != LINUX_RAM {
+        fail state_error("invalid stopped virtio device")
+    }
+    let q = dev.queue
+    let _ = queue_layout(q)?
+    let pending = available_count(q, std.bytes.load_u16_le(ram, q.avail + 2), std.bytes.load_u16_le(ram, q.used + 2))?
+    if pending != 0 { fail state_error("unserviced block request at checkpoint") }
+}
+
+priv fn decode_linux(image: LinuxImage) -> LinuxManifest fails { Problem } {
+    if image.state.is_empty() || image.state.len() > LINUX_STATE_MAX || image.ram.len() != LINUX_RAM
+        || image.disk.len() != DISK_BYTES || fingerprint(image.state) != image.sha256 {
+        fail problem("invalid_image", "invalid full image length or state digest")
+    }
+    let manifest = std.json.decode<LinuxManifest>(image.state) catch {
+        std.json.Bad { .. } => fail problem("invalid_image", "invalid Linux state encoding"),
+    }
+    if manifest.format != LINUX_FORMAT || manifest.kernel_sha256 != kernel_pin()
+        || manifest.initrd_sha256 != initrd_pin() || manifest.command_line != linux_arguments(true) {
+        fail problem("unsupported_snapshot", "incompatible Linux image format or boot inputs")
+    }
+    if std.json.encode(manifest) != image.state
+        || full_digest(image.ram) != manifest.ram_sha256 || full_digest(image.disk) != manifest.disk_sha256 {
+        fail problem("invalid_image", "inconsistent CPU, device, memory or disk image")
+    }
+    check_devices(manifest.session, image.ram)?
+    let .Some(machine) = manifest.session.machine else { fail state_error("missing saved CPU") }
+    check_linux_machine(machine, machine.profile)?
+    manifest
+}
+
+priv fn save_linux(move session: LinuxSession, move ram: Vec<u8>, move disk: Vec<u8>) -> LinuxImage fails { Problem } {
+    if disk.len() != DISK_BYTES || session.machine.is_none() { fail state_error("incomplete Linux image") }
+    check_devices(session, ram)?
+    let state = std.json.encode(LinuxManifest {
+        format: LINUX_FORMAT, kernel_sha256: kernel_pin(), initrd_sha256: initrd_pin(), command_line: linux_arguments(true),
+        ram_sha256: full_digest(ram), disk_sha256: full_digest(disk), session: move session,
+    })
+    if state.len() > LINUX_STATE_MAX { fail state_error("Linux state too large") }
+    let sha256 = fingerprint(state)
+    LinuxImage { state, sha256, ram: move ram, disk: move disk }
+}
+
+priv fn checkpoint_run(kvm: i32, dir: str, image: LinuxImage, resume: bool, id: str, move command: SerialCommand)
+    -> CheckpointResult needs { Kvm, std.os.Libc, std.sys.Fs, std.sys.Clock }
+    fails { Problem, std.os.Errno, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let size = linux_run_size(kvm)?
+    let session = if resume {
+        decode_linux(image)?.session
+    } else {
+        if !image.state.is_empty() || !image.ram.is_empty() || !image.sha256.is_empty() || image.disk.len() != DISK_BYTES {
+            fail state_error("cold start requires only an initial disk")
+        }
+        LinuxSession { uart: BootSerial { checkpoint: true } }
+    }
+    if session.uart.sequence >= 2147483647 { fail state_error("SG1 sequence exhausted") }
+    let prior_clock = if session.machine is .Some(source) { std.bytes.load_u64_le(source.clock, 0) } else { 0 }
+    session.uart.instance = id.clone()
+    session.uart.commands.push(move command)
+    let disk = private_file()?
+    defer std.os.close_quiet(move disk)
+    std.os.write_all(disk, image.disk)?
+    let ram = Kvm.map(-1, LINUX_RAM)?
+    let before_run: u64 = 0
+    let after_run: u64 = 0
+    let memory: Vec<u8> = []
+    let boot = try {
+        if resume {
+            let _ = Kvm.load(ram, LINUX_RAM, 0, image.ram, 0, LINUX_RAM, LINUX_RAM)?
+        } else {
+            load_linux(ram, dir, true)?
+        }
+        before_run = std.sys.Clock.now()
+        let report = boot_machine(kvm, ram, size, .Some(disk.borrow()), mut session, resume)?
+        after_run = std.sys.Clock.now()
+        memory = Vec.zeroed_u8(LINUX_RAM)
+        let _ = Kvm.read(ram, LINUX_RAM, 0, mut memory.items.slice_mut(0, LINUX_RAM))?
+        report
+    } catch {
+        error => {
+            let _ = Kvm.unmap(ram, LINUX_RAM)?
+            fail error
+        },
+    }
+    let _ = Kvm.unmap(ram, LINUX_RAM)?
+    let _ = Kvm.flush(disk.borrow().raw_fd())?
+    if std.sys.Fs.stat_fd(disk)?.len != DISK_BYTES { fail state_error("disk length changed") }
+    let storage = std.sys.Fs.read_exact_at(disk, 0, DISK_BYTES)?
+    let .Some(reply) = session.uart.reply else { fail state_error("missing SG1 reply") }
+    let .Some(machine) = session.machine else { fail state_error("missing saved CPU") }
+    let clock = std.bytes.load_u64_le(machine.clock, 0)
+    if resume {
+        check_time("resumed kvmclock", prior_clock, clock, after_run - before_run + 10_000_000)?
+        if clock == prior_clock { fail state_error("resumed kvmclock did not advance") }
+    }
+    session.uart.reply = .None
+    session.uart.commands.clear()
+    session.uart.instance = ""
+    session.uart.ready_at = 1
+    session.uart.bytes = 0
+    let io = session.block.io.clone()
+    session.block.io = BlockStats {}
+    let saved = save_linux(move session, move memory, move storage)?
+    CheckpointResult {
+        image: move saved, reply, io, runs: boot.runs, serial_bytes: boot.serial_bytes, ready_ns: boot.ready_ns,
+        prepare_ns: before_run - start, machine_ns: after_run - before_run, save_ns: std.sys.Clock.now() - after_run,
+        guest_ns: if resume { clock - prior_clock } else { 0 },
+    }
+}

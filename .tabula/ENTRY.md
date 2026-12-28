@@ -69,23 +69,25 @@ against both backends. These checks are opt-in.
 ## Experimental direct KVM diagnostics
 
 [Blood](../src/kvm_abi.blood) binds [ioctls and memory](../native/kvm.c).
-Arm64 and headerless builds report unavailable. The [self-test](../src/kvm.blood)
-drains I/O before two independent restores. [Bounds](../src/kvm_tests.blood)
-and [hardware](../tests/kvm.py) tests cover it.
+The [self-test](../src/kvm.blood) drains I/O before two restores.
+[Bounds](../src/kvm_tests.blood) and [hardware](../tests/kvm.py) tests cover it.
 
-The [Linux worker](../src/linux_boot.blood) owns watchdogs and teardown.
-The [loader](../src/linux_loader.blood) checks [pins](../src/vm.blood) and
-physical ranges. [CPU setup](../src/linux_cpu.blood) enters long mode.
-[COM1](../src/linux_serial.blood) checks READY, replies and reset.
-[Boot tests](../src/linux_tests.blood) and [live checks](../tests/kvm_boot.py)
-cover framing and cancellation.
+The [worker](../src/linux_boot.blood) owns watchdogs and teardown;
+the [loader](../src/linux_loader.blood) checks [pins](../src/vm.blood).
+[CPU setup](../src/linux_cpu.blood) enters long mode. [COM1](../src/linux_serial.blood)
+gates commands on READY. [Live checks](../tests/kvm_boot.py) cover shutdown.
 
-The [disk witness](../src/linux_disk.blood) distinguishes pinned host `mkfs`
-launch and format failures. Fixed SG1 commands check private disks across
-cold boots. [MMIO](../src/virtio_mmio.blood) owns negotiation
-and IRQs; the [split queue](../src/virtio_queue.blood) checks DMA and sectors.
-[Unit tests](../src/virtio_tests.blood) reject malformed requests.
-`just test-kvm-disk` [checks writes](../tests/kvm_disk.py) outside the guest.
+The [disk witness](../src/linux_disk.blood) runs pinned `mkfs` on the host.
+[MMIO](../src/virtio_mmio.blood) handles IRQs; the [queue](../src/virtio_queue.blood)
+checks DMA. Tests cover [bounds](../src/virtio_tests.blood) and [writes](../tests/kvm_disk.py).
+
+## Direct Linux restore
+
+[Full images](../src/linux_image.blood) bind drained SG1 devices, RAM,
+disk and [KVM state](../src/linux_state.blood) to one host boot.
+[Restores](../src/linux_restore.blood) check RAM and disk forks.
+[Linux tests](../src/linux_tests.blood) cover framing and corruption;
+`just test-kvm-restore` checks [live forks](../tests/kvm_restore.py).
 
 ## Checkpoints and replay
 

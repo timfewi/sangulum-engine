@@ -33,6 +33,7 @@ and opaque IDs for comparisons. Unknown options and invalid names fail.
 - `kvm-selftest [--hold-ms N] --json` is a separate [experimental diagnostic](#experimental-direct-kvm-self-test).
 - `kvm-boot --json` checks [direct Linux boot and shutdown](#experimental-direct-linux-boot).
 - `kvm-disk --json` runs a fixed [private disk witness](#experimental-direct-disk-witness).
+- `kvm-restore --json` checks [full Linux checkpoint and fork continuation](#experimental-direct-linux-restore).
 - `prepare` and `capabilities` default to `directory`. `fork`, `checkpoint`,
   `exec`, `inspect` and `drop` inherit the named object's backend. On these
   operations `--backend` asserts a match (`backend_mismatch` otherwise).
@@ -279,6 +280,88 @@ and the client a 32-second timeout. Invalid MMIO, queue and block requests
 abort with `kvm_mmio`, `kvm_queue` or `kvm_block`. Missing disk evidence,
 unexpected command results and failed I/O return `kvm_disk`, `guest_command`
 or `kvm_io` (exit 1). The client never retries through another backend.
+
+## Experimental direct Linux restore
+
+`sanguis kvm-restore --json` uses the [disk witness](#experimental-direct-disk-witness)
+bundle, host prerequisites, boot arguments and single-vCPU configuration.
+It accepts no operands, commands, snapshot paths or image overrides.
+It runs locally without `SANGUIS_HOME`. This diagnostic does not register
+a backend. Run `just test-kvm-restore` on a KVM host with permission to
+inspect the worker's `/proc` descriptors.
+
+The worker boots once, compiles and runs the fixture with value 41, and
+writes an instance marker to `/tmp` in the initramfs. The pinned guest
+checks for background children, syncs and unmounts the disk before replying.
+After a complete, validated SG1 reply, the monitor leaves COM1 input empty.
+It completes the last port operation with [KVM_RUN and immediate_exit](https://docs.kernel.org/virt/kvm/api.html#the-kvm-run-structure),
+requires `EINTR`, and saves the stopped state. It requires a drained block
+queue, balanced block interrupts and a successful backing-file flush.
+It destroys the vCPU and VM before running another command.
+
+Each continuation gets fresh private RAM, a new anonymous disk containing
+the entire saved image, and a new VM. The two forks independently verify
+the original `/tmp` marker, boot ID, executable hash, result and disk
+marker before writing 42 and 43 respectively. Both updated images and
+the original resume again without recompiling. One boot ID spans all
+six commands, with a fresh host-generated instance and nonce per command.
+The sequence is local to the lineage: 1, 2, 2, 3, 3, 2. A new READY or
+an unexpected reset fails the operation. There is no cold boot retry.
+
+### Full image contract
+
+`kvm-x86_64-linux-full-v1` is an internal same-host format for the trusted
+guest only. It binds a canonical JSON state record (at most 512 KiB) to
+exactly 96 MiB of RAM and 32 MiB of disk via SHA-256. A separate digest
+covers the state record. The monitor verifies lengths and digests before
+restoring. The image contains bytes, not process pointers, mapped addresses
+on the host or open file descriptors. The CLI retains no image after exit.
+
+- Require the same host boot ID, kernel and initrd pins, command line,
+  single-vCPU CPUID configuration, ordered KVM MSR list, guest TSC
+  frequency and VM-reported XSAVE2 length. The guest APIC ID is zero
+  regardless of which host core runs the monitor. Limits are 256 CPUID
+  entries, 1,024 MSR indices and 4,096 to 65,536 bytes of extended state.
+- Capture general registers, SREGS2, debug registers, MP state, XCRs and
+  XSAVE2 (including FP state), vCPU events with valid interrupt shadow,
+  LAPIC, both PICs, IOAPIC, PIT2, KVM clock and all enumerated MSRs.
+  Require full transfer counts and fresh readback before guest execution.
+  Restore the saved virtual clock without adding the paused wall interval.
+  Check clock, TSC, [virtual processor runtime and reference time](https://github.com/torvalds/linux/blob/master/arch/x86/kvm/hyperv.c)
+  against the restore interval with a 10 ms margin. Other MSRs must match
+  exactly. [KVM reloads PIT channels 1 and 2](https://github.com/torvalds/linux/blob/master/arch/x86/kvm/i8254.c);
+  their load timestamps must fall inside the restore interval.
+- Preserve UART registers and interrupt state, negotiated block features,
+  queue geometry and the wrapping 16-bit index. Check both rings against
+  RAM. Discard completed request data and reset per-command counters.
+  The SG1 sequence cannot exceed 2,147,483,647. Each run retains the
+  six-second, 200,000-run and 256 MiB transfer budgets. SG1 uses the
+  shared 3,400-byte request payload and 8,192-byte per-stream limits.
+  Worker and client timeouts are 30 and 32 seconds.
+
+**Trust boundary:** hashes detect corruption, not malicious replacements.
+There is no snapshot import interface. RAM and disk can contain secrets.
+Forking duplicates guest random-generator state, cached randomness,
+credentials and other in-memory identities. Different host request IDs
+do not reseed the guest. Keep these images private and do not rely on
+independently generated guest secrets across restored siblings.
+
+Success JSON includes the format, image sizing, boot inputs, discovered
+`cpuid_count`, `msr_count`, `tsc_khz`, `xsave_bytes`, `drain`, `steps`
+and supervised `duration_ns`. Each step reports the source and new state
+hashes, RAM and disk hashes, state size, instance, boot ID, RAM marker,
+sequence, executable digest and verified value. `runs` includes the drain.
+`io` counts only that command's block activity. `prepare_ns` includes
+input validation and copying; `machine_ns` includes VM setup, execution,
+state capture and teardown; `save_ns` includes copying and encoding the
+output image. `guest_ns` measures restored KVM clock progress; it is zero
+on cold boot. `ready_ns` is zero on restores. Total time also includes
+formatting and independent output checks.
+
+Exit 1 includes `kvm_unavailable` for missing capabilities, `invalid_image`
+for a digest failure, `unsupported_snapshot` for incompatible inputs and
+`kvm_checkpoint` for rejected state, partial transfers or readback failures.
+The disk witness errors also apply. Invalid arguments return exit 2.
 
 ## Checkpoints and replay (additive v1 operations)
 

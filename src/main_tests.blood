@@ -18,6 +18,7 @@ test "help lists the available options" {
         assert help.contains("kvm-selftest")
         assert help.contains("kvm-boot")
         assert help.contains("kvm-disk")
+        assert help.contains("kvm-restore")
         assert help.contains("--help")
         assert help.contains("--version")
         assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
