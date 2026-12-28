@@ -57,7 +57,9 @@ interrupted processes, not hardware failures.
 
 [Snapshots](../src/snapshot.blood) record a resolved Git commit and the
 SHA-256 of its Git archive, validate links and seal the resulting data
-read-only. Export attributes apply and gitlinks omit contents. GNU cp
+read-only. `ls-tree` and `archive` run from the same source directory.
+Planning counts the selected prefix before export attributes and rechecks
+larger archives before extraction. Gitlinks omit contents. GNU cp
 tries `--reflink=always` or copies with `--reflink=never` into fresh storage.
 Only the fork becomes writable. The [runner](../src/runner.blood) copies
 branch inputs before launch, redirects declared paths and records logs and

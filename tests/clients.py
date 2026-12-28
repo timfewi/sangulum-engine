@@ -1081,6 +1081,95 @@ class Admission(ClientCase):
         self.assertEqual(self.table.stat().st_ino, before.st_ino)
         self.assertEqual(self.table.stat().st_size, before.st_size)
 
+    def prefix_source(self, files):
+        def git(*args, data=b""):
+            return subprocess.check_output(["git", "-C", self.source, *args], input=data).decode().strip()
+
+        def tree(*entries):
+            return git("mktree", data=("\n".join(entries) + "\n").encode())
+
+        prefix = self.source / "packages" / "sample λ"
+        prefix.mkdir(parents=True)
+        entries = []
+        for name, mode, data in files:
+            blob = git("hash-object", "-w", "--stdin", data=data)
+            entries.append(f"{mode} blob {blob}\t{name}")
+        selected = tree(*entries, f"160000 commit {self.revision}\tmodule")
+        sibling = git("hash-object", "-w", "--stdin", data=bytes(2 << 20))
+        packages = tree(f"040000 tree {selected}\t{prefix.name}", f"100644 blob {sibling}\tother")
+        root = tree(f"040000 tree {packages}\tpackages")
+        revision = git("-c", "user.name=Test", "-c", "user.email=test@example.org",
+                       "commit-tree", root, "-m", "Archive input")
+        return prefix, revision
+
+    def assert_import_unpublished(self):
+        for directory in ("objects", "names", "pending"):
+            self.assertFalse(list((self.state / directory).iterdir()), directory)
+        self.counters(0, 0, 0, 0)
+
+    def test_import_budget_follows_archive_prefix(self):
+        attributes = b"ignored export-ignore\nrevision export-subst\n"
+        prefix, revision = self.prefix_source([
+            (".gitattributes", "100644", attributes),
+            ("ignored", "100644", bytes(512 << 10)),
+            ("revision", "100644", b"$Format:%H$\n"),
+            ("link", "120000", b"revision"),
+            ("binary", "100755", b"\x00\xff\n"),
+        ])
+        (prefix / "revision").write_text("uncommitted")
+        args = ["--rev", revision[:16], "--name", "base"]
+        self.call(*self.limit_args(disk=2, job_disk=1))
+        self.assertIn("disk", self.limited("prepare", "--source", prefix, *args))
+        self.assert_import_unpublished()
+        self.call(*self.limit_args(disk=3, job_disk=1))
+        self.assertIn("disk", self.limited("prepare", "--source", self.source, *args))
+        self.assert_import_unpublished()
+        base = self.call("prepare", "--source", prefix, *args)
+        self.counters(0, 0, 0, 0)
+        archive = subprocess.check_output(["git", "-C", prefix, "archive", "--format=tar", revision])
+        self.assertEqual(base["revision"], revision)
+        self.assertEqual(base["archive_sha256"], hashlib.sha256(archive).hexdigest())
+        work = Path(base["workspace_path"])
+        self.assertEqual({p.name for p in work.iterdir()}, {".gitattributes", "revision", "link", "binary", "module"})
+        self.assertEqual((work / ".gitattributes").read_bytes(), attributes)
+        self.assertEqual((work / "revision").read_bytes(), f"{revision}\n".encode())
+        self.assertEqual(os.readlink(work / "link"), "revision")
+        self.assertEqual((work / "binary").read_bytes(), b"\x00\xff\n")
+        self.assertTrue((work / "binary").stat().st_mode & 0o100)
+        self.assertFalse(list((work / "module").iterdir()))
+
+    def test_prefix_absent_at_revision_exports_empty_archive(self):
+        prefix = self.source / "fixtures/absent λ"
+        prefix.mkdir()
+        (prefix / "untracked").touch()
+        self.call(*self.limit_args(disk=2, job_disk=1))
+        base = self.call("prepare", "--source", prefix, "--rev", "HEAD", "--name", "base")
+        archive = subprocess.check_output(["git", "-C", prefix, "archive", "--format=tar", self.revision])
+        self.assertEqual(base["revision"], self.revision)
+        self.assertEqual(base["archive_sha256"], hashlib.sha256(archive).hexdigest())
+        self.assertFalse(list(Path(base["workspace_path"]).iterdir()))
+        self.counters(0, 0, 0, 0)
+
+    def test_prefix_rejects_link_to_parent(self):
+        prefix, revision = self.prefix_source([("outside", "120000", b"..")])
+        self.call(*self.limit_args(disk=3, job_disk=1))
+        result = self.call("prepare", "--source", prefix, "--rev", revision, "--name", "base", code=1)
+        self.assertEqual(result["error"]["code"], "unsafe_path")
+        self.assert_import_unpublished()
+
+    def test_prefix_replans_expanded_archive(self):
+        prefix, revision = self.prefix_source([
+            (".gitattributes", "100644", b"expanded export-subst\n"),
+            ("expanded", "100644", b"$Format:%H$\n" * 14000),
+        ])
+        args = ["prepare", "--source", prefix, "--rev", revision, "--name", "base"]
+        self.call(*self.limit_args(disk=2, job_disk=1))
+        self.assertIn("disk", self.limited(*args))
+        self.assert_import_unpublished()
+        self.call(*self.limit_args(disk=3, job_disk=1))
+        work = Path(self.call(*args)["workspace_path"])
+        self.assertEqual((work / "expanded").read_bytes(), f"{revision}\n".encode() * 14000)
+
     def test_damaged_live_slot_is_not_treated_as_free(self):
         self.call(*self.limit_args(workers=2))
         empty = self.table.read_bytes()

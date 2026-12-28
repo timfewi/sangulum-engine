@@ -94,7 +94,7 @@ priv fn import_commit(home: str, req: Request, root: str, mut report: Report)
     report.revision = tool(git)?
     let estimate: u64 = 0
     if req.slot.is_some() {
-        git.args = ["ls-tree", "-r", "-t", "--full-tree", "--format=%(objectsize)", report.revision.clone()]
+        git.args = ["ls-tree", "-r", "-t", "--format=%(objectsize)", report.revision.clone()]
         estimate = import_estimate(tool(git)?)?
         plan_writes(home, req, estimate.saturating_add(estimate))?
     }

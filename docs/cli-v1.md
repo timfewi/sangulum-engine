@@ -43,7 +43,9 @@ and opaque IDs for comparisons. Unknown options and invalid names fail.
   treat `workspace_path` and paths in `env` as opaque guest paths. Only
   `run.stdout_path` and `run.stderr_path` locate host logs.
 - `prepare` requires `--source`, `--rev`, `--name`. It imports a local Git
-  commit with `git archive`, excluding uncommitted changes and `.git`.
+  commit with `git archive` from the source directory, excluding
+  uncommitted changes and `.git`. A subdirectory becomes the workspace
+  root. If its prefix is absent at that commit, Git exports an empty tree.
   Archive attributes apply; submodule contents are not fetched (see
   [source identity](#source-identity)). Executable
   files and internal relative symlinks are supported. Absolute or escaping
@@ -154,8 +156,11 @@ even for reflinks. Add 64 KiB for metadata before rounding up to MiB:
 - `exec` adds the input copy **plus the existing name manifest length** to
   the command estimate, rounding the copy and manifest together. `replay`
   adds two input trees (writable copy and capture) with one metadata allowance.
-- Git import estimates archive and extraction together, then checks for a
-  larger archive. Declared builds add package staging to command writes.
+- Git import estimates archive and extraction together from the resolved
+  revision under `--source`. A nested source excludes sibling trees but
+  still counts tracked entries omitted by `export-ignore`. If the actual
+  archive is larger than estimated, admission rechecks it before extraction.
+  Declared builds add package staging to command writes.
   Reservations retain the largest charge so far. Delivery checks the
   remaining program, log and potential cache copies against gross storage
   and other slots, without adding the completed command's writes again.
