@@ -94,8 +94,6 @@ priv fn compare(home: str, req: Request, mut result: Query)
     if left.backend != "directory" {
         fail problem("unsupported", "VM snapshots cannot be compared as host directories")
     }
-    wait_runner(home, left.name)?
-    wait_runner(home, right.name)?
     require_roots(object_path(home, left.name, left.id))?
     require_roots(object_path(home, right.name, right.id))?
     result.changes = changes(home, left.workspace_path, right.workspace_path)?

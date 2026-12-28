@@ -48,8 +48,8 @@ and opaque IDs for comparisons. Unknown options and invalid names fail.
   [source identity](#source-identity)). Executable
   files and internal relative symlinks are supported. Absolute or escaping
   links, special files and hard-linked setup outputs are rejected. Successful
-  setup publishes a read-only base. Failure before publication leaves the name
-  available for retry.
+  setup publishes a read-only base. Retry an unpublished name after any
+  surviving setup command has stopped.
 - `fork BASE --name BRANCH` copies the base's workspace and captured roots
   into independent writable storage. `--copy auto` (default) tries reflinks
   then falls back to a full copy. `--copy full` forces a full copy.
@@ -98,9 +98,19 @@ nanoseconds. `env` applies to ordinary commands on that object. Named builds
 use a separate private job described below. An executed setup is a base
 run. Failed preparation has no usable workspace or retained logs.
 Read logs before dropping the branch. Command output never enters JSON stdout.
-When the CLI is killed, there may be no response. Inspect the branch after
-the runner releases its lease. An interrupted run has `exit_code: null`,
-`finished_at_ns: 0` and `duration_ns: 0`; its logs may be incomplete.
+When the CLI is killed, there may be no response. If the directory supervisor
+dies before confirming completion, a surviving CLI returns `runner_lost`
+(exit 1). The branch retains an `interrupted` run with `exit_code: null`,
+`finished_at_ns: 0` and `duration_ns: 0`. Its logs may be incomplete; no
+digests or replay record are published for that loss. A command that exits
+137 under a healthy supervisor is an ordinary `failed` run and can be replayed.
+
+The command can outlive both the CLI and supervisor. While it holds its
+leases, operations on the affected name (including `inspect`, `checkpoint`,
+`diff`, `export` and `drop`) and both GC modes can return `busy`. Other names
+remain usable. Wait for `inspect` to succeed before reading logs or editing
+the branch. Interrupted setup and replay leave no published name; recovery
+skips the pending object until its writers stop.
 
 The runner sets `BLOOD_DB`, `BLOOD_CACHE_DIR`, `BLOOD_PKG_CACHE`,
 `XDG_CACHE_HOME`, `TMPDIR` and `SANGUIS_OUTPUT_DIR` under the object's data
@@ -111,9 +121,14 @@ are removed. Use `env KEY=value ...` after `--` for explicit overrides.
 With `backend: "directory"` only `filesystem_snapshot` is true.
 There is no process or VM isolation. `unmanaged_paths` names potentially
 shared locations, not a trace of accesses. Host tools, `HOME`, other
-environment and undeclared paths can be shared. Keep commands in the
-foreground: the supervisor terminates the
-command's process group on client loss, not processes in separate sessions.
+environment and undeclared paths can be shared. Use trusted foreground
+commands only. A live supervisor terminates the command's process group
+on client loss. Recovery relies on inherited Linux file locks, independent
+of stdout and stderr. Keep the inherited descriptors open and locked until
+all writers finish. A wrapper that closes descriptors in its children must
+stay alive and wait for them. Detached writers, processes escaping the group
+and tools that discard the last lock descriptor while still writing are
+unsupported. A stuck holder can keep the name and GC busy indefinitely.
 Do not pass secrets in argv. Use relative build outputs or
 `SANGUIS_OUTPUT_DIR`. Copied caches can be path-sensitive; check actual tool
 behavior rather than assuming a warm hit.
@@ -560,7 +575,7 @@ abandoned patch staging directories. For example, preview retirement with
 `gc --dry-run --expire tuned`, then use `gc --collect --expire tuned` to
 retire it and collect other unreferenced data. Both require an idle catalog.
 Dry-run skips pending cleanup. Collection and ordinary commands first recover
-interrupted publication and deletion. Coordinate direct edits externally.
+idle pending publications and deletions. Coordinate direct edits externally.
 
 ### Source identity
 
@@ -660,11 +675,18 @@ Every subscriber imports its own archive. Identical eligible builds overlap
 at a shared job, with `no_active_job` or `key_absent` on a cold start.
 The first subscriber to collect a result records the run. Others report
 `concurrent_build` or `shared_build_failed`. A failed build returns nonzero
-and publishes no base or artifact. Killing a subscriber drops its lease;
-the detached worker cancels the command group when the last lease disappears.
-Retry an interrupted request, including `worker_lost`, with an unpublished
-name. `gc --dry-run` includes abandoned job IDs; `gc --collect` removes
-these jobs and stale subscriptions only with an idle catalog.
+and publishes no base or artifact. Killing a subscriber drops only its lease;
+the live worker cancels the command group when the last lease disappears.
+
+If the worker dies without a result, subscribers receive `worker_lost`
+(exit 1). A surviving compiler can finish writing its private job but cannot
+publish a result, base or cached artifact. Its inherited locks protect the
+job from GC and keep the key reserved for `coalesce`, `artifact` and `verify`.
+An immediate replacement build may return `busy`; retry with an unpublished
+name after the compiler stops. Explicit `verify` builds need the key to
+themselves and cannot join or be joined. `observe` and ineligible builds
+remain independent. With an idle catalog, `gc --dry-run` includes abandoned
+job IDs and `gc --collect` removes those jobs and stale subscriptions.
 
 Artifact reads validate metadata, mode, size and digest, then verify a
 separate copy. A `verified_artifact` hit is a byte check, not a rebuild.

@@ -34,28 +34,40 @@ priv fn status(exit: std.sys.Exit) -> u8 {
     }
 }
 
+@derive(std.Json)
+priv struct CommandExit {
+    code: u8,
+    launch_error: str = "",
+}
+
 priv fn supervise(home: str, args: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
-    let lease = std.sys.Fs.lock_path("$home/runners/${args[1]}")?
-    defer std.sys.Fs.Lock.release(move lease)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let catalog = inherited_lock(home, .Shared, "catalog")?
+    defer std.sys.Fs.close_quiet(move catalog)
+    let lease = inherited_lock("$home/runners", .ExclusiveNonBlocking, args[1])?
+    defer std.sys.Fs.close_quiet(move lease)
     if std.os.term_poll(0, 0, 0) != 0 {
         return 130
     }
+    let receipt = "${object_path(home, args[1], args[2])}/logs/${args[3]}.exit"
     let cmd = std.sys.command(args[4])
     cmd.args = args.slice(5, args.len())
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true,
     }) catch {
         error => {
-            let root = object_path(home, args[1], args[2])
-            std.sys.Fs.write_atomic("$root/logs/${args[3]}.launch", std.text.show(error.kind))?
-            fail error
+            let reason = std.text.show(error.kind)
+            std.sys.Stdio.eprintln("sanguis: ${error.path}: $reason")
+            std.sys.Fs.write_atomic(receipt, std.json.encode(CommandExit { code: 127, launch_error: reason }))?
+            return 0
         },
     }
     defer std.sys.IoChild.abort(move child)
     loop {
         if child.wait_within(20_000_000)? is .Some(exit) {
-            return status(exit)
+            if exit is .Unknown { return 1 }
+            std.sys.Fs.write_atomic(receipt, std.json.encode(CommandExit { code: status(exit) }))?
+            return 0
         }
         if std.os.term_poll(0, 0, 0) != 0 {
             return 130
@@ -100,17 +112,26 @@ priv fn execute(home: str, mut report: Report, argv: Vec<str>)
         stdin: .Pipe, stdout: .File { path: run.stdout_path.clone() },
         stderr: .File { path: run.stderr_path.clone() }, own_group: true, reset_sigpipe: true,
     })?
-    let code = status(std.sys.IoChild.wait(move child)?)
+    let exit = std.sys.IoChild.wait(move child)?
     run.duration_ns = std.sys.Clock.now() - start
     run.finished_at_ns = std.time.wall_ns()
+    let receipt = "$logs/$id.exit"
+    if !(exit is .Code(0)) || !idle("$home/runners/${report.name}")? || !std.sys.Fs.exists(receipt)? {
+        fail problem("runner_lost", "foreground completion unavailable; inspect the branch after writers stop")
+    }
+    let text = read_text(receipt)?
+    let result = std.json.decode<CommandExit>(text) catch {
+        std.json.Bad { .. } => fail problem("runner_lost", "invalid foreground completion"),
+    }
+    std.sys.Fs.remove(receipt)?
+    let code = result.code
     run.exit_code = .Some(code)
     report.ok = code == 0
     run.result = if report.ok { "success" } else { "failed" }
     run.summary = "${run.result} (exit $code)"
-    if std.sys.Fs.exists("$logs/$id.launch")? {
+    if !result.launch_error.is_empty() {
         run.launch_failed = true
-        let reason = read_text("$logs/$id.launch")?
-        run.summary = "cannot launch ${argv[0]}: $reason (exit $code)"
+        run.summary = "cannot launch ${argv[0]}: ${result.launch_error} (exit $code)"
     }
     run.stdout_sha256 = digest(run.stdout_path)?
     run.stderr_sha256 = digest(run.stderr_path)?

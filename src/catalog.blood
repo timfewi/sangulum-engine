@@ -60,7 +60,7 @@ priv fn parent_name(home: str, id: str) -> str needs { std.sys.Fs } fails { Prob
 }
 
 priv fn collect(home: str, req: Request, mut result: Query)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
     let objects = catalog(home)?
     let keep: Set<str> = Set.new()
     let retiring = ""

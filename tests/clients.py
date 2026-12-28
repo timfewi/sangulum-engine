@@ -1,9 +1,12 @@
 """Exercise the native CLI as independent, unprivileged Linux clients."""
 
+import contextlib
+import ctypes
 import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import shutil
 import subprocess
@@ -39,6 +42,20 @@ while not Path("proceed").exists():
 exe = Path(os.environ["SANGUIS_OUTPUT_DIR"]) / "greet"
 subprocess.run(["blood", "build", "--dev", "-o", exe], cwd="sample", check=True)
 subprocess.run([exe], check=True)
+"""
+WRITER = """
+from pathlib import Path
+import sys, time
+
+gate = Path(sys.argv[1])
+print("begin", flush=True)
+gate.with_suffix(".ready").touch()
+deadline = time.monotonic() + 10
+while not gate.exists():
+    assert time.monotonic() < deadline
+    time.sleep(0.01)
+Path("finished").write_text("late")
+print("finished", flush=True)
 """
 
 
@@ -93,6 +110,70 @@ class ClientCase(unittest.TestCase):
                 self.fail(process.communicate())
             self.assertLess(time.monotonic(), deadline, marker)
             time.sleep(0.01)
+
+    def adopt_orphans(self):
+        prctl = ctypes.CDLL(None).prctl
+        previous = ctypes.c_int()
+        self.assertEqual(prctl(37, ctypes.byref(previous), 0, 0, 0), 0)
+        self.assertEqual(prctl(36, 1, 0, 0, 0), 0)
+        self.addCleanup(prctl, 36, previous.value, 0, 0, 0)
+        self.addCleanup(self.reap_orphans)
+
+    def reap_orphans(self):
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                if not os.waitpid(-1, os.WNOHANG)[0]:
+                    self.assertLess(time.monotonic(), deadline, "test child survived cleanup")
+                    time.sleep(0.01)
+            except ChildProcessError:
+                return
+
+    def pidfd(self, pid):
+        fd = os.pidfd_open(pid)
+        self.addCleanup(os.close, fd)
+        return fd
+
+    def child(self, parent, executable, *args):
+        children = Path(f"/proc/{parent}/task/{parent}/children")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            for pid in children.read_text().split():
+                proc = Path("/proc") / pid
+                argv = (proc / "cmdline").read_bytes().split(b"\0")
+                if (proc / "exe").resolve() == Path(executable).resolve() and argv[1:1 + len(args)] == list(args):
+                    fd = self.pidfd(int(pid))
+                    self.assertIn(pid, children.read_text().split())
+                    return int(pid), fd
+            time.sleep(0.005)
+        self.fail(f"missing active child: {executable}")
+
+    def exited(self, fd, timeout_ms=0):
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
+        return bool(poll.poll(timeout_ms))
+
+    def kill_owners(self, client, monitor):
+        owner = self.pidfd(client.pid)
+        signal.pidfd_send_signal(owner, signal.SIGSTOP)
+        signal.pidfd_send_signal(monitor, signal.SIGKILL)
+        signal.pidfd_send_signal(owner, signal.SIGKILL)
+        self.assertEqual(client.communicate(timeout=3), ("", ""))
+        self.assertEqual(client.returncode, -signal.SIGKILL)
+
+    def idle_gc(self, mode):
+        deadline = time.monotonic() + 5
+        while True:
+            proc = self.start("--json", "gc", mode)
+            out, err = proc.communicate(timeout=3)
+            self.assertEqual(err, "")
+            report = json.loads(out)
+            if proc.returncode == 0:
+                self.assertTrue(report["ok"])
+                return report
+            self.assertEqual((proc.returncode, report["error"]["code"]), (1, "busy"))
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
 
 
 class Clients(ClientCase):
@@ -240,6 +321,94 @@ class Clients(ClientCase):
                 self.call("replay", run["run_id"], "--name", "retry", code=1)
                 self.call("drop", "a")
             self.assertFalse(Path(f"/proc/{pid}").exists())
+
+    def test_lost_supervisor_fences_branch_and_redirected_descendant(self):
+        self.adopt_orphans()
+        self.call(*self.prepare)
+        state = self.home / "v1"
+        for nested in (False, True):
+            gate = self.root / ("nested" if nested else "direct")
+            branch = self.call("fork", "base", "--name", "trial")
+            workspace = Path(branch["workspace_path"])
+            command = [sys.executable, "-B", "-c", WRITER, gate]
+            if nested:
+                command = ["sh", "-c", '"$@" > redirected 2>&1; exit $?', "wrapper", *command]
+            client = self.start("--json", "exec", "trial", "--", *command)
+            self.wait_for(gate.with_suffix(".ready"), client)
+            supervisor, monitor = self.child(client.pid, CLI, b"__supervise")
+            if nested:
+                shell, leader = self.child(supervisor, shutil.which("sh"))
+                _, writer = self.child(shell, sys.executable)
+                self.kill_owners(client, monitor)
+                signal.pidfd_send_signal(leader, signal.SIGKILL)
+                self.assertTrue(self.exited(leader, 3000))
+            else:
+                _, writer = self.child(supervisor, sys.executable)
+                signal.pidfd_send_signal(monitor, signal.SIGKILL)
+                lost = self.result(client, 1)
+                self.assertEqual(lost["error"]["code"], "runner_lost")
+                self.assertNotIn("run", lost)
+            for args in [
+                ("inspect", "trial"), ("exec", "trial", "--", "true"), ("drop", "trial"),
+                ("checkpoint", "trial", "--name", "saved"), ("diff", "trial"),
+                ("export", "trial", "--output", "premature.patch"), ("gc", "--collect"),
+            ]:
+                self.assertEqual(self.call(*args, code=1)["error"]["code"], "busy", args)
+            self.call("fork", "base", "--name", "peer")
+            self.call("exec", "peer", "--", "true")
+            self.call("drop", "peer")
+            self.assertFalse(self.exited(writer))
+            gate.touch()
+            self.assertTrue(self.exited(writer, 3000))
+            run = self.call("inspect", "trial")["run"]
+            self.assertEqual(run["result"], "interrupted")
+            self.assertIsNone(run["exit_code"])
+            self.assertEqual((run["duration_ns"], run["finished_at_ns"]), (0, 0))
+            for field in ("stdout_sha256", "stderr_sha256", "workspace_sha256", "output_sha256"):
+                self.assertEqual(run[field], "")
+            self.assertFalse((state / "inputs" / run["run_id"] / "record").exists())
+            error = self.call("replay", run["run_id"], "--name", "retry", code=1)
+            self.assertEqual(error["error"]["code"], "input_unavailable")
+            log = workspace / "redirected" if nested else Path(run["stdout_path"])
+            self.assertEqual(log.read_text(), "begin\nfinished\n")
+            self.call("exec", "trial", "--", "test", "-f", "finished")
+            self.call("drop", "trial")
+
+    def test_pending_setup_survives_owner_and_supervisor_loss(self):
+        self.adopt_orphans()
+        gate = self.root / "setup"
+        proc = self.start("--json", *self.prepare, "--", sys.executable, "-B", "-c", WRITER, gate)
+        self.wait_for(gate.with_suffix(".ready"), proc)
+        supervisor, monitor = self.child(proc.pid, CLI, b"__supervise")
+        _, writer = self.child(supervisor, sys.executable)
+        self.kill_owners(proc, monitor)
+        state = self.home / "v1"
+        pending = state / "pending/base"
+        original = pending.read_text()
+        root = state / "objects" / f"base.{original}"
+        self.assertEqual(self.call("list")["objects"], [])
+        self.assertEqual(self.call(*self.prepare, code=1)["error"]["code"], "busy")
+        self.call(*self.prepare[:-1], "peer", "--", "true")
+        self.assertEqual(pending.read_text(), original)
+        self.assertTrue((root / "data/workspace").is_dir())
+        self.assertFalse(self.exited(writer))
+        gate.touch()
+        self.assertTrue(self.exited(writer, 3000))
+        retry = self.call(*self.prepare)
+        self.assertNotEqual(retry["id"], original)
+        self.assertFalse(root.exists())
+        self.assertFalse(pending.exists())
+
+    def test_exit_137_is_a_replayable_command_failure(self):
+        self.call(*self.prepare)
+        self.call("fork", "base", "--name", "trial")
+        result = self.call("exec", "trial", "--", "sh", "-c", "echo explicit; exit 137", code=137)
+        run = result["run"]
+        self.assertEqual((run["result"], run["exit_code"]), ("failed", 137))
+        self.assertEqual(run["stdout_sha256"], hashlib.sha256(b"explicit\n").hexdigest())
+        replay = self.call("replay", run["run_id"], "--name", "retry", code=137)
+        self.assertEqual(replay["replay_status"], "reproduced_failure")
+        self.assertEqual(replay["run"]["exit_code"], 137)
 
     def test_archive_identity(self):
         first = self.call(*self.prepare)
@@ -516,7 +685,7 @@ for root in [Path.cwd(), Path(os.environ["SANGUIS_OUTPUT_DIR"])]:
         process.communicate(timeout=3)
         pending = self.home / "v1/pending/retry"
         self.assertTrue(pending.exists())
-        preview = self.call("gc", "--dry-run")
+        preview = self.idle_gc("--dry-run")
         self.assertTrue(pending.exists())
         self.assertNotIn(run["run_id"], preview["candidates"])
         self.assertEqual(self.call("gc", "--collect")["collected"], preview["candidates"])
@@ -598,6 +767,24 @@ class Sharing(ClientCase):
             time.sleep(0.005)
         self.fail("no active subscription")
 
+    def active_compiler(self, process):
+        job = self.subscription(process)
+        self.wait_for(job / "out", process)
+        worker, monitor = self.child(process.pid, CLI, b"__build", job.name.encode())
+        _, compiler = self.child(worker, shutil.which("blood"), b"--frozen", b"build")
+        return job, monitor, compiler
+
+    @contextlib.contextmanager
+    def surviving_compiler(self, monitor, compiler):
+        self.assertTrue(self.exited(monitor, 3000))
+        signal.pidfd_send_signal(compiler, signal.SIGSTOP)
+        try:
+            yield
+            self.assertFalse(self.exited(compiler))
+        finally:
+            signal.pidfd_send_signal(compiler, signal.SIGCONT)
+        self.assertTrue(self.exited(compiler, 15000))
+
     def test_observe_only_and_undeclared_commands(self):
         original = self.call(*self.prepare, "--reuse", "observe")["work"]
         duplicate = self.call(*self.prepare[:-1], "duplicate", "--reuse", "observe")["work"]
@@ -654,24 +841,69 @@ class Sharing(ClientCase):
         self.assertFalse(job.exists())
         self.assertEqual(self.call("inspect", "second")["work"]["job_id"], job.name)
 
+    def test_worker_loss_holds_shared_key_and_blocks_collection(self):
+        self.adopt_orphans()
+        first = self.start("--json", *self.recipe("first"))
+        job, monitor, compiler = self.active_compiler(first)
+        work = job.parent.parent
+        second = self.start("--json", *self.recipe("second"))
+        self.assertEqual(self.subscription(second), job)
+        active, = (work / "active").iterdir()
+        self.assertEqual(active.read_text(), job.name)
+        signal.pidfd_send_signal(monitor, signal.SIGKILL)
+        with self.surviving_compiler(monitor, compiler):
+            for proc in (first, second):
+                result = self.result(proc, 1)
+                self.assertEqual(result["error"]["code"], "worker_lost")
+                self.assertNotIn("run", result)
+            for args in [
+                self.recipe("first"), self.recipe("retry", "coalesce"), self.recipe("check", "verify"),
+                ["gc", "--collect"],
+            ]:
+                self.assertEqual(self.call(*args, code=1)["error"]["code"], "busy")
+            self.call(*self.prepare[:-1], "peer", "--", "true")
+            self.assertEqual(active.read_text(), job.name)
+            self.assertEqual(list(job.parent.iterdir()), [job])
+            self.assertFalse(list((work / "cache").iterdir()))
+        self.assertTrue((job / "program").is_file())
+        self.assertFalse((job / "result").exists())
+        self.assertFalse((job / "charged").exists())
+        retry = self.call(*self.recipe("first"))
+        self.assertNotEqual(retry["work"]["job_id"], job.name)
+        self.assertTrue(retry["work"]["executed"])
+        self.assertEqual(len(retry["runs"]), 1)
+        self.assertFalse(list(job.parent.iterdir()))
+        self.assertFalse(list((work / "active").iterdir()))
+        self.assertEqual(self.call("gc", "--dry-run")["candidates"], [])
+
+    def test_verification_survives_loss_of_both_owners_without_reuse(self):
+        self.adopt_orphans()
+        proc = self.start("--json", *self.recipe("checking", "verify"))
+        job, monitor, compiler = self.active_compiler(proc)
+        self.assertEqual(self.call(*self.recipe("peer"), code=1)["error"]["code"], "busy")
+        self.kill_owners(proc, monitor)
+        with self.surviving_compiler(monitor, compiler):
+            self.assertEqual(self.call(*self.recipe("checking"), code=1)["error"]["code"], "busy")
+            self.assertEqual(self.call("gc", "--dry-run", code=1)["error"]["code"], "busy")
+            self.assertEqual(list(job.parent.iterdir()), [job])
+        self.assertFalse((job / "result").exists())
+        self.assertIn(job.name, self.idle_gc("--collect")["collected"])
+        self.assertFalse(list((job.parent.parent / "active").iterdir()))
+        self.assertEqual(self.call("list")["objects"], [])
+
     def test_orphan_and_failed_build_recovery(self):
+        self.adopt_orphans()
         process = self.start("--json", *self.recipe("retry"))
-        job = self.subscription(process)
-        self.wait_for(job / "started", process)
-        process.kill()
+        job, monitor, compiler = self.active_compiler(process)
+        signal.pidfd_send_signal(self.pidfd(process.pid), signal.SIGKILL)
         process.communicate(timeout=3)
-        deadline = time.monotonic() + 5
-        while True:
-            p = self.start("--json", "gc", "--collect")
-            out, err = p.communicate(timeout=3)
-            report = json.loads(out)
-            if p.returncode == 0:
-                break
-            self.assertEqual(report["error"]["code"], "busy", err)
-            self.assertLess(time.monotonic(), deadline)
-            time.sleep(0.02)
+        self.assertTrue(self.exited(compiler, 3000))
+        self.assertTrue(self.exited(monitor, 3000))
+        self.assertFalse((job / "result").exists())
+        report = self.idle_gc("--collect")
         self.assertIn(job.name, report["collected"])
         self.assertFalse(job.exists())
+        self.assertFalse(list((job.parent.parent / "active").iterdir()))
         attrs = self.source / ".git/info/attributes"
         attrs.write_text("fixtures/hello/src/main.blood export-ignore\n")
         failed = self.call(*self.recipe("retry"), code=1)
@@ -782,12 +1014,15 @@ class Sharing(ClientCase):
         self.assertFalse((self.home / "v1/work/cache" / unknown["key"]).exists())
 
     def test_interrupted_verification_cannot_restore_an_unchecked_hit(self):
+        self.adopt_orphans()
         cold = self.call(*self.recipe("cold"))["work"]
         checking = self.start("--json", *self.recipe("checking", "verify"))
-        job = self.subscription(checking)
-        self.wait_for(job / "started", checking)
-        checking.kill()
+        job, monitor, compiler = self.active_compiler(checking)
+        signal.pidfd_send_signal(self.pidfd(checking.pid), signal.SIGKILL)
         checking.communicate(timeout=3)
+        self.assertTrue(self.exited(compiler, 3000))
+        self.assertTrue(self.exited(monitor, 3000))
+        self.assertFalse((job / "result").exists())
         retry = self.call(*self.recipe("retry"))["work"]
         self.assertEqual(retry["status"], "verified")
         self.assertTrue(retry["executed"])

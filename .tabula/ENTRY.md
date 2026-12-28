@@ -10,7 +10,8 @@ and examples are upstream references, not project sources or tests.
 
 The [manifest](../package.blood) restricts Blood sources to `src` and enables local
 filesystem, environment, standard I/O, clock, random and process services.
-The runner uses `std.os.Libc` for polling its parent pipe. The
+The runner uses `std.os.Libc` to poll its parent pipe and make lock
+descriptors inheritable. The
 [entry point](../src/main.blood) splits options from literal argv and renders
 one response. The [contract](../src/contract.blood) defines name validation,
 requests and [JSON v1](../docs/cli-v1.md). [CLI tests](../src/main_tests.blood)
@@ -29,9 +30,10 @@ the compiler version and the manifest's `toolchain` together. Refresh the
 locks for snapshot and comparison sources. Private data
 starts at its final absolute path so ordinary setup never sees a temporary path that
 will be renamed. Only an atomic name manifest makes an object visible.
-Pending markers cover creation and drop. Recovery skips live locks, preserves
-published names and removes unpublished objects. This handles interrupted
-processes, not hardware failures.
+Pending markers cover creation and drop. Readers and writers check the
+runner lease under the name lock. Recovery probes both without waiting,
+preserves published names and removes idle unpublished objects. This handles
+interrupted processes, not hardware failures.
 
 [Snapshots](../src/snapshot.blood) record a resolved Git commit and the
 SHA-256 of its Git archive, validate links and seal the resulting data
@@ -39,8 +41,12 @@ read-only. Export attributes apply and gitlinks omit contents. GNU cp
 tries `--reflink=always` or copies with `--reflink=never` into fresh storage.
 Only the fork becomes writable. The [runner](../src/runner.blood) copies
 branch inputs before launch, redirects declared paths and records logs and
-results. A short-lived supervisor holds a second lease and watches a pipe
-from the CLI so even an abrupt client exit cancels the command group.
+results. A supervisor watches the CLI pipe to cancel the command group on
+client loss. Trusted foreground writers inherit the runner and shared catalog
+locks across exec, independently of redirected streams. Close these descriptors
+without unlocking: the last inherited copy releases the lock. Only a clean
+supervisor exit, a command receipt and an idle runner permit hashing and
+publication. Supervisor loss leaves the branch run interrupted.
 
 ## VM backends
 
@@ -74,6 +80,9 @@ base or source. The tests also exercise cancellation, busy names, failed
 commands, symlinks, traversal, nested lineage, archive attributes, patch
 application to a disposable copy, replayed Blood builds, GC retention,
 artifact bytes, permissions, symlink targets and literal argument handling.
+Linux pidfds target owned processes in loss tests, including a redirected
+descendant, simultaneous owner loss and a surviving compiler. A real command
+exit of 137 must still reproduce as a failure.
 
 ## Shared builds
 
@@ -86,11 +95,15 @@ version between `name` and `toolchain` stays in the hashed manifest.
 [Manifest tests](../src/recipe_tests.blood) check version syntax, field order
 and restrictions on other fields. Arbitrary commands always run.
 
-[Jobs](../src/jobs.blood) use a detached worker, a shared catalog lock and
-one reader lease per client. Compilation uses an independent package copy.
-Only the first collector records an execution. Unpublished names recover
-normally and idle GC reclaims orphan jobs, even when their UUIDs also name
-successful base runs. No cache hit or join counts as a test.
+[Jobs](../src/jobs.blood) reserve eligible build keys before launching a
+detached worker. Subscribers hold reader leases. The worker alone owns
+`running`; the compiler inherits the catalog and `writers` locks for its
+private copy. Losing the worker without a result fails subscribers. The
+work gate probes idle readers, worker and writers before replacing a job;
+explicit verification reserves the key without sharing. Only the first
+collector records an execution. Idle GC reclaims orphan jobs, even when
+their UUIDs also name successful base runs. No cache hit or join counts as
+a test.
 
 [Artifacts](../src/artifacts.blood) serialize delivery and eviction under a
 local lock. Publication renames a verified copy; no branch links to cache

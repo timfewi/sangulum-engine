@@ -148,7 +148,6 @@ priv fn create(home: str, id: str, req: Request) -> Report
             if parent.kind != "branch" {
                 fail problem("not_branch", "checkpoint requires a writable branch")
             }
-            wait_runner(home, parent.name)?
             report.parent_id = parent.parent_id.clone()
             report.source_id = parent.id.clone()
             if parent.run is .Some(run) {
