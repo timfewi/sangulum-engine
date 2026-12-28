@@ -9,10 +9,26 @@ and can assert it explicitly. A failed restore never dispatches a host command.
 [VM storage](../src/vm.blood) checks pins and stopped generations, reports
 capabilities and stages a fresh private disk. [Snapshots](../src/snapshot.blood)
 copy state, RAM and disk offline. [Publication](../src/storage.blood)
-switches the name after generation and log checks. An engine error discards
-the stage; a completed command on a branch commits even on nonzero exit.
-The next execution prunes abandoned generations. Only log paths are host
-paths. Neither monitor accepts external snapshot inputs.
+switches the name after generation and log checks. A completed command on
+a branch commits even on nonzero exit. Only log paths are host paths.
+Neither monitor accepts external snapshot inputs.
+With [project admission](../src/admission.blood), charge the new generation
+alongside the old one before copying or running. Controllers inherit the
+slot; offline forks also reserve a full image.
+
+The branch-local `vm-transition` record binds both generation UUIDs,
+manifest hashes and component identities to one object. Record an anonymous
+file's identity before linking it into the stage. While a link is pending,
+accept only the original inventory or that exact addition. Record sizes,
+identities and modification times before changing state and RAM to read-only;
+seal the inventory before publication. The name manifest decides which
+generation survives a lost client. Rollback,
+admitted execution and [idle GC](../src/catalog.blood) use the same checks.
+GC holds the exclusive catalog and probes both branch leases. Revalidate the
+published image, record removal intent and unlink only verified components
+through a pinned directory. Resume interrupted removal from the remaining
+subset. Unknown UUID paths are never evidence of ownership. See the
+[recovery workflow](../docs/firecracker.md#recovery) for both monitors.
 
 ## Guest protocol
 
@@ -27,10 +43,15 @@ Restores retain the kernel, RAM and entropy. Use trusted inputs only.
 ## Firecracker
 
 The [reference setup](../docs/firecracker.md) includes Firecracker and
-`setpriv`. The [adapter](../src/firecracker.blood) uses a private Unix
-socket, relative drive path, serial pipes and a full paused snapshot per
-command. It retries transient initial connects before sending the first
-request and separates Firecracker logs from the guest serial stream.
+`setpriv`. On cold boot and restore the [launcher](../src/main.blood)
+arms the parent-death signal and checks the expected CLI PID before
+replacing itself with pinned `setpriv` and Firecracker. Disk preparation
+and Firecracker inherit runner leases even without admission limits.
+The [adapter](../src/firecracker.blood) uses a relative drive path, serial
+pipes and a full paused snapshot per command. It retries transient connects
+before the first request. The API socket and VMM log live under per-attempt
+private logs. Only the live client cleans these up after shutdown; interrupted
+attempts can leave diagnostics until branch removal.
 
 ## Direct KVM
 
@@ -44,7 +65,8 @@ boot. [COM1](../src/linux_serial.blood) gates cold commands on READY.
 [Full images](../src/linux_image.blood) bind drained SG1 devices, RAM,
 disk and [KVM state](../src/linux_state.blood) to one host boot. Named
 execution streams RAM into anonymous memory and writes a new full image
-after the VM closes. The [MMIO device](../src/virtio_mmio.blood) requires
+after the VM closes. Link the complete state only after binding both RAM
+and disk digests. The [MMIO device](../src/virtio_mmio.blood) requires
 `VERSION_1`, `SIZE_MAX` and `FLUSH` at negotiation and restore. It exposes
 the [queue](../src/virtio_queue.blood) request bound as the 1 MiB segment
 limit; the pinned guest uses one data segment. The stopped vCPU cannot
@@ -57,7 +79,11 @@ time checks, register counts and corruption.
 
 `just test-firecracker` and `just test-kvm-backend` run [shared clients](../tests/firecracker.py)
 for parallel cold starts, concurrent restores, checkpoint lineage, rollback,
-client loss and [TinyCC builds](../fixtures/tiny/build.sh).
+client loss, live capacity and image limits, and [TinyCC builds](../fixtures/tiny/build.sh).
+Both suites interrupt publication on each side of the name switch and
+exercise idle collection, damaged images, substituted paths, retry at the
+original disk limit and expiry. Inotify, pidfds and child subreaping cover
+controller launch, snapshot creation, permission changes and client loss.
 The direct gates also exercise a three-file bundle, stalled workers,
 guest queue limits, large writes and restored reads, 16-bit ring wrap,
 transfer-budget rollback and committed guest disk-full errors.

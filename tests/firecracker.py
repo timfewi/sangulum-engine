@@ -1,18 +1,22 @@
 """Opt-in local KVM conformance and time to the first checked TinyCC result."""
 
+import ctypes
+import fcntl
 import hashlib
 import json
 import mmap
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
+import struct
 import sys
 import time
 import unittest
 import uuid
 
-from clients import ClientCase, ROOT
+from clients import CLI, ClientCase, ROOT
 
 
 BUILD = ["sh", "-ec", (ROOT / "fixtures/tiny/build.sh").read_text(), "build", "42"]
@@ -41,7 +45,7 @@ class VmConformance:
         })
 
     def tearDown(self):
-        for name in ("api.sock", "vmm.log"):
+        for name in ("api.sock", "vmm.log", "vm-transition"):
             self.assertFalse(list(self.state.rglob(name)))
         self.assertFalse(list((self.state / "pending").iterdir()))
         for machines in (self.state / "objects").glob("*/machines"):
@@ -290,9 +294,51 @@ class VmConformance:
     def test_client_loss_discards_private_generation(self):
         self.call(*self.prepare, *self.vm)
         branch = self.call("fork", "base", "--name", "trial")
+        self.cancel_generation(branch)
+        self.call("drop", "trial")
+
+    def test_project_limits_cover_images_and_live_controller(self):
+        self.call(*self.limit_args(memory=255))
+        self.assertIn("memory", self.limited(*self.prepare, *self.vm))
+        self.call(*self.limit_args(disk=129))
+        self.assertIn("disk", self.limited(*self.prepare, *self.vm))
+        self.call(*self.limit_args())
+        self.call(*self.prepare, *self.vm)
+        observed = self.call("limits")["observed_bytes"]
+        self.assertGreaterEqual(observed, 128 << 20)
+        self.call(*self.limit_args(disk=(observed >> 20) + 128))
+        self.limited("fork", "base", "--name", "trial", "--copy", "full")
+        self.call(*self.limit_args(memory=255))
+        self.limited("fork", "base", "--name", "trial")
+        self.call(*self.limit_args())
+        branch = self.call("fork", "base", "--name", "trial")
+        image = self.image(branch)
+        observed = self.call("limits")["observed_bytes"]
+        self.assertGreaterEqual(observed, 256 << 20)
+        self.call(*self.limit_args(disk=(observed >> 20) + 128))
+        self.limited("exec", "trial", "--", "touch", "partial")
+        self.limited("checkpoint", "trial", "--name", "saved")
+        self.assertEqual(list(image.parent.iterdir()), [image])
+        self.assertEqual(self.call("inspect", "trial")["vm"], branch["vm"])
+        self.call(*self.limit_args(workers=1))
+        self.cancel_generation(branch, limited=True)
+        self.counters(0, 0, 0, 0)
+        self.call("checkpoint", "trial", "--name", "saved")
+        self.assertGreaterEqual(self.call("limits")["observed_bytes"], 384 << 20)
+        self.call("drop", "trial")
+
+    def cancel_generation(self, branch, limited=False):
+        self.abandon_generation(branch, limited)
+        result = self.call("exec", "trial", "--", "test", "!", "-e", "partial")
+        self.assertEqual(result["vm"]["sequence"], 2)
+        current = self.image(result)
+        self.assertEqual(list(current.parent.iterdir()), [current])
+        self.assertFalse((current.parent.parent / "vm-transition").exists())
+
+    def abandon_generation(self, branch, limited=False):
         marker = os.urandom(24).hex()
         proc = self.start("--json", "exec", "trial", "--", "sh", "-ec",
-                          'echo "$1" >partial; sync; sleep 10', "task", marker)
+                          'echo 99 >/tmp/ram; echo 99 >disk; echo "$1" >partial; sync; sleep 6', "task", marker)
         deadline = time.monotonic() + 8
         machines = self.image(branch).parent
         while not (disks := [p for p in machines.glob("*/disk")
@@ -307,14 +353,365 @@ class VmConformance:
                 time.sleep(0.02)
         self.assertEqual(self.call("drop", "trial", code=1)["error"]["code"], "busy")
         worker = self.worker(proc, disks[0])
+        controller = self.pidfd(int(worker.name))
+        for flag in ("--dry-run", "--collect"):
+            self.assertEqual(self.call("gc", flag, code=1)["error"]["code"], "busy")
+            self.assertTrue(disks[0].exists())
+        if limited:
+            self.assertTrue(any(fd.resolve() == self.state / "limits" for fd in (worker / "fd").iterdir()))
+            self.assertEqual(self.counters(1, 1, 256, 130)["available_width"], 0)
+            self.limited("fork", "base", "--name", "other")
+            self.assertEqual(self.call("limits", "--clear", code=1)["error"]["code"], "busy")
         self.stop(proc)
-        deadline = time.monotonic() + 3
-        while (worker / "exe").exists():
-            self.assertLess(time.monotonic(), deadline)
-            time.sleep(0.01)
+        self.assertEqual(proc.returncode, -signal.SIGKILL)
+        self.assertTrue(self.exited(controller, 3000))
         self.assertEqual(self.call("inspect", "trial")["vm"], branch["vm"])
-        result = self.call("exec", "trial", "--", "test", "!", "-e", "partial")
-        self.assertEqual(result["vm"]["sequence"], 2)
+        return disks[0].parent
+
+    def recoverable_branch(self):
+        limits = self.limit_args(workers=3, cpu=3, memory=384, disk=400, job_memory=8, job_disk=8)
+        policy = self.call(*limits)["policy"]
+        base = self.call(*self.prepare, *self.vm, "--", "sh", "-ec", "echo 41 >/tmp/ram; echo 41 >disk")
+        branch = self.call("fork", "base", "--name", "trial")
+        return policy, base, branch
+
+    def interrupt_at(self, target, branch=None):
+        create, moved, attrib, deleted, opened, directory = 0x100, 0x80, 4, 0x200, 0x20, 0x40000000
+        libc = ctypes.CDLL(None, use_errno=True)
+        fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        self.assertGreaterEqual(fd, 0)
+        watches = {}
+
+        def watch(path, kind, mask=create | moved | attrib | deleted):
+            wd = libc.inotify_add_watch(fd, os.fsencode(path), mask)
+            self.assertGreaterEqual(wd, 0, (path, ctypes.get_errno()))
+            watches[wd] = (kind, path)
+
+        def boundary(wd, mask, name):
+            kind, path = watches[wd]
+            if kind == "objects" and mask & create:
+                root = path / name
+                watch(root, "root")
+                if (root / "logs").exists():
+                    watch(root / "logs", "logs")
+            elif kind == "root" and name == "logs" and mask & create:
+                watch(path / name, "logs")
+            elif kind == "logs" and mask & create and mask & directory:
+                attempt = path / name
+                watch(attempt, "controller")
+                if (attempt / "vmm.log").exists():
+                    return "log"
+            elif kind == "controller":
+                if mask & create and name == "vmm.log":
+                    return "log"
+                if name == "api.sock":
+                    return "closed" if mask & deleted else "api"
+            elif kind == "executable" and "log" in seen:
+                return "launch"
+            elif kind == "source" and name == "ram" and "api" in seen:
+                return "restoring"
+            elif kind == "machines" and mask & create:
+                watch(path / name, "stage")
+            elif kind == "stage" and name in ("ram", "state"):
+                if mask & create:
+                    return name
+                if mask & attrib and (path / name).stat().st_mode & 0o777 == 0o400:
+                    return f"seal-{name}"
+            elif kind == "names" and name == "trial" and mask & moved:
+                return "published"
+            elif kind == "root" and name == "vm-transition" and mask & moved:
+                if target == "begin":
+                    return "begin"
+                change = json.loads((path / name).read_bytes().splitlines()[0])
+                staged = change["staged"]
+                if not staged["writing"]:
+                    return "sealed"
+                if any(p["name"] == "ram" and not p["bytes"] for p in staged["parts"]):
+                    return "registered"
+                if len(staged["parts"]) == 1 and staged["parts"][0]["bytes"] == 32 << 20:
+                    return "copied"
+
+        seen = []
+        try:
+            if target == "launch":
+                watch(CLI, "executable", opened)
+            watch(self.state / "names", "names")
+            if branch is None:
+                watch(self.state / "objects", "objects")
+                args = [*self.prepare, *self.vm, "--", "sleep", "10"]
+            else:
+                machines = self.image(branch).parent
+                if target == "restoring":
+                    watch(self.image(branch), "source", opened)
+                watch(machines, "machines")
+                watch(machines.parent, "root")
+                watch(machines.parent / "logs", "logs")
+                args = ["exec", "trial", "--", "sh", "-ec", "echo 42 >/tmp/ram; echo 42 >disk"]
+            proc = self.start("--json", *args)
+            pidfd = self.pidfd(proc.pid)
+            deadline = time.monotonic() + 10
+            while target not in seen:
+                ready, _, _ = select.select([fd, pidfd], [], [], max(0, deadline - time.monotonic()))
+                self.assertIn(fd, ready, (target, seen))
+                batch = os.read(fd, 65536)
+                pos = 0
+                while pos < len(batch):
+                    wd, mask, _, size = struct.unpack_from("=iIII", batch, pos)
+                    name = os.fsdecode(batch[pos + 16:pos + 16 + size].rstrip(b"\0"))
+                    pos += 16 + size
+                    event = boundary(wd, mask, name)
+                    if event:
+                        seen.append(event)
+                    if event == target:
+                        signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                        break
+        finally:
+            os.close(fd)
+        start = time.monotonic()
+        proc.communicate(timeout=3)
+        self.assertEqual(proc.returncode, -signal.SIGKILL)
+        self.reap_orphans()
+        drain = time.monotonic() - start
+        self.assertLess(drain, 3, (target, seen))
+        return drain
+
+    def recover_at(self, target, base, limited=True):
+        branch = self.call("fork", "base", "--name", "trial")
+        drain = self.interrupt_at(target, branch)
+        current = self.call("inspect", "trial")
+        published = target == "published"
+        self.assertEqual(current["vm"]["sequence"], branch["vm"]["sequence"] + int(published))
+        if not published:
+            self.assertEqual(current["vm"], branch["vm"])
+        image = self.image(current)
+        stale, = [path for path in image.parent.iterdir() if path != image]
+        self.assertLessEqual({p.name for p in stale.iterdir()}, {"disk", "ram", "state"})
+        attempts = {p for p in (image.parent.parent / "logs").iterdir() if p.is_dir()}
+        before = self.counters(0, 0, 0, 0)
+        self.assertEqual(before["enabled"], limited)
+        if limited:
+            self.assertEqual(before["policy"]["disk_mib"], 400)
+        self.collect_generation(stale, current)
+        clean = self.counters(0, 0, 0, 0)
+        self.assertEqual(clean["policy"], before["policy"])
+        if target != "begin":
+            self.assertGreaterEqual(before["observed_bytes"] - clean["observed_bytes"], 32 << 20)
+        retry = self.call("exec", "trial", "--", "cat", "/tmp/ram", "disk")
+        self.output(retry, b"42\n42\n" if published else b"41\n41\n")
+        self.assertEqual({p for p in (image.parent.parent / "logs").iterdir() if p.is_dir()}, attempts)
+        self.check_image(base)
+        self.call("drop", "trial")
+        self.assertFalse(image.parent.parent.exists())
+        print(json.dumps({"backend": self.backend, "interrupt": target, "limited": limited,
+                          "drain_s": drain, "sequence": current["vm"]["sequence"],
+                          "before": before["observed_bytes"], "after": clean["observed_bytes"],
+                          "retry": 42 if published else 41}), flush=True)
+
+    def test_interrupted_stage_outputs(self):
+        self.adopt_orphans()
+        _, base, _ = self.recoverable_branch()
+        self.call("drop", "trial")
+        for target in ("begin", "copied", "ram", "registered", "state", "seal-state", "seal-ram", "sealed", "published"):
+            with self.subTest(target=target):
+                self.recover_at(target, base)
+        self.call("gc", "--collect", "--expire", "base")
+        self.assertFalse(list((self.state / "objects").iterdir()))
+
+    def test_interrupted_seal_rejects_changed_files(self):
+        self.adopt_orphans()
+        _, base, branch = self.recoverable_branch()
+        self.interrupt_at("seal-state", branch)
+        current = self.image(branch)
+        stage, = [p for p in current.parent.iterdir() if p != current]
+        state = stage / "state"
+        state.chmod(0o600)
+        with state.open("r+b") as output:
+            output.write(b"changed")
+        state.chmod(0o400)
+        for flag in ("--dry-run", "--collect"):
+            self.assertEqual(self.call("gc", flag, code=1)["error"]["code"], "invalid_state")
+            self.assertTrue(state.read_bytes().startswith(b"changed"))
+        self.check_image(branch)
+        self.check_image(base)
+        self.call("drop", "trial")
+        self.call("gc", "--collect", "--expire", "base")
+
+    def collect_generation(self, stale, current):
+        name = self.state / "names/trial"
+        manifest = name.read_bytes()
+        dry = self.call("gc", "--dry-run")
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(dry["candidates"], [stale.name])
+        self.assertEqual(dry["collected"], [])
+        self.assertTrue(stale.is_dir())
+        self.assertEqual(self.call("gc", "--collect")["collected"], [stale.name])
+        self.assertFalse(stale.exists())
+        self.assertEqual(self.call("gc", "--collect")["collected"], [])
+        self.assertEqual(self.call("gc", "--dry-run")["candidates"], [])
+        self.assertEqual(name.read_bytes(), manifest)
+        self.check_image(current)
+
+    def test_idle_gc_restores_vm_capacity_after_client_loss(self):
+        policy, base, branch = self.recoverable_branch()
+        initial = self.counters(0, 0, 0, 0)["observed_bytes"]
+        self.assertLessEqual(initial + (130 << 20), 400 << 20)
+        stage = self.abandon_generation(branch, limited=True)
+        retained = self.counters(0, 0, 0, 0)["observed_bytes"]
+        self.assertGreaterEqual(retained - initial, 32 << 20)
+        cmd = ["exec", "trial", "--", "sh", "-ec", "test ! -e partial; cat /tmp/ram disk"]
+        self.assertIn("disk", self.limited(*cmd))
+        self.assertEqual(self.call("inspect", "trial")["vm"], branch["vm"])
+        for directory in ("locks", "runners"):
+            with (self.state / directory / ".trial.lock").open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertEqual(self.call("gc", "--collect", code=1)["error"]["code"], "busy")
+                self.assertTrue(stage.is_dir())
+        unknown = stage.parent / str(uuid.uuid4())
+        unknown.mkdir(mode=0o700)
+        with (unknown / "disk").open("wb") as disk:
+            disk.truncate(32 << 20)
+        (unknown / "disk").chmod(0o600)
+        self.collect_generation(stage, branch)
+        self.assertEqual((unknown / "disk").stat().st_size, 32 << 20)
+        (unknown / "disk").unlink()
+        unknown.rmdir()
+        clean = self.counters(0, 0, 0, 0)
+        self.assertEqual(clean["policy"], policy)
+        self.assertLessEqual(clean["observed_bytes"], retained - (32 << 20))
+        self.check_image(base)
+        retry = self.call(*cmd)
+        self.output(retry, b"41\n41\n")
+        self.assertEqual(retry["vm"]["sequence"], 2)
+        failed = self.call("exec", "trial", "--", "sh", "-ec", "echo 42 >disk; exit 23", code=23)
+        self.assertEqual(failed["run"]["exit_code"], 23)
+        self.assertEqual(self.call("inspect", "trial")["vm"], failed["vm"])
+        self.output(self.call(*cmd), b"41\n42\n")
+        saved = self.call("checkpoint", "trial", "--name", "saved")
+        self.check_image(saved)
+        self.call("drop", "trial")
+        for name in ("saved", "base"):
+            self.call("gc", "--collect", "--expire", name)
+        self.assertEqual(self.call("list")["objects"], [])
+        self.assertFalse(list((self.state / "objects").iterdir()))
+        self.assertEqual(self.counters(0, 0, 0, 0)["policy"], policy)
+        print(json.dumps({"vm_gc": self.backend, "disk_mib": policy["disk_mib"], "initial_bytes": initial,
+                          "retained_bytes": retained, "clean_bytes": clean["observed_bytes"],
+                          "retry": [41, 41], "nonzero_committed": 23, "objects_after_expiry": 0}), flush=True)
+
+    def interrupt_publication(self, branch, published):
+        prior = self.image(branch)
+        name = self.state / "names/trial"
+        manifest = name.read_bytes()
+        proc = self.start("--json", "exec", "trial", "--", "sh", "-ec", "echo 42 >/tmp/ram; echo 42 >disk")
+        deadline = time.monotonic() + 8
+        while True:
+            self.assertIsNone(proc.poll())
+            self.assertLess(time.monotonic(), deadline)
+            if published and name.read_bytes() != manifest:
+                break
+            if not published and any(
+                path.name == "ram" and path.parent.parent == prior.parent and path.parent != prior
+                for path in (fd.resolve() for fd in Path(f"/proc/{proc.pid}/fd").glob("*"))
+            ):
+                break
+            time.sleep(0.002)
+        self.stop(proc)
+        self.assertEqual(proc.returncode, -signal.SIGKILL)
+        self.assertEqual(name.read_bytes() != manifest, published)
+        current = self.call("inspect", "trial")
+        stale, = [p for p in prior.parent.iterdir() if p != self.image(current)]
+        self.assertEqual(stale == prior, published)
+        self.assertEqual({p.name for p in stale.iterdir()}, {"state", "ram", "disk"})
+        self.assertEqual((stale / "ram").stat().st_size, 96 << 20)
+        return stale, current
+
+    def test_idle_gc_respects_atomic_generation_switch(self):
+        policy, base, branch = self.recoverable_branch()
+        for published, expected in ((False, 41), (True, 42)):
+            stale, current = self.interrupt_publication(branch, published)
+            self.assertEqual(current["vm"]["sequence"], branch["vm"]["sequence"] + int(published))
+            self.limited("exec", "trial", "--", "true")
+            self.collect_generation(stale, current)
+            branch = self.call("exec", "trial", "--", "cat", "/tmp/ram", "disk")
+            self.output(branch, f"{expected}\n{expected}\n".encode())
+            self.assertEqual(self.counters(0, 0, 0, 0)["policy"], policy)
+            self.check_image(base)
+
+    def test_gc_preserves_unverified_vm_paths(self):
+        _, base, branch = self.recoverable_branch()
+        current = self.image(branch)
+        machines = current.parent
+        unrelated = machines / str(uuid.uuid4())
+        unrelated.mkdir(mode=0o700)
+        outside = self.root / "outside"
+        outside.write_bytes(b"untouched")
+        (unrelated / "disk").write_bytes(b"keep")
+        link = machines / str(uuid.uuid4())
+        link.symlink_to(self.root, target_is_directory=True)
+        self.assertEqual(self.call("gc", "--collect")["collected"], [])
+        branch = self.call("exec", "trial", "--", "true")
+        current = self.image(branch)
+        stage = self.abandon_generation(branch, limited=True)
+        self.assertEqual(self.call("gc", "--dry-run")["candidates"], [stage.name])
+
+        def rejected():
+            for flag in ("--dry-run", "--collect"):
+                failure = self.call("gc", flag, code=1)
+                self.assertIn(failure["error"]["code"], ("invalid_image", "invalid_state", "unsafe_path"))
+                self.assertEqual(outside.read_bytes(), b"untouched")
+                self.assertTrue(stage.is_dir())
+
+        journal = machines.parent / "vm-transition"
+        saved = journal.read_bytes()
+        journal.unlink()
+        self.assertEqual(self.call("gc", "--collect")["collected"], [])
+        self.assertTrue((stage / "disk").is_file())
+        journal.write_bytes(saved[:-1])
+        rejected()
+        journal.write_bytes(saved)
+        for path in (journal, machines, stage, stage / "disk"):
+            hidden = path.with_name("hidden")
+            path.rename(hidden)
+            path.symlink_to(hidden)
+            rejected()
+            path.unlink()
+            hidden.rename(path)
+        disk = stage / "disk"
+        (stage / "unknown").write_bytes(b"keep")
+        rejected()
+        self.assertEqual((stage / "unknown").read_bytes(), b"keep")
+        (stage / "unknown").unlink()
+        disk.rename(self.root / "abandoned")
+        disk.symlink_to(outside)
+        rejected()
+        disk.unlink()
+        disk.hardlink_to(outside)
+        rejected()
+        disk.unlink()
+        shutil.copyfile(self.root / "abandoned", disk)
+        disk.chmod(0o600)
+        rejected()
+        self.assertEqual((unrelated / "disk").read_bytes(), b"keep")
+        self.assertTrue(link.is_symlink())
+        self.check_image(branch)
+        self.check_image(base)
+        self.call("drop", "trial")
+        self.assertEqual(outside.read_bytes(), b"untouched")
+
+    def test_gc_rejects_changed_current_and_retired_images(self):
+        _, base, branch = self.recoverable_branch()
+        stale, current = self.interrupt_publication(branch, True)
+        for target in (stale, self.image(current)):
+            with (target / "disk").open("r+b") as disk:
+                disk.write(b"changed")
+            for flag in ("--dry-run", "--collect"):
+                failure = self.call("gc", flag, code=1)
+                expected = "invalid_state" if target == stale else "invalid_image"
+                self.assertEqual(failure["error"]["code"], expected)
+                self.assertTrue((stale / "disk").is_file())
+                self.assertTrue((self.image(current) / "disk").is_file())
+        self.check_image(base)
+        self.call("drop", "trial")
 
     def test_first_correct_build(self):
         self.env["PATH"] = f"{self.bundle}:{self.env['PATH']}"
@@ -360,11 +757,34 @@ class Firecracker(VmConformance, ClientCase):
                if (Path("/proc") / pid / "exe").resolve() == self.bundle / "firecracker"]
         self.assertEqual(len(vmm), 1)
         fds = vmm[0] / "fd"
-        log = disk.with_name("vmm.log")
+        log = (fds / "2").resolve(strict=True)
+        self.assertEqual(log.name, "vmm.log")
+        self.assertEqual(log.parent.parent, disk.parents[2] / "logs")
+        self.assertRegex((vmm[0] / "status").read_text(), r"(?m)^NoNewPrivs:\s+1$")
         self.assertTrue((fds / "1").is_fifo())
         self.assertTrue((fds / "2").samefile(log))
         self.assertTrue(any(fd.resolve() == log for fd in fds.iterdir() if int(fd.name) > 2))
         return vmm[0]
+
+    def test_controller_launch_cancellation(self):
+        self.adopt_orphans()
+        self.call("list")
+        for limited in (False, True):
+            if limited:
+                self.call(*self.limit_args(workers=3, cpu=3, memory=384, disk=400, job_memory=8, job_disk=8))
+            for target in ("log", "launch", "api"):
+                with self.subTest(cold=target, limited=limited):
+                    drain = self.interrupt_at(target)
+                    self.assertEqual(self.call("list")["objects"], [])
+                    self.assertFalse(list((self.state / "objects").iterdir()))
+                    self.assertEqual(self.counters(0, 0, 0, 0)["enabled"], limited)
+                    print(json.dumps({"cold": target, "limited": limited, "drain_s": drain}), flush=True)
+            base = self.call(*self.prepare, *self.vm, "--", "sh", "-ec", "echo 41 >/tmp/ram; echo 41 >disk")
+            for target in ("log", "launch", "api", "restoring", "closed"):
+                with self.subTest(restore=target, limited=limited):
+                    self.recover_at(target, base, limited)
+            self.call("gc", "--collect", "--expire", "base")
+            self.assertFalse(list((self.state / "objects").iterdir()))
 
 
 class Kvm(VmConformance, ClientCase):

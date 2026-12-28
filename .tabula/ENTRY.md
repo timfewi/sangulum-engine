@@ -3,8 +3,8 @@
 The [README](../README.md) covers setup, directory forks, replay and opt-in
 KVM guests. All backends require trusted workloads. The default directory
 backend has no VM or process isolation.
-The vendored [Blood guidance](../.agents/skills/blood/SKILL.md)
-and examples are upstream references, not project sources or tests.
+The [repository instructions](../AGENTS.md) locate the vendored Blood
+guidance and examples. These are upstream references, not project sources or tests.
 
 ## CLI and toolchain
 
@@ -23,6 +23,26 @@ precompiled runtime intact. `BLOOD_CC` selects Clang from the
 [locked inputs](../devenv.lock). For upgrades, change both archive hashes,
 the compiler version and the manifest's `toolchain` together. Refresh the
 [package lock](../package.lock) with `blood pkg lock` after dependency changes.
+
+## Project admission
+
+[Limits](../src/admission.blood) are optional per private state root.
+Policy updates take the exclusive catalog without waiting. The fixed table
+combines a checked policy header with live CPU, memory and disk charges.
+Use a separate nonblocking flock for accounting and inherited Linux OFD
+range locks for liveness. Only a contended table flock gets bounded backoff
+on its open descriptor. Revalidate it before reading charges. Name and build
+locks can precede this handshake; the table holder never waits for them,
+launches work or retries an operation. Close live slots without unlocking.
+
+[Dispatch](../src/main.blood) admits preparation, fork, execution, replay
+and checkpoint. [Storage](../src/storage.blood) protects named writes.
+Recheck retained allocation and outstanding charges before planned copies,
+commands and delivery. The [CLI](../docs/cli-v1.md#project-admission) defines
+width and sizing. Idle GC can reclaim VM stages before admission, without
+reserving another image. [Independent clients](../tests/clients.py) use one-shot
+barriers to check both usable width and the cap, shared delivery, corruption,
+retained inputs, cancellation and ownership after client loss.
 
 ## Directory backend
 
@@ -66,7 +86,9 @@ paths. Missing evidence, including older captures without tree digests,
 cannot establish reproduction. The original host environment is not stored.
 The [catalog](../src/catalog.blood) lists named objects and computes GC
 retention under an exclusive catalog lease. Only explicit collection can
-expire an unreferenced base. Ordinary operations hold shared catalog leases.
+expire an unreferenced base. On VM branches, preview and collection take
+name and runner leases and check the recorded transition before reporting a
+stale generation. Ordinary operations hold shared catalog leases.
 
 [Workspace comparisons](../src/diff.blood) use NUL-delimited Git name status.
 Explicit export stages workspace copies with short prefixes, then publishes

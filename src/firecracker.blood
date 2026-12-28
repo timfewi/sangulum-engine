@@ -75,27 +75,23 @@ priv fn fc_exchange(move fd: std.os.Fd, verb: FcMethod, endpoint: str, body: str
     }
 }
 
-priv fn cold_boot(socket: str, bundle: str, mut child: std.sys.IoChild)
-    needs { std.os.Libc, std.sys.Clock } fails { Problem, std.sys.IoError } {
+priv fn cold_boot(socket: str, bundle: str, move fd: std.os.Fd)
+    needs { std.os.Libc } fails { Problem, std.sys.IoError } {
     let kernel = std.json.encode("$bundle/kernel")
     let initrd = std.json.encode("$bundle/initrd")
     let args = linux_arguments()
-    let endpoint = "machine-config"
-    let fd = start_api(socket, endpoint, mut child)?
-    fc_exchange(move fd, .Put, endpoint, "{\"vcpu_count\":1,\"mem_size_mib\":96}")?
+    fc_exchange(move fd, .Put, "machine-config", "{\"vcpu_count\":1,\"mem_size_mib\":96}")?
     fc_api(socket, .Put, "boot-source", "{\"kernel_image_path\":$kernel,\"initrd_path\":$initrd,\"boot_args\":\"$args\"}")?
     fc_api(socket, .Put, "drives/data", "{\"drive_id\":\"data\",\"path_on_host\":\"disk\",\"is_root_device\":false,\"is_read_only\":false}")?
     fc_api(socket, .Put, "actions", "{\"action_type\":\"InstanceStart\"}")?
 }
 
-priv fn restore_vm(socket: str, previous: str, mut child: std.sys.IoChild)
-    needs { std.os.Libc, std.sys.Clock } fails { Problem, std.sys.IoError } {
-    let state = std.json.encode("$previous/state")
-    let ram = std.json.encode("$previous/ram")
+priv fn restore_vm(stage: VmStage, move fd: std.os.Fd)
+    needs { std.os.Libc } fails { Problem, std.sys.IoError } {
+    let state = std.json.encode("${stage.previous}/state")
+    let ram = std.json.encode("${stage.previous}/ram")
     let memory = "{\"backend_type\":\"File\",\"backend_path\":$ram}"
-    let endpoint = "snapshot/load"
-    let fd = start_api(socket, endpoint, mut child)?
-    fc_exchange(move fd, .Put, endpoint, "{\"snapshot_path\":$state,\"mem_backend\":$memory,\"resume_vm\":true}")?
+    fc_exchange(move fd, .Put, "snapshot/load", "{\"snapshot_path\":$state,\"mem_backend\":$memory,\"resume_vm\":true}")?
 }
 
 priv fn snapshot_vm(socket: str) needs { std.os.Libc } fails { Problem, std.sys.IoError } {
@@ -115,33 +111,58 @@ priv fn check_fc_format(bundle: str, dir: str) needs { std.sys.Process } fails {
     }
 }
 
-priv fn firecracker(stage: VmStage, sequence: u64, nonce: str, request: str, id: str) -> VmExchange
+priv fn launch_firecracker(parent: str, id: str, nonce: str) -> u8
+    needs { Kvm, std.sys.Fs, std.sys.Env, std.sys.ProcSys, std.sys.Stdio } {
+    try {
+        let _ = Kvm.prctl(PR_SET_PDEATHSIG, std.sys.SIGKILL.to_u64())?
+        if "${Kvm.parent()}" != parent { return 1 }
+        let bundle = vm_bundle("firecracker")?
+        let logs = "../../logs/$nonce"
+        let program = "$bundle/setpriv"
+        let args: Vec<str> = [program.clone(), "--no-new-privs", "--pdeathsig=KILL", "--", "$bundle/firecracker",
+            "--api-sock", "$logs/api.sock", "--id", id.clone(), "--log-path", "$logs/vmm.log", "--level", "Warning"]
+        std.sys.exec_replace(program, args, std.sys.EnvMap.from([("LC_ALL", "C")])?)?
+    } catch {
+        std.os.Errno { code } => std.sys.Stdio.eprintln("Firecracker launch failed: errno $code"),
+        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("$path: ${std.text.show(kind)}"),
+        Problem { message, .. } => std.sys.Stdio.eprintln(message),
+        std.Malformed { .. } => std.sys.Stdio.eprintln("invalid launch environment"),
+    }
+    1
+}
+
+priv fn controller_session(stage: VmStage, socket: str, sequence: u64, nonce: str, request: str, id: str,
+    mut api: Option<std.sys.Stat>) -> VmExchange
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
     fails { Problem, std.sys.IoError } {
     let dir = stage.dir
     let bundle = stage.bundle
-    let directory = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
-    defer std.sys.Fs.close_quiet(move directory)
-    let socket = "/proc/self/fd/${directory.borrow().raw_fd()}/api.sock"
-    let cmd = std.sys.command("$bundle/setpriv")
-    cmd.args = ["--no-new-privs", "--pdeathsig=KILL", "--", "$bundle/firecracker",
-        "--api-sock", "api.sock", "--id", id.clone(), "--log-path", "vmm.log", "--level", "Warning"]
-    cmd.env = .Some(["LC_ALL=C"])
+    let cmd = std.sys.command("/proc/self/exe")
+    cmd.args = ["__firecracker", "${std.os.current_pid()}", id.clone(), nonce.clone()]
+    cmd.env = .Some(["LC_ALL=C", "SANGUIS_VM_DIR=$bundle"])
     cmd.cwd = dir.clone()
     cmd.timeout_ns = 35_000_000_000
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: .Pipe, stdout: .Capture, stderr: .File { path: "$dir/vmm.log", append: true },
+        stdin: .Pipe, stdout: .Capture, stderr: .File { path: "${stage.root}/logs/$nonce/vmm.log", append: true },
         own_group: true, reset_sigpipe: true,
     })?
     defer std.sys.IoChild.abort(move child)
+    let endpoint = if stage.previous.is_empty() { "machine-config" } else { "snapshot/load" }
+    let fd = start_api(socket, endpoint, mut child)?
+    api = .Some(std.sys.Fs.lstat(socket) catch {
+        error => {
+            std.os.close_quiet(move fd)
+            fail error
+        },
+    })
     if stage.previous.is_empty() {
-        cold_boot(socket, bundle, mut child)?
+        cold_boot(socket, bundle, move fd)?
         let line = guest_line(mut child)?
         if line != "SG1 READY" {
             fail problem("guest_boot", "unexpected initial guest frame")
         }
     } else {
-        restore_vm(socket, stage.previous, mut child)?
+        restore_vm(stage, move fd)?
     }
     let wall = std.time.wall_ns()
     let start = std.sys.Clock.now()
@@ -150,14 +171,54 @@ priv fn firecracker(stage: VmStage, sequence: u64, nonce: str, request: str, id:
     let duration = std.sys.Clock.now() - start
     let reply = guest_reply(response, nonce, id, sequence)?
     let finished = std.time.wall_ns()
+    if !stage.previous.is_empty() {
+        for name in ["ram", "state"] {
+            std.sys.Fs.close(stage_part(stage.root, dir, name)?)?
+        }
+    }
     snapshot_vm(socket)?
     child.write_all("STOP\n")?
     let .Some(exit) = child.wait_within(4_000_000_000)? else {
         fail problem("vmm_stop", "guest did not power off")
     }
     if status(exit) != 0 { fail problem("vmm_stop", "Firecracker exited unsuccessfully") }
-    if std.sys.Fs.exists("$dir/api.sock")? { std.sys.Fs.remove("$dir/api.sock")? }
-    std.sys.Fs.remove("$dir/vmm.log")?
-    check_fc_format(bundle, dir)?
     VmExchange { reply, started_at_ns: wall, finished_at_ns: finished, duration_ns: duration }
+}
+
+priv fn remove_controller_logs(logs: str, directory: std.os.Fd, log: std.os.Fd, api: Option<std.sys.Stat>)
+    needs { std.sys.Fs, std.os.Libc } fails { Problem, std.sys.IoError } {
+    let pinned = "/proc/self/fd/${directory.borrow().raw_fd()}"
+    let socket = "$pinned/api.sock"
+    if std.sys.Fs.exists(socket)? {
+        let .Some(info) = api else { fail unsafe_transition() }
+        if (info.mode & 61440) != 49152 || info.nlink != 1 || std.sys.Fs.lstat(socket)? != info { fail unsafe_transition() }
+        std.sys.Fs.remove(socket)?
+    }
+    let stopped = std.sys.Fs.lstat("$pinned/vmm.log")?
+    if stopped.nlink != 1 || stopped != std.sys.Fs.stat_fd(log)? { fail unsafe_transition() }
+    std.sys.Fs.remove("$pinned/vmm.log")?
+    if vm_identity(std.sys.Fs.lstat(logs)?)? != vm_identity(std.sys.Fs.stat_fd(directory)?)? { fail unsafe_transition() }
+    std.os.rmdir(logs) catch { std.os.Errno { code } => fail std.sys.io_of(code, logs) }
+}
+
+priv fn firecracker(stage: VmStage, sequence: u64, nonce: str, request: str, id: str) -> VmExchange
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc }
+    fails { Problem, std.sys.IoError } {
+    let logs = "${stage.root}/logs/$nonce"
+    std.sys.Fs.create_dir_mode(logs, 448)?
+    let directory = std.sys.Fs.open(logs, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move directory)
+    let pinned = "/proc/self/fd/${directory.borrow().raw_fd()}"
+    let log = std.sys.Fs.open("$pinned/vmm.log", .CreateNew)?
+    defer std.sys.Fs.close_quiet(move log)
+    let api: Option<std.sys.Stat> = .None
+    let exchange = controller_session(stage, "$pinned/api.sock", sequence, nonce, request, id, mut api) catch {
+        error => {
+            if api.is_some() { remove_controller_logs(logs, directory, log, api)? }
+            fail error
+        },
+    }
+    remove_controller_logs(logs, directory, log, api)?
+    check_fc_format(stage.bundle, stage.dir)?
+    exchange
 }

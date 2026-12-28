@@ -89,6 +89,7 @@ priv struct Report {
 
 priv struct Request {
     operation: str,
+    slot: Option<u64> = .None,
     hold_ms: u64 = 0,
     backend: str = "",
     name: str = "",

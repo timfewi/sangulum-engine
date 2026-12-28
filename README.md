@@ -38,6 +38,10 @@ Each execution stores a copy of the workspace and private roots. Use
 bases require explicit expiry. See [CLI v1](docs/cli-v1.md) for replay
 comparisons, retention, private paths, logs and exit codes.
 
+`sanguis limits --json` reports project storage and optional local capacity
+limits. [Project admission](docs/cli-v1.md#project-admission) is off by default.
+Set budgets while idle to bound simultaneous clients sharing one state root.
+
 [Sanguis Build Tuner](https://github.com/timfewi/sanguis-build-tuner) uses
 the public CLI to compare compiler settings on fresh workspace forks.
 

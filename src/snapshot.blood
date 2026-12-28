@@ -87,14 +87,24 @@ priv fn git_command(cwd: str) -> std.sys.Command needs { std.sys.Env } {
     git
 }
 
-priv fn import_commit(req: Request, root: str, mut report: Report)
-    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+priv fn import_commit(home: str, req: Request, root: str, mut report: Report)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem, std.sys.IoError } {
     let git = git_command(std.sys.Fs.resolve(req.source)?)
     git.args = ["rev-parse", "--verify", "--end-of-options", "${req.rev}^{commit}"]
     report.revision = tool(git)?
+    let estimate: u64 = 0
+    if req.slot.is_some() {
+        git.args = ["ls-tree", "-r", "-t", "--full-tree", "--format=%(objectsize)", report.revision.clone()]
+        estimate = import_estimate(tool(git)?)?
+        plan_writes(home, req, estimate.saturating_add(estimate))?
+    }
     let archive = "$root/commit.tar"
     git.args = ["archive", "--format=tar", "--output=$archive", report.revision.clone()]
     let _ = tool(git)?
+    if req.slot.is_some() {
+        let actual = std.sys.Fs.lstat(archive)?.len
+        if actual > estimate { plan_writes(home, req, actual.saturating_add(actual))? }
+    }
     report.archive_sha256 = digest(archive)?
     let tar = std.sys.command("tar")
     tar.env = .Some(environment(Map.new(), root))
@@ -132,14 +142,16 @@ priv fn create(home: str, id: str, req: Request) -> Report
         revision: "", workspace_path: "$data/workspace", copy_mode: "import", env: paths(data),
     }
     if req.operation == "replay" {
-        replay(home, req.base, data, mut report)?
+        replay(home, req, data, mut report)?
         return report
     }
     if req.operation == "fork" || req.operation == "checkpoint" {
-        let lock = read_lock(home, req.base)?
-        defer std.sys.Fs.Lock.release(move lock)
+        let lock = name_lease(home, req.base, .SharedNonBlocking)?
+        defer std.sys.Fs.close_quiet(move lock)
+        wait_runner(home, req.base)?
         let parent = load(home, req.base)?
         check_backend(req, parent)?
+        if req.slot.is_some() { plan_snapshot(home, req, parent)? }
         let source = object_path(home, parent.name, parent.id)
         if parent.backend == "directory" { require_roots(source)? }
         report.revision = parent.revision.clone()
@@ -181,8 +193,11 @@ priv fn create(home: str, id: str, req: Request) -> Report
         std.sys.Fs.create_dir_mode(path, 448)?
     }
     let start = std.sys.Clock.now()
-    import_commit(req, root, mut report)?
+    import_commit(home, req, root, mut report)?
     let import_ns = std.sys.Clock.now() - start
+    if req.slot.is_some() && req.recipe.is_empty() && (vm_backend(req.backend) || !req.argv.is_empty()) {
+        plan_writes(home, req, 0)?
+    }
     if vm_backend(req.backend) {
         report.backend = req.backend.clone()
         configure_vm(mut report)

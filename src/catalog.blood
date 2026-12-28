@@ -60,7 +60,7 @@ priv fn parent_name(home: str, id: str) -> str needs { std.sys.Fs } fails { Prob
 }
 
 priv fn collect(home: str, req: Request, mut result: Query)
-    needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Problem, std.sys.IoError } {
     let objects = catalog(home)?
     let keep: Set<str> = Set.new()
     let retiring = ""
@@ -97,6 +97,20 @@ priv fn collect(home: str, req: Request, mut result: Query)
             }
         }
     }
+    for item in objects {
+        if item.kind != "branch" || !vm_backend(item.backend) { continue }
+        if !transition_exists(object_path(home, item.name, item.id))? { continue }
+        let .Some(lock) = std.sys.Fs.try_lock_path("$home/locks/${item.name}")? else {
+            fail problem("busy", "active operation on ${item.name}")
+        }
+        defer std.sys.Fs.Lock.release(move lock)
+        let .Some(runner) = std.sys.Fs.try_lock_path("$home/runners/${item.name}")? else {
+            fail problem("busy", "active foreground command on ${item.name}")
+        }
+        defer std.sys.Fs.Lock.release(move runner)
+        let id = prune_generations(home, load(home, item.name)?, req.collect)?
+        if !id.is_empty() { result.candidates.push(id) }
+    }
     result.candidates.sort()
     result.dry_run = !req.collect
     if !req.collect {
@@ -121,7 +135,7 @@ priv fn collect(home: str, req: Request, mut result: Query)
 }
 
 priv fn query(home: str, req: Request) -> Query
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { Problem, std.sys.IoError } {
     let result = Query { operation: req.operation.clone() }
     if req.operation == "list" {

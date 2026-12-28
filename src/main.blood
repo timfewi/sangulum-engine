@@ -6,6 +6,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         return help()
     }
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, std.sys.ProcSys, Kvm } {
+        if args.len() == 4 && args[0] == "__firecracker" && valid_id(args[2]) && valid_id(args[3]) {
+            return launch_firecracker(args[1], args[2], args[3])
+        }
         if args.len() == 2 && args[0] == "__kvm_probe" {
             return linux_worker(args[1], "kvm-probe")
         }
@@ -71,6 +74,7 @@ priv fn help() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "drop", "BRANCH [--backend TYPE]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "checkpoint", "BRANCH --name BASE [--backend TYPE]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "list", "List named bases and branches")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "limits", "Show admission, --clear or --set --workers W --cpu C --memory-mib M --disk-mib D [--job-cpu N] --job-memory-mib R --job-disk-mib S")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "diff", "[LEFT] RIGHT")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "export", "[LEFT] RIGHT --output FILE")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "replay", "RUN_ID --name BRANCH")
@@ -95,12 +99,14 @@ priv fn dispatch(args: Vec<str>) -> u8
     let argv: Vec<str> = []
     let separated = false
     let json = false
+    let repeated_json = false
     for arg in args {
         if separated {
             argv.push(arg.clone())
         } else if arg == "--" {
             separated = true
         } else if arg == "--json" {
+            repeated_json = json
             json = true
         } else {
             options.push(arg.clone())
@@ -108,6 +114,12 @@ priv fn dispatch(args: Vec<str>) -> u8
     }
     let op = options.get_cloned(0) ?? ""
     let report = try {
+        if op == "limits" {
+            if separated || repeated_json { fail problem("usage", "unexpected command or repeated --json") }
+            let result = limits(options)?
+            std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+            return 0
+        }
         let req = parse(options, separated, move argv)?
         if op == "kvm-restore" {
             let result = linux_operation(op)?
@@ -177,7 +189,11 @@ priv fn dispatch(args: Vec<str>) -> u8
             std.sys.Stdio.write_out("$text\n")?
             return 0
         }
-        operate(home, req)?
+        if op == "inspect" || op == "drop" {
+            operate(home, req)?
+        } else {
+            workload(home, mut req)?
+        }
     } catch {
         Problem { code, message } => return reject(op, json, Problem { code, message }),
         std.sys.IoError { path, kind } => return reject(op, json, problem("io", "$path: ${std.text.show(kind)}")),

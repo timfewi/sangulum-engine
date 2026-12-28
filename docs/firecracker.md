@@ -56,7 +56,10 @@ types, executable bits, pinned hashes and read/write access to `/dev/kvm`.
 It does not launch a VMM or check CPU compatibility. Directory reports only
 `filesystem_snapshot`; Firecracker also reports `memory_snapshot`,
 `process_resume` and `hardware_isolation`. These describe the backend even
-when `available` is false. Use the opt-in suite for a real boot test.
+when `available` is false. The probe does not test the state filesystem.
+For branch execution on either VM backend, use a local filesystem supporting
+Linux `O_TMPFILE` and `linkat` through `/proc/self/fd`. Use the opt-in suite
+for a real boot and restore test.
 
 ## Client example
 
@@ -114,8 +117,10 @@ These are samples, not a speed guarantee.
   The guest runs as root. Use trusted Git configuration (including archive
   filters), host tools and foreground commands only. There is no jailer,
   resource accounting service or protection from a malicious local owner.
-- The VMM has a private working directory, Unix API socket and serial pipes.
-  Firecracker logs and stderr go to a private file separate from the UART.
+- The VMM has a private working directory and serial pipes. Each attempt
+  has its own Unix API socket and diagnostic file under the object's private
+  logs, outside the snapshot. Firecracker logs and stderr share that file
+  and stay separate from the UART.
   Cold boot and restore allow up to three seconds for the initial connection,
   retrying only transient socket errors while the VMM is alive. The first
   request uses that connection. Sent requests are never replayed. A failed
@@ -159,13 +164,51 @@ These are samples, not a speed guarantee.
 Each `exec` writes a new generation and atomically replaces the named
 manifest after a successful snapshot and shutdown. Engine errors and
 interrupted writes before publication leave the previous generation
-authoritative. The VMM receives a parent-death signal once `setpriv` has
-armed it. After client loss, wait for the name lock and `inspect` the
-sequence and last run before retrying: loss of a response does not imply
-rollback. The next `exec` prunes abandoned generations; `drop` removes
-the entire branch including any orphaned logs. Pending unpublished objects
-are reclaimed by normal CLI recovery. This covers process interruption,
-not power failure.
+authoritative. On cold boot and restore, the launcher arms a parent-death
+signal and checks the original CLI is still its parent before executing the
+pinned `setpriv` and VMM with new privileges disabled. This also applies
+when project limits are off. Publication can succeed even if the client
+loses the response. Check `vm.sequence`, `vm.generation` and the last run
+before deciding whether to repeat a command. Nonzero guest exits commit.
+
+For either Firecracker or direct KVM, let controllers exit and stop other
+clients. Keep the same `SANGUIS_HOME` and limits. For a branch named `trial`:
+
+```sh
+sanguis inspect trial --json
+sanguis limits --json
+sanguis gc --dry-run --json
+# Review all candidate IDs before collecting project-wide garbage.
+sanguis gc --collect --json
+sanguis limits --json
+sanguis inspect trial --json
+```
+
+Both GC modes require an idle catalog and can return `busy` while writers
+still hold leases. The preview lists the abandoned generation UUID in
+`candidates`; collection rechecks ownership and reports removed IDs in
+`collected`. No `--expire` is needed. Verify the current generation is
+unchanged and `observed_bytes` has fallen. Retry only if the intended
+command did not commit. An already admitted `exec` can perform the same
+branch cleanup, but a leftover image can itself prevent admission.
+
+The branch's private transition record identifies the old and staged
+generations. It records each anonymous output's identity before linking it
+into the stage and records the intended read-only transition before changing
+permissions. GC validates the published image, then removes only the other
+recorded generation. It never infers ownership from a UUID or filename alone.
+Unrecorded directories, including leftovers from older engines, are
+retained. A damaged record, unexpected component, replaced file or failed
+image check stops recovery. Keep the state private: in-place writes to a
+still-writable disk cannot be distinguished from guest writes by identity.
+Do not edit generation files or the transition record.
+
+An interruption before the initial record can leave an empty directory.
+An interrupted controller can leave a small log and an inactive socket.
+These still count toward storage. GC leaves them alone; `drop` removes the
+entire branch including leftover diagnostics. Normal CLI recovery reclaims
+pending unpublished objects. This covers process interruption, not power
+failure.
 
 For bad images or an incompatible host, stop using that checkpoint and
 prepare a new base from the trusted revision and pinned bundle. Do not edit

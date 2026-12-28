@@ -267,7 +267,7 @@ priv fn named_linux(kvm: i32, bundle: str, ram: i64, input: str) -> DirectResult
         fail state_error("unexpected VM preparation target")
     }
     let command = SerialCommand { nonce: nonce.clone(), frame, expected: "" }
-    let exchange = run_generation(kvm, bundle, ram, dir, previous, request.source, id, move command)?
+    let exchange = run_generation(kvm, bundle, ram, root, dir, previous, request.source, id, move command)?
     DirectResult { id: id.clone(), nonce: nonce.clone(), generation: generation.clone(), sequence, exchange }
 }
 

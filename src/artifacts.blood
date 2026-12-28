@@ -84,8 +84,8 @@ priv fn deliver_program(source: str, output: str, mut work: Work)
     work.hash_ns += std.sys.Clock.now() - hash_start
 }
 
-priv fn lookup(home: str, output: str, limit: u64, mut work: Work) -> bool
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn lookup(home: str, req: Request, output: str, limit: u64, mut work: Work) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { Problem, std.sys.IoError } {
     let dir = "$home/work/cache/${work.key}"
     trim_cache(home, limit, mut work)?
     if !std.sys.Fs.exists(dir)? {
@@ -119,6 +119,7 @@ priv fn lookup(home: str, output: str, limit: u64, mut work: Work) -> bool
         work.reason = "sample_rebuild"
         return false
     }
+    plan_writes(home, req, info.len.saturating_add(METADATA_BYTES), .Delivery)?
     deliver_program("$dir/program", output, mut work)?
     if work.artifact_sha256 != record.digest {
         std.sys.Fs.remove(output)?
@@ -176,8 +177,8 @@ priv fn store_artifact(home: str, program: str, limit: u64, mut work: Work)
     work.cache_bytes += work.artifact_bytes
 }
 
-priv fn begin_build(home: str, spec: Build, report: Report, limit: u64, mut work: Work) -> Option<std.sys.Fs.Lock>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError } {
+priv fn begin_build(home: str, req: Request, spec: Build, report: Report, limit: u64, mut work: Work) -> Option<std.sys.Fs.Lock>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } fails { Problem, std.sys.IoError } {
     let gate = std.sys.Fs.lock_path("$home/work/gate")?
     defer std.sys.Fs.Lock.release(move gate)
     if !spec.eligible {
@@ -193,16 +194,20 @@ priv fn begin_build(home: str, spec: Build, report: Report, limit: u64, mut work
             let start = std.sys.Clock.now()
             let prior_hash = work.hash_ns
             let output = "${object_path(home, report.name, report.id)}/data/output/program"
-            let hit = lookup(home, output, limit, mut work)?
+            let hit = lookup(home, req, output, limit, mut work)?
             work.storage_ns += std.sys.Clock.now() - start - work.copy_ns - (work.hash_ns - prior_hash)
             if hit { return .None }
         }
+    }
+    if req.slot.is_some() {
+        let source = package_root(report.workspace_path, spec.package_dir)
+        plan_writes(home, req, allocation(source)?.saturating_add(METADATA_BYTES), .Command)?
     }
     .Some(subscribe(home, spec, report.workspace_path, mut work)?)
 }
 
 priv fn prepare_build(home: str, req: Request, mut report: Report, import_ns: u64)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { Problem, std.sys.IoError } {
     let limit = if req.reuse == "artifact" || req.reuse == "verify" { budget()? } else { 0 }
     let start = std.sys.Clock.now()
@@ -217,7 +222,7 @@ priv fn prepare_build(home: str, req: Request, mut report: Report, import_ns: u6
         package_dir: req.package_dir.clone(), profile: req.profile.clone(), jobs: req.jobs.clone(),
         hash_ns: std.sys.Clock.now() - start,
     }
-    let .Some(lease) = begin_build(home, spec, report, limit, mut work)? else {
+    let .Some(lease) = begin_build(home, req, spec, report, limit, mut work)? else {
         report.work = .Some(work)
         return
     }
@@ -239,6 +244,15 @@ priv fn prepare_build(home: str, req: Request, mut report: Report, import_ns: u6
     }
     defer std.sys.Fs.Lock.release(move gate)
     std.sys.Fs.Lock.release(move lease)
+    if req.slot.is_some() {
+        let bytes = std.sys.Fs.lstat("$job/out")?.len.saturating_add(std.sys.Fs.lstat("$job/err")?.len)
+        if result.exit_code == 0 {
+            let size = std.sys.Fs.lstat("$job/program")?.len
+            bytes = bytes.saturating_add(size)
+            if work.status == "built" && size <= limit { bytes = bytes.saturating_add(size) }
+        }
+        plan_writes(home, req, bytes.saturating_add(METADATA_BYTES), .Delivery)?
+    }
     if result.exit_code == 0 {
         deliver_program("$job/program", "$root/data/output/program", mut work)?
         if work.status == "built" && (work.policy == "artifact" || work.policy == "verify") {

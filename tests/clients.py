@@ -2,6 +2,7 @@
 
 import contextlib
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -76,18 +77,35 @@ class ClientCase(unittest.TestCase):
         ).strip()
         self.prepare = ["prepare", "--source", self.source, "--rev", "HEAD", "--name", "base"]
 
-    def start(self, *args):
+    def start(self, *args, barrier=None):
+        argv = [CLI, *args]
+        if barrier is not None:
+            launch = "import os, sys; print('ready', flush=True); os.read(0, 1); os.execv(sys.argv[1], sys.argv[1:])"
+            argv = [sys.executable, "-c", launch, *argv]
         process = subprocess.Popen(
-            [CLI, *args], env=self.env, cwd=self.root, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            argv, env=self.env, cwd=self.root, text=True,
+            stdin=barrier, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         self.addCleanup(self.stop, process)
         return process
+
+    def synchronized(self, *commands):
+        reader, writer = os.pipe()
+        try:
+            clients = [self.start("--json", *args, barrier=reader) for args in commands]
+            for proc in clients:
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                self.assertEqual(proc.stdout.readline(), "ready\n")
+        finally:
+            os.close(reader)
+            os.close(writer)
+        return clients
 
     @staticmethod
     def stop(process):
         if process.poll() is None:
             process.kill()
+        if not process.stdout.closed:
             process.communicate(timeout=3)
 
     def result(self, process, code=0):
@@ -102,6 +120,39 @@ class ClientCase(unittest.TestCase):
 
     def call(self, *args, code=0):
         return self.result(self.start("--json", *args), code)
+
+    def limit_args(self, workers=4, cpu=8, memory=4096, disk=2048, job_cpu=None, job_memory=128, job_disk=32):
+        args = ["limits", "--set", "--workers", str(workers), "--cpu", str(cpu),
+                "--memory-mib", str(memory), "--disk-mib", str(disk),
+                "--job-memory-mib", str(job_memory), "--job-disk-mib", str(job_disk)]
+        if job_cpu is not None:
+            args.extend(["--job-cpu", str(job_cpu)])
+        return args
+
+    def limited(self, *args):
+        result = self.call(*args, code=1)
+        self.assertEqual(result["error"]["code"], "resource_limit", result)
+        self.assertNotIn("run", result)
+        return result["error"]["message"]
+
+    def counters(self, slots, cpu, memory, disk=None):
+        live = self.call("limits")
+        self.assertEqual((live["active_slots"], live["reserved_cpu"], live["reserved_memory_mib"]),
+                         (slots, cpu, memory))
+        if disk is None:
+            self.assertGreater(live["reserved_disk_mib"], slots * live["policy"]["job_disk_mib"])
+        else:
+            self.assertEqual(live["reserved_disk_mib"], disk)
+        return live
+
+    def wait_for_table(self, clients, descriptors):
+        path = self.home / "v1/limits"
+        deadline = time.monotonic() + 2
+        while not any(sum(fd.resolve() == path for fd in Path(f"/proc/{p.pid}/fd").glob("*")) >= descriptors
+                      for p in clients):
+            self.assertTrue(all(p.poll() is None for p in clients))
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.002)
 
     def wait_for(self, marker, process):
         deadline = time.monotonic() + 10
@@ -750,6 +801,375 @@ for root in [Path.cwd(), Path(os.environ["SANGUIS_OUTPUT_DIR"])]:
         self.assertTrue((self.source / "AGENTS.md").exists())
 
 
+class Admission(ClientCase):
+    def setUp(self):
+        super().setUp()
+        self.state = self.home / "v1"
+        self.table = self.state / "limits"
+
+    @staticmethod
+    def allocation(root):
+        return sum(max((s.st_size + 4095) // 4096 * 4096, s.st_blocks * 512)
+                   for s in (f.lstat() for f in [root, *root.rglob("*")]))
+
+    def fill_to_boundary(self, data):
+        payload = data / "workspace/payload"
+        payload.touch()
+        size = self.allocation(data)
+        target = ((size >> 20) + 3) << 20
+        payload.write_bytes(bytes(target - 32768 - size))
+        self.assertEqual(self.allocation(data), target - 32768)
+        return (target >> 20) + 1
+
+    def test_strict_atomic_policy_and_recovery(self):
+        off = self.counters(0, 0, 0, 0)
+        self.assertIsNone(off["policy"])
+        self.assertIsNone(off["available_width"])
+        self.assertFalse(off["enabled"])
+        self.assertFalse(self.table.exists())
+        args = self.limit_args()
+        original = self.call(*args)
+        self.assertEqual(original["policy"], {
+            "workers": 4, "cpu": 8, "memory_mib": 4096, "disk_mib": 2048,
+            "job_cpu": 1, "job_memory_mib": 128, "job_disk_mib": 32,
+        })
+        self.assertEqual(original["available_width"], 4)
+        self.assertEqual(self.table.stat().st_mode & 0o777, 0o600)
+        before = self.table.read_bytes()
+        for invalid in [
+            ["limits", "--set"], ["limits", "--clear", "--set"], ["limits", "--workers", "1"],
+            ["limits", "--", "true"], ["limits", "--json"], args[:-1], args[:-2],
+            [*args, "--cpu", "3"], [*args, "--bogus", "3"], [*args[:-2], "--job-cpu", "1"],
+            self.limit_args(workers=257), self.limit_args(cpu=65537), self.limit_args(memory=2**30 + 1),
+            self.limit_args(disk=2**64), self.limit_args(job_memory=4097), self.limit_args(job_disk=2049),
+            self.limit_args(job_cpu=9), self.limit_args(job_cpu=0), self.limit_args(workers=0),
+            *[self.limit_args(job_disk=v) for v in ("-1", "+1", "01", " 1", "1.5", "1e2", "0x10", "0", "")],
+        ]:
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.call(*invalid, code=2)["error"]["code"], "usage")
+                self.assertEqual(self.table.read_bytes(), before)
+        with self.table.open("rb") as old:
+            updated = self.call(*self.limit_args(job_cpu=3))
+            self.assertEqual(updated["available_width"], 2)
+            self.assertEqual(old.read(), before)
+            self.assertNotEqual(os.fstat(old.fileno()).st_ino, self.table.stat().st_ino)
+        pending = self.state / ".limits.next"
+        pending.write_bytes(b"partial")
+        self.assertEqual(self.call("limits")["policy"], updated["policy"])
+        self.call(*args)
+        self.assertFalse(pending.exists())
+        for damaged in (b"", before[:-1], before + b"0", before.replace(b'"workers":4', b'"workers":8'),
+                        b"\xff" + before[1:]):
+            self.table.write_bytes(damaged)
+            for command in (["limits"], self.prepare):
+                self.assertEqual(self.call(*command, code=1)["error"]["code"], "invalid_state")
+            self.assertEqual(self.call("list")["objects"], [])
+            self.assertEqual(self.call(*args)["policy"], original["policy"])
+        target = self.root / "private"
+        target.write_text("unchanged")
+        self.table.unlink()
+        self.table.symlink_to(target)
+        self.assertEqual(self.call("limits", code=1)["error"]["code"], "invalid_state")
+        self.assertFalse(self.call("limits", "--clear")["enabled"])
+        self.assertEqual(target.read_text(), "unchanged")
+        self.table.symlink_to(self.root / "missing")
+        self.assertEqual(self.call(*self.prepare, code=1)["error"]["code"], "invalid_state")
+        self.call(*args)
+        self.table.chmod(0)
+        self.assertEqual(self.call(*self.prepare, code=1)["error"]["code"], "invalid_state")
+        self.assertFalse(self.call("limits", "--clear")["enabled"])
+        self.call(*self.prepare)
+
+    def test_denial_per_resource_and_live_counters(self):
+        self.call(*self.prepare)
+        self.call("fork", "base", "--name", "active")
+        for key, budget in (("workers", 1), ("cpu", 3), ("memory", 255), ("disk", 63)):
+            with self.subTest(key=key):
+                args = self.limit_args(job_cpu=2, **{key: budget})
+                self.assertEqual(self.call(*args)["available_width"], 1)
+                gate = self.root / key
+                p = self.start("--json", "exec", "active", "--", sys.executable, "-c", WRITER, gate)
+                self.wait_for(gate.with_suffix(".ready"), p)
+                try:
+                    self.assertEqual(self.counters(1, 2, 128)["available_width"], 0)
+                    for op in [args, ["limits", "--clear"]]:
+                        self.assertEqual(self.call(*op, code=1)["error"]["code"], "busy")
+                    self.assertEqual(self.call("inspect", "base")["kind"], "base")
+                    self.assertEqual(len(self.call("list")["objects"]), 2)
+                    names = set(self.state.rglob("*"))
+                    for i in range(3):
+                        message = self.limited(*self.prepare[:-1], f"attempt{i}")
+                        self.assertIn(key.rstrip("s"), message.lower())
+                    self.assertEqual(set(self.state.rglob("*")), names)
+                finally:
+                    gate.touch()
+                    self.result(p)
+                self.counters(0, 0, 0, 0)
+        self.call("fork", "base", "--name", "available")
+
+    def test_concurrent_cap_and_surviving_foreground(self):
+        self.adopt_orphans()
+        self.call(*self.prepare)
+        for name in ("left", "right", "spare"):
+            self.call("fork", "base", "--name", name)
+        gate = self.root / "left"
+        left = self.start("--json", "exec", "left", "--", sys.executable, "-c", WRITER, gate)
+        self.wait_for(gate.with_suffix(".ready"), left)
+        self.assertEqual(self.call(*self.limit_args(), code=1)["error"]["code"], "busy")
+        gate.touch()
+        run = self.result(left)["run"]["run_id"]
+        self.call(*self.limit_args(workers=2))
+        processes = []
+        for name in ("left", "right"):
+            gate = self.root / f"{name}-hold"
+            proc = self.start("--json", "exec", name, "--", sys.executable, "-c", WRITER, gate)
+            self.wait_for(gate.with_suffix(".ready"), proc)
+            processes.append(proc)
+        left, right = processes
+        supervisor, monitor = self.child(left.pid, CLI, b"__supervise")
+        _, writer = self.child(supervisor, sys.executable)
+        self.kill_owners(left, monitor)
+        self.assertEqual(self.counters(2, 2, 256)["available_width"], 0)
+        commands = [self.prepare, ["exec", "spare", "--", "true"], ["fork", "base", "--name", "trial"],
+                    ["checkpoint", "spare", "--name", "saved"], ["replay", run, "--name", "retry"]]
+        for args in commands:
+            self.limited(*args)
+        clients = [self.start("--json", *self.prepare[:-1], f"wave{i}") for i in range(8)]
+        for proc in clients:
+            self.assertIn(self.result(proc, 1)["error"]["code"], ("busy", "resource_limit"))
+        self.assertEqual(self.call("limits", "--clear", code=1)["error"]["code"], "busy")
+        self.call("drop", "spare")
+        self.assertEqual(self.call("gc", "--collect", code=1)["error"]["code"], "busy")
+        signal.pidfd_send_signal(self.pidfd(right.pid), signal.SIGKILL)
+        right.communicate(timeout=3)
+        deadline = time.monotonic() + 3
+        while self.call("limits")["active_slots"] != 1:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        self.call("fork", "base", "--name", "trial")
+        self.assertFalse(self.exited(writer))
+        self.counters(1, 1, 128)
+        (self.root / "left-hold").touch()
+        self.assertTrue(self.exited(writer, 3000))
+        self.counters(0, 0, 0, 0)
+        self.assertEqual(self.call("inspect", "left")["run"]["result"], "interrupted")
+        self.call("limits", "--clear")
+
+    def test_fork_copy_inherits_slot_after_cli_death(self):
+        self.adopt_orphans()
+        self.call(*self.prepare)
+        seed = self.call("fork", "base", "--name", "seed")
+        self.fill_to_boundary(Path(seed["workspace_path"]).parent)
+        saved = self.call("checkpoint", "seed", "--name", "saved")
+        data = Path(saved["workspace_path"]).parent
+        charge = (self.allocation(data) + 65536 + (1 << 20) - 1) >> 20
+        self.call(*self.limit_args(workers=1, job_disk=1))
+        tools = self.root / "tools"
+        tools.mkdir()
+        wrapper = tools / "cp"
+        wrapper.write_text(f"#!{sys.executable}\nimport os, sys, time\n"
+                           "open('copy-ready', 'w').close()\n"
+                           "while not os.path.exists('release-copy'): time.sleep(0.01)\n"
+                           f"os.execv({shutil.which('cp')!r}, sys.argv)\n")
+        wrapper.chmod(0o700)
+        self.env["PATH"] = f'{tools}:{self.env["PATH"]}'
+        proc = self.start("--json", "fork", "saved", "--name", "trial", "--copy", "full")
+        self.wait_for(self.root / "copy-ready", proc)
+        _, copy = self.child(proc.pid, sys.executable)
+        try:
+            signal.pidfd_send_signal(self.pidfd(proc.pid), signal.SIGKILL)
+            proc.communicate(timeout=3)
+            self.counters(1, 1, 128, charge)
+            self.limited(*self.prepare[:-1], "other")
+            self.assertTrue((self.state / "pending/trial").exists())
+            self.assertEqual(self.call("limits", "--clear", code=1)["error"]["code"], "busy")
+        finally:
+            (self.root / "release-copy").touch()
+        self.assertTrue(self.exited(copy, 3000))
+        self.counters(0, 0, 0, 0)
+        self.call("fork", "saved", "--name", "trial")
+        self.assertFalse((self.state / "pending/trial").exists())
+
+    def test_measured_copies_retention_and_over_budget_cleanup(self):
+        self.call(*self.prepare)
+        trial = self.call("fork", "base", "--name", "trial")
+        workspace = Path(trial["workspace_path"])
+        with (workspace / "sparse").open("wb") as stream:
+            stream.truncate(12 << 20)
+        self.call(*self.limit_args(job_disk=1))
+        run = self.call("exec", "trial", "--", "true")["run"]["run_id"]
+        self.call("checkpoint", "trial", "--name", "saved")
+        cache = self.state / "work/cache/unused"
+        cache.mkdir()
+        with (cache / "payload").open("wb") as stream:
+            stream.truncate(9 << 20)
+        retained = self.call("limits")["observed_bytes"]
+        self.assertGreaterEqual(retained, (12 * 3 + 9) << 20)
+        self.assertEqual(retained, self.allocation(self.state))
+        self.call(*self.limit_args(disk=(retained >> 20) + 8, job_disk=1))
+        for args in (["fork", "saved", "--name", "full", "--copy", "full"],
+                     ["checkpoint", "trial", "--name", "next"], ["exec", "trial", "--", "touch", "ran"]):
+            self.assertIn("disk", self.limited(*args))
+        self.call(*self.limit_args(disk=(retained >> 20) + 20, job_disk=1))
+        self.limited("replay", run, "--name", "again")
+        self.call(*self.limit_args(disk=(retained >> 20) + 20, job_disk=10))
+        self.limited("exec", "trial", "--", "touch", "ran")
+        self.assertFalse((workspace / "ran").exists())
+        self.assertEqual(self.call("inspect", "trial")["run_ids"], [run])
+        self.assertEqual(self.call(*self.limit_args(disk=5, job_disk=1))["available_width"], 0)
+        self.limited(*self.prepare[:-1], "blocked")
+        self.call("drop", "trial")
+        self.assertNotIn(run, self.call("gc", "--collect")["collected"])
+        self.assertIn(run, self.call("gc", "--collect", "--expire", "saved")["collected"])
+        self.assertTrue((cache / "payload").exists())
+        self.assertEqual(self.call("limits")["available_width"], 0)
+        self.call("limits", "--clear")
+        self.call("fork", "base", "--name", "trial")
+
+    def test_unmeasurable_and_contended_state(self):
+        self.call(*self.limit_args())
+        before = self.table.read_bytes()
+        with self.table.open("r+b") as table:
+            fcntl.flock(table, fcntl.LOCK_EX)
+            for args in (self.prepare, ["limits"]):
+                start = time.monotonic()
+                self.assertEqual(self.call(*args, code=1)["error"]["code"], "busy")
+                self.assertLess(time.monotonic() - start, 2)
+        self.assertEqual(self.table.read_bytes(), before)
+        unknown = self.state / os.fsdecode(b"\xff")
+        unknown.touch()
+        self.limited("limits")
+        self.limited(*self.prepare)
+        self.limited(*self.limit_args(workers=1))
+        self.assertEqual(self.table.read_bytes(), before)
+        self.assertFalse((self.state / ".limits.next").exists())
+        self.assertIsNone(self.call("limits", "--clear")["observed_bytes"])
+        unknown.unlink()
+        self.assertFalse(self.call("limits")["enabled"])
+
+    def test_table_damage_during_handshake_fails_closed(self):
+        self.call(*self.limit_args())
+        with self.table.open("r+b") as table:
+            fcntl.flock(table, fcntl.LOCK_EX)
+            client = self.start("--json", *self.prepare)
+            self.wait_for_table([client], 1)
+            table.truncate(self.table.stat().st_size - 1)
+        self.assertEqual(self.result(client, 1)["error"]["code"], "invalid_state")
+        self.assertFalse(list((self.state / "pending").iterdir()))
+        self.assertFalse(list((self.state / "objects").iterdir()))
+        self.call(*self.limit_args())
+        self.call(*self.prepare)
+
+    def test_import_budget_and_repeated_slot_reuse(self):
+        self.assertEqual(self.call(*self.limit_args(disk=2, job_disk=1))["available_width"], 1)
+        marker = self.root / "started"
+        self.limited(*self.prepare, "--", "touch", marker)
+        self.assertFalse(marker.exists())
+        self.assertFalse(list((self.state / "objects").iterdir()))
+        self.assertFalse(list((self.state / "pending").iterdir()))
+        self.call(*self.limit_args(disk=64, job_disk=1))
+        self.call(*self.prepare)
+        self.call("fork", "base", "--name", "trial")
+        self.call("drop", "trial")
+        before = self.table.stat()
+        names = set(self.state.rglob("*"))
+        for _ in range(5):
+            self.call("fork", "base", "--name", "trial")
+            self.call("drop", "trial")
+            self.counters(0, 0, 0, 0)
+        self.assertEqual(set(self.state.rglob("*")), names)
+        self.assertEqual(self.table.stat().st_ino, before.st_ino)
+        self.assertEqual(self.table.stat().st_size, before.st_size)
+
+    def test_damaged_live_slot_is_not_treated_as_free(self):
+        self.call(*self.limit_args(workers=2))
+        empty = self.table.read_bytes()
+        gate = self.root / "hold"
+        proc = self.start("--json", *self.prepare, "--", sys.executable, "-c", WRITER, gate)
+        self.wait_for(gate.with_suffix(".ready"), proc)
+        try:
+            self.counters(1, 1, 128, 32)
+            live = self.table.read_bytes()
+            offset = next(i for i, b in enumerate(live) if b != empty[i])
+            with self.table.open("r+b") as table:
+                table.seek(offset)
+                table.write(bytes([live[offset] ^ 1]))
+            for operation in (["limits"], [*self.prepare[:-1], "peer"]):
+                self.assertEqual(self.call(*operation, code=1)["error"]["code"], "invalid_state")
+            self.assertEqual(self.call("limits", "--clear", code=1)["error"]["code"], "busy")
+        finally:
+            gate.touch()
+            self.result(proc)
+        self.counters(0, 0, 0, 0)
+        self.call("fork", "base", "--name", "peer")
+
+    def test_paired_clients_use_both_slots_without_retries(self):
+        self.call(*self.limit_args(workers=2, cpu=2, memory=1024, disk=2048, job_memory=384, job_disk=256))
+        for wave in range(3):
+            bases = [f"base{wave}{side}" for side in "ab"]
+            branches = [f"trial{wave}{side}" for side in "ab"]
+            captures = 0
+            for op, names in (("prepare", bases), ("exec", branches)):
+                if op == "prepare":
+                    commands = [[*self.prepare[:-1], name] for name in names]
+                else:
+                    forks = self.synchronized(*[["fork", base, "--name", name]
+                                                for base, name in zip(bases, branches)])
+                    for proc, name in zip(forks, names):
+                        data = Path(self.result(proc)["workspace_path"]).parent
+                        captures += self.fill_to_boundary(data)
+                        self.assertLess((self.state / "names" / name).stat().st_size, 32768)
+                    commands = [["exec", name] for name in names]
+                gates = [self.root / name for name in names]
+                clients = self.synchronized(*[[*cmd, "--", sys.executable, "-c", WRITER, gate]
+                                              for cmd, gate in zip(commands, gates)])
+                try:
+                    for proc, gate in zip(clients, gates):
+                        self.wait_for(gate.with_suffix(".ready"), proc)
+                    live = self.counters(2, 2, 768, 512 + captures)
+                    self.assertEqual(live["observed_bytes"], self.allocation(self.state))
+                    self.assertEqual(live["available_width"], 0)
+                    start = time.monotonic()
+                    self.assertEqual(self.call("limits", "--clear", code=1)["error"]["code"], "busy")
+                    self.assertLess(time.monotonic() - start, 0.5)
+                finally:
+                    for gate in gates:
+                        gate.touch()
+                for proc in clients:
+                    result = self.result(proc)
+                    self.assertEqual(result["operation"], op)
+                    self.assertEqual(len(result["runs"]), 1)
+                    self.assertEqual(Path(result["run"]["stdout_path"]).read_text(), "begin\nfinished\n")
+                self.assertEqual(self.counters(0, 0, 0, 0)["available_width"], 2)
+
+    def test_simultaneous_launches_never_exceed_width(self):
+        self.adopt_orphans()
+        self.call(*self.prepare)
+        for i in range(8):
+            self.call("fork", "base", "--name", f"trial{i}")
+        self.call(*self.limit_args(workers=2))
+        gates = [self.root / f"hold{i}" for i in range(8)]
+        clients = self.synchronized(*[["exec", f"trial{i}", "--", sys.executable, "-c", WRITER, gate]
+                                      for i, gate in enumerate(gates)])
+        deadline = time.monotonic() + 8
+        try:
+            for proc, gate in zip(clients, gates):
+                while not gate.with_suffix(".ready").exists() and proc.poll() is None:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                if proc.poll() is not None:
+                    self.assertEqual(self.result(proc, 1)["error"]["code"], "resource_limit")
+            self.assertEqual(len(list(self.root.glob("hold*.ready"))), 2)
+            self.assertEqual(self.call("limits")["active_slots"], 2)
+        finally:
+            for gate in gates:
+                gate.touch()
+        for proc, gate in zip(clients, gates):
+            if gate.with_suffix(".ready").exists():
+                self.result(proc)
+        self.counters(0, 0, 0, 0)
+
+
 class Sharing(ClientCase):
     def recipe(self, name, policy="artifact", *options):
         return [*self.prepare[:-1], name, "--recipe", "blood-v1", "--package", "fixtures/hello",
@@ -784,6 +1204,59 @@ class Sharing(ClientCase):
         finally:
             signal.pidfd_send_signal(compiler, signal.SIGCONT)
         self.assertTrue(self.exited(compiler, 15000))
+
+    def test_admission_follows_compiler_and_subscribers(self):
+        self.adopt_orphans()
+        self.call(*self.limit_args(cpu=6, job_cpu=2))
+        self.assertIn("CPU", self.limited(*self.recipe("large", "artifact", "--jobs", "7")))
+        first = self.start("--json", *self.recipe("first", "coalesce", "--jobs", "3"))
+        job, monitor, compiler = self.active_compiler(first)
+        second = self.start("--json", *self.recipe("second", "coalesce", "--jobs", "3"))
+        self.assertEqual(self.subscription(second), job)
+        self.assertEqual(self.counters(2, 6, 256, 66)["available_width"], 0)
+        self.assertIn("CPU", self.limited(*self.prepare))
+        self.stop(first)
+        self.counters(2, 6, 256, 66)
+        signal.pidfd_send_signal(monitor, signal.SIGKILL)
+        with self.surviving_compiler(monitor, compiler):
+            self.assertEqual(self.result(second, 1)["error"]["code"], "worker_lost")
+            self.assertEqual(self.counters(1, 3, 128, 33)["available_width"], 1)
+            self.limited(*self.recipe("other", "observe", "--jobs", "4"))
+            self.assertEqual(self.call("limits", "--clear", code=1)["error"]["code"], "busy")
+            self.assertEqual(self.call("gc", "--collect", code=1)["error"]["code"], "busy")
+        self.assertIn(job.name, self.idle_gc("--collect")["collected"])
+        self.counters(0, 0, 0, 0)
+        built = self.call(*self.recipe("first", "artifact", "--jobs", "3"))
+        self.assertTrue(built["work"]["executed"])
+        hit = self.call(*self.recipe("second", "artifact", "--jobs", "3"))
+        self.assertEqual(hit["work"]["status"], "hit")
+        self.assertEqual(hit["work"]["artifact_sha256"], built["work"]["artifact_sha256"])
+        self.counters(0, 0, 0, 0)
+
+    def test_admitted_shared_build_and_contended_delivery(self):
+        self.call(*self.limit_args(workers=2, cpu=2, memory=1024, disk=2048, job_memory=384, job_disk=256))
+        for policy in ("coalesce", "artifact"):
+            clients = self.synchronized(self.recipe(f"{policy}-a", policy), self.recipe(f"{policy}-b", policy))
+            job = self.subscription(clients[0])
+            self.assertEqual(self.subscription(clients[1]), job)
+            self.counters(2, 2, 768, 514)
+            with (self.home / "v1/limits").open("r+b") as table:
+                fcntl.flock(table, fcntl.LOCK_EX)
+                self.wait_for(job / "result", clients[0])
+                self.wait_for_table(clients, 2)
+            results = [self.result(p) for p in clients]
+            self.assertEqual({r["work"]["job_id"] for r in results}, {job.name})
+            self.assertEqual({r["work"]["status"] for r in results}, {"built", "joined"})
+            self.assertEqual(sum(r["work"]["executed"] for r in results), 1)
+            self.assertEqual(sum(len(r["runs"]) for r in results), 1)
+            self.assertFalse(job.exists())
+        hits = self.synchronized(self.recipe("hit-a"), self.recipe("hit-b"))
+        for proc in hits:
+            hit = self.result(proc)
+            self.assertEqual(hit["work"]["status"], "hit")
+            self.assertFalse(hit["work"]["executed"])
+            self.assertEqual(hit["work"]["artifact_sha256"], results[0]["work"]["artifact_sha256"])
+        self.counters(0, 0, 0, 0)
 
     def test_observe_only_and_undeclared_commands(self):
         original = self.call(*self.prepare, "--reuse", "observe")["work"]

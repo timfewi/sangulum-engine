@@ -61,6 +61,122 @@ and opaque IDs for comparisons. Unknown options and invalid names fail.
 - `drop BRANCH` removes only an inactive branch. Bases cannot be dropped.
   Concurrent operations on a busy name may fail with `busy`; retry later.
 
+## Project admission
+
+One private `SANGUIS_HOME/v1` is one project. Limits are **off by default**.
+Use the same admission-aware binary for every client. Budgets do not span
+different roots. Example configuration for two single-CPU slots:
+
+```sh
+sanguis limits --json
+sanguis limits --set --workers 2 --cpu 2 --memory-mib 1024 --disk-mib 2048 \
+  --job-memory-mib 384 --job-disk-mib 256 --json
+sanguis limits --clear --json
+```
+
+`--set` replaces the whole policy. All six values are required; optional
+`--job-cpu` defaults to 1. Use positive decimal integers without signs,
+leading zeros or repeated options. Maximums are 256 workers, 65,536 CPU
+units and 1,073,741,824 MiB each of memory and disk. Each job estimate must
+fit its respective project budget. One MiB is 1,048,576 bytes. A project
+already over its disk budget can still set a policy with zero available width.
+
+All three operations report `schema_version: 1`, `operation: "limits"`,
+`ok: true` and:
+
+- `enabled` is a boolean. `policy` is `null` when disabled; otherwise it has
+  integer `workers`, `cpu`, `memory_mib`, `disk_mib`, `job_cpu`,
+  `job_memory_mib` and `job_disk_mib`.
+- `active_slots` counts live reservations. `reserved_cpu`,
+  `reserved_memory_mib` and `reserved_disk_mib` sum their charges, including
+  enlarged reservations. All four counters are zero when disabled.
+- `observed_bytes` measures retained and in-progress data under `v1`.
+  Successful `--clear` can return `null` here if measurement failed.
+- `available_width` estimates how many more ordinary jobs fit now, or is
+  `null` when disabled.
+
+Width is the minimum of remaining workers and the whole jobs that fit
+remaining CPU, memory and disk, clamped to zero. Subtract live reservations
+and, for disk, also subtract `observed_bytes` rounded up to MiB. Active writes
+can therefore count twice. The snapshot is advisory: another client can
+start, or a particular job can need more than the ordinary estimate.
+
+`prepare`, `fork`, `exec`, `checkpoint` and `replay` each take one slot
+before substantive work. A declared Blood build reserves at least `--jobs`
+CPU units. Each subscriber takes a full reservation, even on a join or cache
+hit. Foreground commands, copy helpers, detached build workers, compilers
+and VM controllers inherit the initiating slot. Killing a CLI does not free
+capacity held by surviving work. Linux releases each reservation on last
+close; idle slot contents are ignored. There is no queue or daemon.
+
+Only the admission table lock handshake retries on contention, with short
+sleeps and a 500 ms monotonic budget per acquisition. No operation, command
+or compiler is restarted. The engine does not wait for capacity to become
+available. Policy changes require an idle project and immediately return
+`busy` on catalog contention, including when enabling limits.
+Replacement by rename and removal are atomic against client interruption,
+without a power-loss durability guarantee. Invalid flags return `usage`;
+damaged policy or live slot metadata returns `invalid_state`. Replace or
+clear a damaged policy while idle. `busy` means contention or a changing
+tree; retry later. `resource_limit` means insufficient capacity or unknown
+allocation. These are v1 engine errors. Admission can be rechecked before a
+later stage, including delivery after compilation. A refusal does not publish
+a new name. `list`, `inspect`, `drop` and GC keep their normal consistency
+locks even over budget. Limits do not collect data or change replay retention.
+Comparisons, explicit exports and standalone diagnostics are outside admission.
+
+### Sizing and disk accounting
+
+The local filesystem must support Linux `statx`, `flock` and open-file-description
+range locks. Measurement walks the state tree without following symlinks,
+including replay inputs, logs, jobs, cache, staged copies and VM generations.
+Each entry costs the larger of allocated blocks in bytes and logical size
+rounded up to 4 KiB. Sparse files and reflinked copies are charged at least
+their full logical size each. Missing metadata, overflow and unmeasurable
+names fail closed. Scans cost time proportional to the number of entries.
+
+`--job-disk-mib` estimates **one command's writes**. It is also the minimum
+initial reservation for operations without a command. It is not a forecast
+of total project growth across a batch. For each admission or planning
+check, `--disk-mib` must cover all three at once:
+
+1. Gross project allocation (`observed_bytes` rounded up to MiB).
+2. Outstanding disk reservations of **other** live clients, even if some of
+   those bytes are already visible in the tree.
+3. This operation's planned demand, including engine copies. For example,
+   with 1,000 MiB observed, another slot promising 356 MiB, and a 256 MiB
+   command needing a 100 MiB capture, the check requires 1,712 MiB.
+
+Directory copies use the measured source data tree, allowing full fallback
+even for reflinks. Add 64 KiB for metadata before rounding up to MiB:
+
+- `fork` and `checkpoint` reserve the larger of that copy and the job minimum.
+- `exec` adds the input copy **plus the existing name manifest length** to
+  the command estimate, rounding the copy and manifest together. `replay`
+  adds two input trees (writable copy and capture) with one metadata allowance.
+- Git import estimates archive and extraction together, then checks for a
+  larger archive. Declared builds add package staging to command writes.
+  Reservations retain the largest charge so far. Delivery checks the
+  remaining program, log and potential cache copies against gross storage
+  and other slots, without adding the completed command's writes again.
+- For the current 96 MiB guests and 32 MiB disk, each VM operation reserves
+  at least 256 MiB memory and 130 MiB disk, including offline forks. An
+  `exec` must fit a fresh generation alongside the retained one. After
+  client loss, [idle GC](firecracker.md#recovery) can reclaim an abandoned
+  generation before admission, without starting a guest or changing limits.
+
+Historical standalone batch forecasts can be too low as project limits.
+They may omit overlapping reservations, prepared seeds and retained captures.
+Clients should measure their own workload with admission enabled, size the
+project for peak overlap and leave headroom for the host and file cache.
+
+These are trusted-job estimates, not kernel enforcement. The engine cannot
+predict arbitrary command parallelism, allocator or page-cache use, log growth,
+Git substitutions, concurrent direct edits, open unlinked files or writes
+outside the project. Commands must preserve inherited descriptors and avoid
+unmanaged background work. Budget for those costs and other filesystem
+users; use external cgroups and filesystem quotas for hard ceilings.
+
 ## JSON and exit status
 
 With `--json`, read **one JSON object on stdout**, even for command failures.
@@ -140,6 +256,9 @@ It uses the same pinned kernel, initramfs and host `mkfs` as Firecracker.
 See [setup](../README.md#local-vm-forks). Neither `firecracker` nor `setpriv`
 is needed. No NIC, host share or persistent VM process is configured.
 Use only trusted local state, guest code, Git inputs and foreground commands.
+Both VM backends require `O_TMPFILE` and `linkat` through `/proc/self/fd`
+on the local state filesystem for branch execution. The device and bundle
+probe does not test that filesystem.
 
 ```sh
 sanguis capabilities --backend kvm --json
@@ -197,7 +316,8 @@ at guest exits and allows 200,000 runs including the drain. The monitor
 has a ten-second watchdog and a twelve-second parent timeout; `kvm_timeout`
 and other engine errors leave the last committed generation authoritative.
 After losing a client, inspect the last run ID and sequence before retrying.
-The next `exec` prunes abandoned generations; `drop` removes the branch.
+If storage is tight, preview and collect abandoned generations while idle.
+An admitted `exec` can also clean up its own branch; `drop` removes the branch.
 Directory-only recipes, reuse policies, diff and export are unsupported.
 No replay input or guest tree digest is produced.
 
@@ -513,12 +633,14 @@ and error envelope. All paths in file changes are workspace-relative.
   exits with the command's nonzero status. Read the JSON before deciding.
   Commands use the current host environment. Setup, old runs without an input
   snapshot and interrupted runs cannot be replayed (`input_unavailable`).
-- `gc --dry-run` previews unreferenced inputs; `gc --collect` explicitly
-  removes them. Drop an expired trial branch first. Its recorded inputs
+- `gc --dry-run` previews reclaimable data; `gc --collect` removes it.
+  Drop an expired trial branch to release its inputs. Those inputs
   remain replayable until collection. Named objects are retained by default.
   Add `--expire BASE` to either mode to request retirement of one unreferenced
   base. Descendant references and active operations prevent retirement.
   `candidates` lists reclaimable IDs and `collected` lists removed IDs.
+  Both can include the UUID of an abandoned Firecracker or KVM generation
+  on a retained branch. The current generation stays with its branch.
 
 ### Replay evidence
 
@@ -570,8 +692,9 @@ after `run.duration_ns` stops and is included in the operation's `duration_ns`.
 
 Named branches retain their run inputs; replays also retain the original
 run, and checkpoints retain `source_run_id`. A dropped branch loses its
-workspace and logs immediately. Collection reclaims unreferenced inputs and
-abandoned patch staging directories. For example, preview retirement with
+workspace and logs immediately. Collection reclaims unreferenced inputs,
+abandoned patch staging directories and [verified VM stages](firecracker.md#recovery).
+For example, preview retirement with
 `gc --dry-run --expire tuned`, then use `gc --collect --expire tuned` to
 retire it and collect other unreferenced data. Both require an idle catalog.
 Dry-run skips pending cleanup. Collection and ordinary commands first recover

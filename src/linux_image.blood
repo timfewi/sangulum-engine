@@ -238,10 +238,8 @@ priv fn load_ram(path: str, ram: i64, expected: str) needs { Kvm, std.sys.Fs }
     }
 }
 
-priv fn save_ram(path: str, ram: i64) -> str needs { Kvm, std.sys.Fs }
+priv fn save_ram(file: std.os.Fd, ram: i64) -> str needs { Kvm, std.sys.Fs }
     fails { Problem, std.sys.IoError, std.os.Errno } {
-    let file = std.sys.Fs.open(path, .CreateNew)?
-    defer std.sys.Fs.close_quiet(move file)
     let hash = std.crypto.Sha256.new()
     for i in 0..LINUX_MIB {
         let bytes = guest_read(ram, i * 1048576, 1048576)?
@@ -259,7 +257,7 @@ priv fn check_mapped_queue(session: LinuxSession, ram: i64) needs { Kvm } fails 
     check_drained(q, std.bytes.load_u16_le(available, 0), std.bytes.load_u16_le(used, 0))?
 }
 
-priv fn run_generation(kvm: i32, bundle: str, ram: i64, dir: str, previous: str, source: Option<VmSnapshot>,
+priv fn run_generation(kvm: i32, bundle: str, ram: i64, root: str, dir: str, previous: str, source: Option<VmSnapshot>,
     id: str, move command: SerialCommand) -> VmExchange
     needs { Kvm, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem, std.os.Errno, std.sys.IoError } {
     let size = linux_run_size(kvm)?
@@ -288,8 +286,11 @@ priv fn run_generation(kvm: i32, bundle: str, ram: i64, dir: str, previous: str,
     let _ = Kvm.flush(disk.borrow().raw_fd())?
     if std.sys.Fs.stat_fd(disk)?.len != DISK_BYTES { fail state_error("disk length changed") }
     check_mapped_queue(session, ram)?
-    let state = encode_state(move session, save_ram("$dir/ram", ram)?, file_digest("$dir/disk")?)?
-    std.sys.Fs.write_atomic("$dir/state", state)?
+    let memory = if source.is_some() { stage_part(root, dir, "ram")? } else { std.sys.Fs.open("$dir/ram", .CreateNew)? }
+    defer std.sys.Fs.close_quiet(move memory)
+    let state = encode_state(move session, save_ram(memory, ram)?, file_digest("$dir/disk")?)?
+    if source.is_some() { std.sys.Fs.close(stage_part(root, dir, "state", state)?)? }
+    else { std.sys.Fs.write_atomic("$dir/state", state)? }
     VmExchange {
         reply, state_sha256: fingerprint(state), started_at_ns: run.started_at_ns,
         finished_at_ns: run.finished_at_ns, duration_ns: run.boot.duration_ns,

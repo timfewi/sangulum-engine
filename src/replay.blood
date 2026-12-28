@@ -39,9 +39,10 @@ priv fn relocate(arg: str, original: str, fresh: str) -> str {
     arg.clone()
 }
 
-priv fn replay(home: str, id: str, data: str, mut report: Report)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random }
+priv fn replay(home: str, req: Request, data: str, mut report: Report)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { Problem, std.sys.IoError } {
+    let id = req.base
     let input = "$home/inputs/$id"
     if !std.sys.Fs.exists("$input/record")? {
         fail problem("input_unavailable", "no complete input for run $id; check the ID and retention")
@@ -64,6 +65,10 @@ priv fn replay(home: str, id: str, data: str, mut report: Report)
     report.replay_of = id.clone()
     report.revision = record.revision.clone()
     report.archive_sha256 = record.archive_sha256.clone()
+    if req.slot.is_some() {
+        let size = allocation("$input/data")?
+        plan_writes(home, req, size.saturating_add(size).saturating_add(METADATA_BYTES), .Command)?
+    }
     report.copy_mode = copy_tree("$input/data", data, false)?
     require_roots(object_path(home, report.name, report.id))?
     let argv: Vec<str> = []

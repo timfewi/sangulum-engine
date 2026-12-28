@@ -1,0 +1,422 @@
+namespace sanguis
+
+priv const MIB: u64 = 1048576
+priv const MAX_WORKERS: u64 = 256
+priv const MAX_CPU: u64 = 65536
+priv const MAX_MIB: u64 = 1073741824
+priv const VM_MEMORY_MIB: u64 = 2 * LINUX_MIB + 64
+priv const VM_DISK_MIB: u64 = LINUX_MIB + DISK_BYTES / MIB + 2
+priv const METADATA_BYTES: u64 = 65536
+priv const POLICY_BYTES: u64 = 512
+priv const SLOT_BYTES: u64 = 32
+priv const TABLE_BYTES: u64 = POLICY_BYTES + SLOT_BYTES * MAX_WORKERS
+
+@derive(Copy, std.Json)
+priv struct Policy {
+    workers: u64,
+    cpu: u64,
+    memory_mib: u64,
+    disk_mib: u64,
+    job_cpu: u64,
+    job_memory_mib: u64,
+    job_disk_mib: u64,
+}
+
+@derive(std.Json)
+priv struct Limits {
+    schema_version: u64 = 1,
+    operation: str = "limits",
+    ok: bool = true,
+    enabled: bool = false,
+    policy: Option<Policy> = .None,
+    active_slots: u64 = 0,
+    reserved_cpu: u64 = 0,
+    reserved_memory_mib: u64 = 0,
+    reserved_disk_mib: u64 = 0,
+    observed_bytes: Option<u64> = .None,
+    available_width: Option<u64> = .None,
+}
+
+@derive(Copy)
+priv struct Charge {
+    cpu: u64,
+    memory: u64,
+    disk: u64,
+}
+
+@derive(Copy)
+priv enum WritePlan {
+    Copy,
+    Command,
+    Generation,
+    Delivery,
+}
+
+priv fn valid_policy(p: Policy) -> bool {
+    p.workers > 0 && p.workers <= MAX_WORKERS && p.cpu > 0 && p.cpu <= MAX_CPU
+        && p.memory_mib > 0 && p.memory_mib <= MAX_MIB && p.disk_mib > 0 && p.disk_mib <= MAX_MIB
+        && p.job_cpu > 0 && p.job_cpu <= p.cpu && p.job_memory_mib > 0 && p.job_memory_mib <= p.memory_mib
+        && p.job_disk_mib > 0 && p.job_disk_mib <= p.disk_mib
+}
+
+priv fn parse_limits(options: Vec<str>) -> Option<Policy> fails { Problem } {
+    if options.len() == 1 || (options.len() == 2 && options[1] == "--clear") { return .None }
+    if (options.len() != 14 && options.len() != 16) || options[1] != "--set" {
+        fail problem("usage", "expected limits, limits --clear or limits --set with all budgets")
+    }
+    let values: Map<str, u64> = Map.new()
+    let flags: Vec<str> = ["--workers", "--cpu", "--memory-mib", "--disk-mib", "--job-cpu", "--job-memory-mib", "--job-disk-mib"]
+    let i: u64 = 2
+    while i < options.len() {
+        let flag = options[i]
+        let n = std.num.parse_u64(options[i + 1]) ?? 0
+        if !flags.contains(flag) || values.contains(flag) || n == 0 || "$n" != options[i + 1] {
+            fail problem("usage", "invalid or repeated limit '$flag'")
+        }
+        let _ = values.insert(flag.clone(), n)
+        i += 2
+    }
+    let p = Policy {
+        workers: values.get("--workers") ?? 0, cpu: values.get("--cpu") ?? 0,
+        memory_mib: values.get("--memory-mib") ?? 0, disk_mib: values.get("--disk-mib") ?? 0,
+        job_cpu: values.get("--job-cpu") ?? 1, job_memory_mib: values.get("--job-memory-mib") ?? 0,
+        job_disk_mib: values.get("--job-disk-mib") ?? 0,
+    }
+    if !valid_policy(p) { fail problem("usage", "missing or out-of-range project or job limit") }
+    .Some(p)
+}
+
+priv fn resource(message: str) -> Problem {
+    problem("resource_limit", message)
+}
+
+priv fn mib_ceil(bytes: u64) -> u64 {
+    if bytes == 0 { 0 } else { (bytes - 1) / MIB + 1 }
+}
+
+priv fn add_allocation(mut total: u64, info: std.os.StatxBuf) fails { Problem } {
+    let mask = std.os.STATX_SIZE | std.os.STATX_BLOCKS | std.os.STATX_TYPE
+    if (info.mask & mask) != mask || info.size > std.u64.MAX - 4095 || info.blocks > std.u64.MAX / 512 {
+        fail resource("unknown project allocation")
+    }
+    let logical = (info.size + 4095) / 4096 * 4096
+    total = total.saturating_add(std.num.max(logical, info.blocks * 512))
+    if total == std.u64.MAX { fail resource("project allocation overflow") }
+}
+
+priv fn scan_tree(root: str, replacing: bool) -> u64
+    needs { std.os.Libc, std.sys.Fs } fails { Problem, std.os.Errno, std.sys.IoError } {
+    let pending: Vec<str> = [root.clone()]
+    let total: u64 = 0
+    let name = std.bytes.Bytes.new()
+    while !pending.is_empty() {
+        let path = pending.pop() ?? ""
+        let dir = std.os.DirFd.open_dir_nofollow(path)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let info = std.os.zero_statx()
+        if path == root {
+            dir.statx_self(std.os.STATX_LITE, mut info)?
+            add_allocation(mut total, info)?
+        }
+        let listing = std.sys.Fs.list_lossless(path)?
+        if !listing.invalid.is_empty() { fail resource("cannot measure non-UTF-8 paths") }
+        for entry in listing.entries {
+            if replacing && path == root && entry.name == "limits" { continue }
+            name.clear()
+            name.push_str(entry.name)
+            name.push_byte(0)
+            dir.statx_in(name, 0, entry.name.len(), std.os.AT_SYMLINK_NOFOLLOW, std.os.STATX_LITE, mut info)?
+            add_allocation(mut total, info)?
+            if (info.mode & 61440) == 16384 { pending.push("$path/${entry.name}") }
+        }
+    }
+    total
+}
+
+priv fn allocation(root: str, replacing: bool = false) -> u64 needs { std.os.Libc, std.sys.Fs } fails { Problem } {
+    for _ in 0..3 {
+        let size = scan_tree(root, replacing) catch {
+            std.os.Errno { code } if code == std.os.ENOENT => continue,
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            Problem { code, message } => fail problem(code, message),
+            _ => fail resource("cannot measure project allocation"),
+        }
+        return size
+    }
+    fail problem("busy", "project changed during measurement")
+}
+
+priv fn policy_header(p: Policy) -> str {
+    let text = std.json.encode(p)
+    let header = "$text\n${fingerprint(text)}\n"
+    while header.len() < POLICY_BYTES { header.push(" ") }
+    header
+}
+
+priv fn corrupt_limits() -> Problem {
+    problem("invalid_state", "invalid project limits; reset or clear while idle")
+}
+
+priv fn valid_table(info: std.sys.Stat) -> bool {
+    info.kind is .File && info.len == TABLE_BYTES && info.nlink == 1 && (info.mode & 511) == 384
+}
+
+priv fn table(home: str, shared: bool = false) -> std.os.Fd
+    needs { std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let path = "$home/limits"
+    let info = std.sys.Fs.lstat(path)?
+    if !valid_table(info) { fail corrupt_limits() }
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let mode: std.os.FlockMode = if shared { .SharedNonBlocking } else { .ExclusiveNonBlocking }
+    let deadline = std.sys.Clock.now().saturating_add(500_000_000)
+    loop (backoff: u64 = 250_000) {
+        std.sys.Fs.lock(fd, mode) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                let now = std.sys.Clock.now()
+                if now >= deadline { fail problem("busy", "project admission in progress") }
+                std.sys.Clock.sleep(std.time.nanos(std.num.min(backoff, deadline - now)))
+                continue(std.num.min(backoff * 2, 4_000_000))
+            },
+            error => fail error,
+        }
+        break
+    }
+    let locked = std.sys.Fs.stat_fd(fd)?
+    if !valid_table(locked) || locked.file_id() != info.file_id() || locked != std.sys.Fs.lstat(path)? {
+        fail corrupt_limits()
+    }
+    move fd
+}
+
+priv fn ensure_idle_table(path: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? || !(std.sys.Fs.lstat(path)?.kind is .File) { return }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .Denied, .. } => return,
+        error => fail error,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .RangeTestExclusive { start: POLICY_BYTES, len: TABLE_BYTES - POLICY_BYTES }) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail problem("busy", "active project reservation"),
+        error => fail error,
+    }
+}
+
+priv fn policy_of(fd: std.os.Fd) -> Policy needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, POLICY_BYTES)?
+    let header = std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail corrupt_limits() }
+    let line = header.lines().get_cloned(0) ?? ""
+    let p = std.json.decode<Policy>(line) catch { std.json.Bad { .. } => fail corrupt_limits() }
+    if !valid_policy(p) || header != policy_header(p) { fail corrupt_limits() }
+    p
+}
+
+priv fn slot_at(index: u64) -> u64 {
+    POLICY_BYTES + index * SLOT_BYTES
+}
+
+priv fn slot_active(fd: std.os.Fd, index: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lock(fd, .RangeTestExclusive { start: slot_at(index), len: SLOT_BYTES }) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return true,
+        error => fail error,
+    }
+    false
+}
+
+priv fn write_charge(fd: std.os.Fd, index: u64, charge: Charge) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(charge.cpu)
+    bytes.push_u64_le(charge.memory)
+    bytes.push_u64_le(charge.disk)
+    bytes.push_u64_le(charge.cpu ^ charge.memory ^ charge.disk)
+    let _ = std.sys.Fs.write_at(fd, slot_at(index), bytes.view_of())?
+}
+
+priv fn read_charge(fd: std.os.Fd, index: u64, p: Policy) -> Charge
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_exact_at(fd, slot_at(index), SLOT_BYTES)?
+    let cpu = std.bytes.load_u64_le(bytes, 0)
+    let memory = std.bytes.load_u64_le(bytes, 8)
+    let disk = std.bytes.load_u64_le(bytes, 16)
+    if cpu < p.job_cpu || cpu > p.cpu || memory < p.job_memory_mib || memory > p.memory_mib
+        || disk < p.job_disk_mib || disk > p.disk_mib || (cpu ^ memory ^ disk) != std.bytes.load_u64_le(bytes, 24) {
+        fail corrupt_limits()
+    }
+    Charge { cpu, memory, disk }
+}
+
+priv fn counters(fd: std.os.Fd, p: Policy, mut result: Limits, skip: u64 = MAX_WORKERS) -> u64
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let free = p.workers
+    for index in 0..p.workers {
+        if index == skip { continue }
+        if slot_active(fd, index)? {
+            let charge = read_charge(fd, index, p)?
+            result.active_slots += 1
+            result.reserved_cpu += charge.cpu
+            result.reserved_memory_mib += charge.memory
+            result.reserved_disk_mib += charge.disk
+        } else if free == p.workers {
+            free = index
+        }
+    }
+    free
+}
+
+priv fn remaining_disk(p: Policy, result: Limits, observed: u64) -> u64 {
+    p.disk_mib.saturating_sub(mib_ceil(observed)).saturating_sub(result.reserved_disk_mib)
+}
+
+priv fn measured(p: Policy, observed: u64, mut result: Limits) {
+    result.enabled = true
+    result.policy = .Some(p)
+    result.observed_bytes = .Some(observed)
+    let width = p.workers.saturating_sub(result.active_slots)
+    width = std.num.min(width, p.cpu.saturating_sub(result.reserved_cpu) / p.job_cpu)
+    width = std.num.min(width, p.memory_mib.saturating_sub(result.reserved_memory_mib) / p.job_memory_mib)
+    result.available_width = .Some(std.num.min(width, remaining_disk(p, result, observed) / p.job_disk_mib))
+}
+
+priv fn check_budget(home: str, p: Policy, current: Limits, charge: Charge)
+    needs { std.sys.Fs, std.os.Libc } fails { Problem } {
+    if current.active_slots >= p.workers { fail resource("worker limit reached") }
+    if current.reserved_cpu + charge.cpu > p.cpu { fail resource("CPU limit reached") }
+    if current.reserved_memory_mib + charge.memory > p.memory_mib { fail resource("memory limit reached") }
+    if charge.disk > remaining_disk(p, current, allocation(home)?) { fail resource("disk limit reached") }
+}
+
+priv fn reserve(home: str, mut req: Request) -> std.os.Fd
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem, std.sys.IoError } {
+    let gate = table(home)?
+    defer std.sys.Fs.close_quiet(move gate)
+    let p = policy_of(gate)?
+    let current = Limits {}
+    let index = counters(gate, p, mut current)?
+    let jobs = if req.jobs.is_empty() { 1 } else {
+        std.num.parse_u64(req.jobs) catch { _ => fail problem("usage", "invalid job count") }
+    }
+    let charge = Charge { cpu: std.num.max(p.job_cpu, jobs), memory: p.job_memory_mib, disk: p.job_disk_mib }
+    if vm_backend(req.backend) {
+        charge.memory = std.num.max(charge.memory, VM_MEMORY_MIB)
+        charge.disk = std.num.max(charge.disk, VM_DISK_MIB)
+    }
+    check_budget(home, p, current, charge)?
+    let path = "$home/limits"
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, .RangeExclusive { start: slot_at(index), len: SLOT_BYTES })?
+    write_charge(fd, index, charge)?
+    inherit_fd(fd, path)?
+    req.slot = .Some(index)
+    move fd
+}
+
+priv fn plan_writes(home: str, req: Request, bytes: u64, plan: WritePlan = .Copy)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem, std.sys.IoError } {
+    let .Some(index) = req.slot else { return }
+    let gate = table(home)?
+    defer std.sys.Fs.close_quiet(move gate)
+    let p = policy_of(gate)?
+    if index >= p.workers || !slot_active(gate, index)? { fail corrupt_limits() }
+    let previous = read_charge(gate, index, p)?
+    let charge = previous
+    let demand = mib_ceil(bytes)
+    if plan is .Command { demand += p.job_disk_mib }
+    charge.disk = std.num.max(charge.disk, demand)
+    if plan is .Generation {
+        charge.memory = std.num.max(charge.memory, VM_MEMORY_MIB)
+        charge.disk = std.num.max(charge.disk, VM_DISK_MIB)
+    }
+    let current = Limits {}
+    let _ = counters(gate, p, mut current, index)?
+    let remaining = charge
+    if plan is .Delivery { remaining.disk = demand }
+    check_budget(home, p, current, remaining)?
+    if charge.disk != previous.disk || charge.memory != previous.memory { write_charge(gate, index, charge)? }
+}
+
+priv fn workload(home: str, mut req: Request) -> Report
+    needs { Kvm, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc }
+    fails { Problem, std.sys.IoError } {
+    let catalog_lock = inherited_lock(home, .SharedNonBlocking, "catalog")?
+    defer std.sys.Fs.close_quiet(move catalog_lock)
+    if !std.sys.Fs.exists("$home/limits")? { return operate(home, req)? }
+    let slot = reserve(home, mut req)?
+    defer std.sys.Fs.close_quiet(move slot)
+    let lock = name_lease(home, req.name, .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
+    operate_locked(home, req)?
+}
+
+priv fn plan_snapshot(home: str, req: Request, source: Report)
+    needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem, std.sys.IoError } {
+    let vm = vm_backend(source.backend)
+    let data = if vm { vm_path(home, source)? } else { "${object_path(home, source.name, source.id)}/data" }
+    let bytes = allocation(data)?.saturating_add(METADATA_BYTES)
+    if req.operation == "exec" {
+        bytes = bytes.saturating_add(std.sys.Fs.lstat("$home/names/${source.name}")?.len)
+    }
+    let plan: WritePlan = if vm { .Generation } else if req.operation == "exec" { .Command } else { .Copy }
+    plan_writes(home, req, bytes, plan)?
+}
+
+priv fn import_estimate(listing: str) -> u64 fails { Problem } {
+    let bytes = METADATA_BYTES
+    for line in listing.lines() {
+        if line == "-" {
+            bytes = bytes.saturating_add(4096)
+        } else {
+            let size = std.num.parse_u64(line) catch { _ => fail resource("unknown Git object size") }
+            bytes = bytes.saturating_add(size).saturating_add(8192)
+        }
+    }
+    bytes
+}
+
+priv fn live_policy(home: str, mut result: Limits) -> Policy
+    needs { std.sys.Fs, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let fd = table(home, true)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let p = policy_of(fd)?
+    let _ = counters(fd, p, mut result)?
+    p
+}
+
+priv fn limits(options: Vec<str>) -> Limits
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem, std.sys.IoError } {
+    let requested = parse_limits(options)?
+    let home = state_home("")?
+    let changing = options.len() > 1
+    let mode: std.sys.Fs.Lock.Kind = if changing { .Exclusive } else { .Shared }
+    let .Some(catalog_lock) = std.sys.Fs.try_lock_path("$home/catalog", mode)? else {
+        fail problem("busy", "project is in use")
+    }
+    defer std.sys.Fs.Lock.release(move catalog_lock)
+    let path = "$home/limits"
+    let result = Limits {}
+    if changing {
+        ensure_idle_table(path)?
+        let stage = "$home/.limits.next"
+        if std.sys.Fs.exists(stage)? { std.sys.Fs.remove(stage)? }
+        if requested is .Some(p) {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .ReadWriteCreateNew, 384)?
+            defer std.sys.Fs.close_quiet(move fd)
+            errdefer std.sys.Fs.remove(stage) ?? ()
+            std.sys.Fs.write_all(fd, policy_header(p))?
+            std.sys.Fs.write_all(fd, Vec.filled<u8>(TABLE_BYTES - POLICY_BYTES, 0))?
+            if (std.sys.Fs.stat_fd(fd)?.mode & 511) != 384 { fail corrupt_limits() }
+            let _ = slot_active(fd, 0)?
+            measured(p, allocation(home, true)?, mut result)
+            std.sys.Fs.rename(stage, path)?
+        } else {
+            if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+            result.observed_bytes = try { .Some(allocation(home)?) } catch { Problem { .. } => .None }
+        }
+    } else if std.sys.Fs.exists(path)? {
+        let p = live_policy(home, mut result)?
+        measured(p, allocation(home)?, mut result)
+    } else {
+        result.observed_bytes = .Some(allocation(home)?)
+    }
+    result
+}
