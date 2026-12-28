@@ -182,8 +182,14 @@ GDT, identity paging, a zero page with an E820 map in RSI, and the same
 command line as the reference guest:
 
 ```text
-console=ttyS0 reboot=k panic=1 pci=off quiet rdinit=/init
+console=ttyS0 reboot=k panic=1 pci=off quiet rdinit=/init initcall_blacklist=i8042_init
 ```
+
+The pinned 5.10.271-no-acpi kernel has a built-in `i8042_init` and supports
+skipping named initcalls through kernel symbol lookup. This serial-only guest
+has no keyboard or mouse, so both cold-boot paths skip that controller probe.
+The x86 `reboot=k` reset path is independent of the input driver. Recheck
+the initcall name and behavior before changing the kernel pin.
 
 Only a complete `SG1 READY` line from the [guest](../guest/init.sh) enables
 the five bytes `STOP\n` on COM1. The worker must see them consumed, then
@@ -200,8 +206,7 @@ Success returns `schema_version: 1`, `operation: "kvm-boot"`, `ok: true`,
 `stop_bytes: 5` and `exit: "i8042_reset"` describe the exchange. `ready_ns`
 measures first run to readiness, `shutdown_ns` readiness to reset, and
 `duration_ns` the supervised operation including loading and teardown.
-`runs` counts `KVM_RUN` calls. Probes of the absent keyboard controller can
-dominate that count. PCI and keyboard probe warnings are not control frames.
+`runs` counts `KVM_RUN` calls. Kernel warnings are not control frames.
 
 The CLI supervises a short-lived copy of itself. The worker exits on client
 loss. It checks a six-second and 200,000-exit budget between runs; a

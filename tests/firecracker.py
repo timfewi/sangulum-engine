@@ -92,10 +92,16 @@ class Firecracker(ClientCase):
         test -f fixtures/hello/package.blood
         echo ram >/tmp/token
         echo disk >token
+        cat /proc/cmdline
         """
         base = self.call(*self.prepare, *VM, "--", "sh", "-ec", setup)
         self.assertEqual(base["vm"]["sequence"], 1)
         self.check_image(base)
+        cmdline = Path(base["run"]["stdout_path"]).read_bytes()
+        args = cmdline.split()
+        self.assertIn(b"reboot=k", args)
+        self.assertEqual([arg for arg in args if arg.startswith(b"initcall_blacklist=")],
+                         [b"initcall_blacklist=i8042_init"])
         left = self.call("fork", "base", "--name", "left", *VM)
         right = self.call("fork", "base", "--name", "right", "--copy", "full")
         self.assertIn(left["copy_mode"], ("reflink", "full"))
@@ -107,6 +113,7 @@ class Firecracker(ClientCase):
             self.assertEqual(branch["parent_id"], base["id"])
             self.assertEqual(branch["vm"]["disk_sha256"], base["vm"]["disk_sha256"])
         modify = """
+        cat /proc/cmdline
         cat /tmp/token token
         test "$(hostname)" = "$SANGUIS_INSTANCE_ID"
         echo "$SANGUIS_INSTANCE_ID $SANGUIS_SEQUENCE"
@@ -120,7 +127,7 @@ class Firecracker(ClientCase):
         runs = [r["run"] for r in results]
         self.assertLess(max(r["started_at_ns"] for r in runs), min(r["finished_at_ns"] for r in runs))
         for branch, result in zip((left, right), results):
-            self.output(result, f"ram\ndisk\n{branch['id']} 2\n".encode())
+            self.output(result, cmdline + f"ram\ndisk\n{branch['id']} 2\n".encode())
             self.assertEqual(result["vm"]["sequence"], 2)
             self.check_image(result)
         self.assertNotEqual(results[0]["vm"]["disk_sha256"], results[1]["vm"]["disk_sha256"])

@@ -57,7 +57,7 @@ test "Linux entry maps RAM and hands off a bounded initramfs and terminated comm
     assert std.bytes.load_u32_le(low.view_of(), BOOT_PARAMS + 0x218) == LINUX_RAM.to_u32() - 8192
     assert std.bytes.load_u32_le(low.view_of(), BOOT_PARAMS + 0x21c) == 4097
     assert std.bytes.load_u32_le(low.view_of(), BOOT_PARAMS + 0x228) == BOOT_CMD.to_u32()
-    let args = "console=ttyS0 reboot=k panic=1 pci=off quiet rdinit=/init\0"
+    let args = "console=ttyS0 reboot=k panic=1 pci=off quiet rdinit=/init initcall_blacklist=i8042_init\0"
     assert std.bytes.starts_with(low.view_of()[BOOT_CMD..low.len()], args)
     assert std.bytes.load_u64_le(low.view_of(), 0xb000 + 47 * 8) == 0x5e00083
     assert std.bytes.load_u64_le(low.view_of(), 0xb000 + 48 * 8) == 0

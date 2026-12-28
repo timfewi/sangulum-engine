@@ -84,7 +84,7 @@ priv fn boot_directory() -> str needs { std.sys.Env, std.sys.Fs } fails { Proble
 }
 
 priv fn linux_arguments() -> str {
-    "console=ttyS0 reboot=k panic=1 pci=off quiet rdinit=/init"
+    "console=ttyS0 reboot=k panic=1 pci=off quiet rdinit=/init initcall_blacklist=i8042_init"
 }
 
 priv fn vm_bundle() -> str needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {

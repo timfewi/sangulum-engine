@@ -55,7 +55,10 @@ class LinuxBoot(unittest.TestCase):
         self.assertNotIn("capabilities", data)
         self.assertEqual((data["architecture"], data["api_version"]), ("x86_64", 12))
         self.assertEqual((data["memory_mib"], data["vcpus"], data["entry"]), (96, 1, 0x1000000))
-        self.assertEqual(data["command_line"], "console=ttyS0 reboot=k panic=1 pci=off quiet rdinit=/init")
+        self.assertEqual(data["command_line"].split(), [
+            "console=ttyS0", "reboot=k", "panic=1", "pci=off", "quiet", "rdinit=/init",
+            "initcall_blacklist=i8042_init",
+        ])
         for name in ("kernel", "initrd"):
             with (self.bundle / name).open("rb") as stream:
                 self.assertEqual(data[f"{name}_sha256"], hashlib.file_digest(stream, "sha256").hexdigest())

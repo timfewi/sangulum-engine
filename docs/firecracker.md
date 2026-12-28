@@ -101,6 +101,12 @@ These are samples, not a speed guarantee.
 
 ## Snapshot and execution contract
 
+- New preparations use the [shared Linux command line](cli-v1.md#experimental-direct-linux-boot)
+  to skip the absent keyboard controller's `i8042_init` probe. Firecracker
+  appends device arguments. Restoring a full snapshot resumes its running
+  kernel with its original command line, including on snapshots made before
+  this change. Forks and checkpoints retain that boot state. Prepare a new
+  base to use the updated arguments.
 - One vCPU, 96 MiB RAM, 32 MiB raw ext4 disk **including** filesystem
   overhead. Keep the Git archive and build small. The host imports the
   archive and populates the image with `mkfs.ext4 -d`. No host mount,

@@ -51,6 +51,8 @@ inherit the backend and can assert it explicitly. [Snapshots](../src/snapshot.bl
 copy state, RAM and disk offline; [publication](../src/storage.blood)
 switches the manifest after the new generation is complete. A failed
 restore never dispatches the command to the directory runner.
+Both Linux cold boots use `linux_arguments()` in VM storage to skip the
+absent keyboard probe. Full restores retain the original guest command line.
 
 The [VMM adapter](../src/firecracker.blood) uses a private Unix socket,
 relative drive path, serial pipes and a full paused snapshot per command.
