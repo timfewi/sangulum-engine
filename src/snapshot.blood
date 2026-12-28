@@ -172,13 +172,17 @@ priv fn create(home: str, id: str, req: Request) -> Report
     report.env.for_each { _, path =>
         std.sys.Fs.create_dir_mode(path, 448)?
     }
+    let start = std.sys.Clock.now()
     import_commit(req, root, mut report)?
-    if !req.argv.is_empty() {
-        execute(home, mut report, req.argv)?
-        if !report.ok {
-            report.state = "failed"
-            return report
-        }
+    let import_ns = std.sys.Clock.now() - start
+    if !req.recipe.is_empty() {
+        prepare_build(home, req, mut report, import_ns)?
+    } else {
+        run_request(home, req, mut report, import_ns)?
+    }
+    if !report.ok {
+        report.state = "failed"
+        return report
     }
     require_roots(root)?
     validate_tree(data)?

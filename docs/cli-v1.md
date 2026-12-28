@@ -50,7 +50,8 @@ Read it before checking the process exit code. Ignore additional keys; reject
 unknown schema versions. Engine errors return nonzero with `schema_version: 1`,
 `operation`, `ok: false` and `error: {code, message}`. A completed command
 returns its exit code (signal: 128 + signal). A nonzero result sets `ok: false`
-and includes `run`. Successful operations return 0 and `ok: true`.
+and includes `run` (or `work.exit_code` for a joined failure).
+Successful operations return 0 and `ok: true`.
 `drop` returns `schema_version`, `operation`, `ok`, `name`, `id` and
 `state: "dropped"`.
 
@@ -66,6 +67,7 @@ For `prepare`, `fork`, `checkpoint`, `exec`, `replay` and `inspect`, use these t
 | `env`                               | Absolute private paths for the variables below                                                  |
 | `run_ids`, `runs`                   | Ordered arrays of run IDs and run objects for this object only                                  |
 | `run`                               | Latest run object or `null` if none                                                             |
+| `work`                              | Optional observation or [shared build decision](#optional-shared-builds); otherwise `null`      |
 | `duration_ns`                       | Integer monotonic elapsed time of this operation                                                |
 | `capabilities`                      | Boolean flags: `filesystem_snapshot`, `memory_snapshot`, `process_resume`, `hardware_isolation` |
 
@@ -73,8 +75,9 @@ Each run has `run_id`, `argv` (array of strings), `result` (`success`,
 `failed` or `interrupted`), `exit_code` (integer, or `null` when unknown),
 `started_at_ns` and `finished_at_ns` (Unix time), `duration_ns` (monotonic),
 `stdout_path` and `stderr_path` (absolute log paths). Timings are integer
-nanoseconds. `env` applies to every run on that object. The initial setup
-is a base run. Failed preparation has no usable workspace or retained logs.
+nanoseconds. `env` applies to ordinary commands on that object. Named builds
+use a separate private job described below. An executed setup is a base
+run. Failed preparation has no usable workspace or retained logs.
 Read logs before dropping the branch. Command output never enters JSON stdout.
 When the CLI is killed, there may be no response. Inspect the branch after
 the runner releases its lease. An interrupted run has `exit_code: null`,
@@ -214,3 +217,134 @@ contents, and gitlinks do not include submodule contents. Local archive
 attributes can change the export of the same revision. `source_limits` lists
 these qualifications. `archive_sha256` identifies the actual tar stream
 before setup and follows the lineage; it is empty for pre-M2 archives.
+
+## Optional shared builds
+
+```sh
+sanguis prepare --source . --rev HEAD --name first --recipe blood-v1 --package fixtures/hello --reuse observe --json
+sanguis prepare --source . --rev HEAD --name second --recipe blood-v1 --package fixtures/hello --reuse coalesce --json
+sanguis prepare --source . --rev HEAD --name warm --recipe blood-v1 --package fixtures/hello --reuse artifact --json
+sanguis fork warm --name trial --json
+sanguis exec trial --reuse observe --json -- blood --version
+```
+
+For the tuner: ordinary `prepare`, `exec` and `replay` keep executing their
+commands. Add `--reuse observe` before `--` to count potential duplicates
+without skipping a command. Command observations are estimates, never keys
+for authorizing reuse. Only `prepare --recipe blood-v1` can share work.
+It replaces the setup argv; do not combine it with `-- COMMAND`. It builds
+one self-contained Blood package (`--package DIR`, default `.`, relative
+to the imported workspace), with `--profile dev|release` (default `dev`)
+and `--jobs N` (1–256, default `1`). Use the pinned development shell.
+
+- `--reuse observe` (recipe default) always builds.
+- `--reuse coalesce` shares only concurrent identical builds. Use a distinct
+  base name per subscriber. Each gets an independent base and can `fork` it
+  into a writable branch. Killing a subscriber releases its subscription.
+- `--reuse artifact` also allows verified local immutable artifact hits.
+- `--reuse verify` forces a fresh comparison with the stored artifact.
+
+Read `work` in the JSON report. `work.status` is `observed`, `fresh`,
+`built`, `joined`, `hit`, `verified` or `mismatch`. `reason` explains the
+decision. `key` identifies the inputs; concurrent subscribers share `job_id`.
+`executed` identifies the subscriber charged with a real execution.
+`command_ns` is zero on hits and joins; their `run` is null and `runs`
+is empty. `artifact_sha256` and `artifact_bytes` describe
+the delivered `env.SANGUIS_OUTPUT_DIR/program`. Use the **fork's** output
+directory when running it. `inspect` includes the base's original decision.
+`work.tests_run` is always false for the recipe: run tests separately.
+
+### Reusable inputs
+
+`blood-v1` runs `blood --frozen build --dev -o ../program` (or `--release`)
+with null stdin in a private copy of the selected package. Only the executable
+is delivered. A successful build leaves the imported workspace unchanged.
+For reuse, the manifest must match [the example](../fixtures/hello/package.blood)
+after whitespace normalization, with its own package name and corresponding
+`NAME.main`. One optional `version: "0.1.0"` field is allowed immediately
+after `name` and before `toolchain`. Use three dot-separated ASCII decimal
+integers in double quotes, with no leading zeros except `0`, signs, suffixes
+or build metadata. The complete manifest is hashed: changing only the version
+changes `inputs_sha256` and the reuse key.
+
+No dependencies beyond bundled std, no workspace or enclosing
+job package, no symlinks, no `@` or `extern` in Blood sources; `package.lock`
+must be absent or `Lock { deps: [] }`. This conservative check can exclude
+otherwise safe packages. Use ordinary commands for builds needing siblings,
+extra flags, host configuration or arbitrary setup side effects.
+
+The key is SHA-256 of a versioned, ordered JSON build description:
+
+- `recipe`, Git revision and actual archive digest; `inputs_sha256` covers
+  the entire imported tree including generated files, using the replay tree
+  format. Uncommitted files are not imported.
+- `package_dir`, `cwd` (`isolated-package-root`), ordered `argv`, platform
+  (kernel, release and machine), immutable resolved tool identities and
+  `dependencies_sha256` (bundled std identity plus lock digest or absence).
+  `toolchain_sha256` fingerprints resolved Blood, Clang, env and sh paths.
+  Their immutable Nix store identities include the toolchain closure. The
+  selected directories must match `SANGUIS_BLOOD_V1_PATH` supplied by the
+  engine's pinned shell. Use that environment for clients too.
+- `environment_sha256` fingerprints the closed environment and private
+  directory roles. `BLOOD_CC` and `PATH` select the tools above;
+  `BLOOD_CPU=generic`, `BLOOD_TOOLCHAIN_AUTO=0`, `BLOOD_OFFLINE=1`,
+  `BLOOD_JOBS`, `LC_ALL=C` and `SOURCE_DATE_EPOCH=1` are explicit.
+  `HOME`, `BLOOD_DB`, `BLOOD_CACHE_DIR`, `BLOOD_PKG_CACHE`, `TMPDIR` and
+  `XDG_CACHE_HOME` are fresh per job. Their random physical prefixes are
+  deliberately not inputs. No other environment variables are forwarded.
+
+`fresh` means no sharing or storage: `undeclared_inputs`, `mutable_toolchain`,
+`unverified_toolchain`, `inputs_unavailable` or `recipe_disabled`. Missing
+tools, unsafe paths and unreadable recipe inputs may instead fail preparation.
+Other commands always run, even with a reuse policy. Observation fingerprints
+for those commands include operation, revision, archive, workspace and argv;
+they omit host state and private roots and cannot authorize a hit.
+
+### Sharing, verification and retention
+
+Every subscriber imports its own archive. Identical eligible builds overlap
+at a shared job, with `no_active_job` or `key_absent` on a cold start.
+The first subscriber to collect a result records the run. Others report
+`concurrent_build` or `shared_build_failed`. A failed build returns nonzero
+and publishes no base or artifact. Killing a subscriber drops its lease;
+the detached worker cancels the command group when the last lease disappears.
+Retry an interrupted request, including `worker_lost`, with an unpublished
+name. `gc --dry-run` includes abandoned job IDs; `gc --collect` removes
+these jobs and stale subscriptions only with an idle catalog.
+
+Artifact reads validate metadata, mode, size and digest, then verify a
+separate copy. A `verified_artifact` hit is a byte check, not a rebuild.
+Every eighth lookup and `verify` on a warm key require a fresh comparison
+with `expected_sha256`. Interrupted comparisons remain pending. A match
+reports `verified` / `sample_matched`; a differing or failed rebuild reports
+`mismatch` / `sample_mismatch` or `sample_failed`. A detected mismatch or
+corrupt artifact disables `blood-v1` for the whole state root and clears
+cached artifacts. A successful fresh build can still be used. Investigate
+before starting with a new state root; previously delivered copies are separate.
+
+The cache is private to `SANGUIS_HOME`. `SANGUIS_CACHE_BYTES` sets the
+executable payload budget (default 64 MiB; use one value across clients).
+The limit applies during eligible `artifact` and `verify` operations.
+Oversized builds report `byte_limit`. `cache_bytes` and `evicted_bytes`
+count payload bytes. At most 256 entries are retained, evicting oldest
+payloads first. A short exclusive lock leases entries through verification,
+copy, publication and eviction; compilation runs outside it. Budgets exclude
+metadata, job scratch, imported objects, run logs and replay inputs.
+
+### Measurement
+
+`duplicate_count` counts earlier matching executions or import-only
+observations; `potential_saved_ns` estimates one duplicate using the first
+command time (import time without a command). The 4,096 observation slots
+compare full keys; collisions reset the estimate. Hits and joins add no
+execution. `import_ns`, `hash_ns`, `copy_ns` and `storage_ns` cover import,
+key and delivery checks, job/delivery copies and cache operations respectively.
+`wait_ns` includes waiting for the worker and overlaps `command_ns`.
+Use top-level `duration_ns` or wall time, not a sum of these fields.
+
+After `just build`, `just measure` emits JSON comparing two serial and two
+parallel observed builds against cold-then-warm artifacts and coalescing.
+Each pair includes imports, hashing, storage, copies, two forks and two real
+program checks. `net_saved_ns` is the matched baseline wall time minus the
+measured wall time; it can be negative. This is a local sample, not a
+prediction for other projects or machines.

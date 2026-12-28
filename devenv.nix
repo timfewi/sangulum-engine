@@ -38,6 +38,12 @@ in
   env = {
     BLOOD_CC = "${pkgs.clang}/bin/clang";
     BLOOD_TOOLCHAIN_AUTO = "0";
+    SANGUIS_BLOOD_V1_PATH = pkgs.lib.makeBinPath [
+      blood
+      pkgs.clang
+      pkgs.coreutils
+      pkgs.bashInteractive
+    ];
   };
   enterShell = ''
     export PATH="$PATH:$DEVENV_ROOT/build"

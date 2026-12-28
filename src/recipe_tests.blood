@@ -1,0 +1,27 @@
+namespace sanguis
+
+test "reusable package versions have exactly three canonical decimal components" {
+    let manifest = "Package { name: \"hello\" toolchain: \"0.0.25\" src: \"src\" entry: \"hello.main\" caps: [.Stdio] }"
+    assert reusable_manifest(manifest)
+    for version in ["0.0.0", "0.1.0", "12.34.567"] {
+        assert reusable_manifest(manifest.replace("toolchain:", "version: \"$version\"\n    toolchain:"))
+    }
+    for version in ["", "0.1", "0.1.0.1", "11..22", ".12.345", "123.45.", "01.2.3", "1.02.3", "1.2.03",
+        "+1.2.3", "1.-2.3", "v1.2.3", "1.2.a", "1.2.3-rc", "1.2.3+build", "1.2.3\"extra"] {
+        assert !reusable_manifest(manifest.replace("toolchain:", "version: \"$version\" toolchain:"))
+    }
+    assert !reusable_manifest(manifest.replace("toolchain:", "version: 0.1.0 toolchain:"))
+}
+
+test "a version cannot relax the standalone manifest shape" {
+    let manifest = "Package { name: \"hello\" version: \"0.1.0\" toolchain: \"0.0.25\" src: \"src\" entry: \"hello.main\" caps: [.Stdio] }"
+    let field = "version: \"0.1.0\""
+    assert !reusable_manifest(manifest.replace(field, "$field $field"))
+    assert !reusable_manifest(manifest.replace("$field ", "").replace("src:", "$field src:"))
+    assert !reusable_manifest(manifest.replace(field, "$field deps: []"))
+    assert !reusable_manifest(manifest.replace(field, "$field ffi: Ffi {}"))
+    assert !reusable_manifest(manifest.replace("[.Stdio]", "[.Stdio, .Fs]"))
+    assert !reusable_manifest(manifest.replace("\"src\"", "\"../src\""))
+    assert !reusable_manifest(manifest.replace("hello.main", "other.main"))
+    assert !reusable_manifest(manifest.replace("0.0.25", "0.0.26"))
+}

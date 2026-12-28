@@ -56,6 +56,11 @@ build *args:
 test-clients *args:
     @python3 tests/clients.py "$@"
 
+# Compare observed, concurrent and cached builds using the compiled CLI.
+[group('Development')]
+measure:
+    @python3 tests/measure.py
+
 # ── Checks ────────────────────────────────────────────────────────────────────
 
 # Run fast checks manually when pre-commit will not run. Supports --json.

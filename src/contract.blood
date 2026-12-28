@@ -73,6 +73,7 @@ priv struct Report {
     source_run_id: str = "",
     replay_of: str = "",
     replay_status: str = "",
+    work: Option<Work> = .None,
     workspace_path: str,
     copy_mode: str,
     env: Map<str, str>,
@@ -95,6 +96,11 @@ priv struct Request {
     output: str = "",
     collect: bool = false,
     expire: str = "",
+    recipe: str = "",
+    package_dir: str = "",
+    profile: str = "",
+    jobs: str = "",
+    reuse: str = "",
     argv: Vec<str>,
 }
 
@@ -178,6 +184,22 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
             req.rev = value
         } else if op == "prepare" && flag == "--source" && req.source.is_empty() {
             req.source = value
+        } else if (op == "prepare" || op == "exec") && flag == "--reuse" && req.reuse.is_empty()
+            && (value == "observe" || value == "coalesce" || value == "artifact" || value == "verify") {
+            req.reuse = value
+        } else if op == "prepare" && flag == "--recipe" && req.recipe.is_empty() && value == "blood-v1" {
+            req.recipe = value
+        } else if op == "prepare" && flag == "--package" && req.package_dir.is_empty() {
+            req.package_dir = value
+        } else if op == "prepare" && flag == "--profile" && req.profile.is_empty()
+            && (value == "dev" || value == "release") {
+            req.profile = value
+        } else if op == "prepare" && flag == "--jobs" && req.jobs.is_empty() {
+            let count = std.num.parse_u64(value) ?? 0
+            if count == 0 || count > 256 {
+                fail problem("usage", "--jobs requires an integer from 1 to 256")
+            }
+            req.jobs = "$count"
         } else if op == "fork" && flag == "--copy" && req.copy.is_empty() && (value == "auto" || value == "full") {
             req.copy = value
         } else if op == "export" && flag == "--output" && req.output.is_empty() {
@@ -195,6 +217,24 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
     }
     if op == "export" && req.output.is_empty() {
         fail problem("usage", "export requires --output FILE")
+    }
+    if !req.recipe.is_empty() {
+        if separated {
+            fail problem("usage", "a named recipe replaces the setup command")
+        }
+        if req.package_dir.is_empty() { req.package_dir = "." }
+        if req.profile.is_empty() { req.profile = "dev" }
+        if req.jobs.is_empty() { req.jobs = "1" }
+        if req.reuse.is_empty() { req.reuse = "observe" }
+        if req.package_dir != "." {
+            for part in req.package_dir.split("/") {
+                if !valid_name(part) {
+                    fail problem("usage", "--package must be a relative directory of simple names")
+                }
+            }
+        }
+    } else if !req.package_dir.is_empty() || !req.profile.is_empty() || !req.jobs.is_empty() {
+        fail problem("usage", "--package, --profile and --jobs require --recipe blood-v1")
     }
     req
 }

@@ -1,0 +1,256 @@
+namespace sanguis
+
+@derive(std.Json)
+priv struct Artifact {
+    key: str,
+    digest: str,
+    bytes: u64,
+    uses: u64 = 0,
+    checking: bool = false,
+}
+
+priv struct Stored {
+    dir: str,
+    created: i64,
+    bytes: u64,
+}
+
+priv fn budget() -> u64 needs { std.sys.Env } fails { Problem } {
+    let value = std.sys.Env.var("SANGUIS_CACHE_BYTES") ?? "67108864"
+    std.num.parse_u64(value) catch {
+        _ => fail problem("usage", "SANGUIS_CACHE_BYTES must be an unsigned byte count"),
+    }
+}
+
+priv fn trim_cache(home: str, limit: u64, mut work: Work, capacity: u64 = 256)
+    needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let cache = "$home/work/cache"
+    let entries: Vec<Stored> = []
+    let total: u64 = 0
+    remove_object("$home/work/discard")?
+    remove_object("$home/work/incoming")?
+    for item in std.sys.Fs.list(cache)? {
+        if valid_name(item.name) {
+            let dir = "$cache/${item.name}"
+            require_dir(dir)?
+            if !std.sys.Fs.exists("$dir/program")? || !std.sys.Fs.exists("$dir/record")? {
+                remove_object(dir)?
+                continue
+            }
+            let info = std.sys.Fs.lstat("$dir/program")?
+            if info.len == 0 || !(info.kind is .File) {
+                remove_object(dir)?
+                continue
+            }
+            total += info.len
+            entries.push(Stored { created: info.modified.ns, bytes: info.len, dir })
+        }
+    }
+    if total > limit || entries.len() > capacity {
+        entries.sort_by { left, right => left.created.cmp(right.created) }
+        let remaining = entries.len()
+        for item in entries {
+            if total <= limit && remaining <= capacity { break }
+            std.sys.Fs.rename(item.dir, "$home/work/discard")?
+            remove_object("$home/work/discard")?
+            work.evicted_bytes += item.bytes
+            total -= item.bytes
+            remaining -= 1
+        }
+    }
+    work.cache_bytes = total
+}
+
+priv fn disable(home: str, reason: str, mut work: Work) needs { std.sys.Fs, std.sys.Process }
+    fails { Problem, std.sys.IoError } {
+    std.sys.Fs.write_atomic("$home/work/blood-v1.disabled", work.key)?
+    trim_cache(home, 0, mut work)?
+    work.status = "mismatch"
+    work.reason = reason.clone()
+}
+
+priv fn deliver_program(source: str, output: str, mut work: Work)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let info = std.sys.Fs.lstat(source)?
+    if !(info.kind is .File) || info.len == 0 || (info.mode & 64) == 0 {
+        fail problem("invalid_artifact", "expected a regular executable build output")
+    }
+    work.artifact_bytes = std.sys.Fs.copy_file_with(source, output, std.sys.CopyOptions { overwrite: .FailIfExists })?
+    permissions(output, "500")?
+    work.copy_ns += std.sys.Clock.now() - start
+    let hash_start = std.sys.Clock.now()
+    work.artifact_sha256 = file_digest(output)?
+    work.hash_ns += std.sys.Clock.now() - hash_start
+}
+
+priv fn lookup(home: str, output: str, limit: u64, mut work: Work) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let dir = "$home/work/cache/${work.key}"
+    trim_cache(home, limit, mut work)?
+    if !std.sys.Fs.exists(dir)? {
+        work.reason = "key_absent"
+        return false
+    }
+    let text = read_text("$dir/record") catch {
+        Problem { .. } => {
+            disable(home, "invalid_metadata", mut work)?
+            return false
+        },
+        error => fail error,
+    }
+    let record = std.json.decode<Artifact>(text) catch {
+        std.json.Bad { .. } => {
+            disable(home, "invalid_metadata", mut work)?
+            return false
+        },
+    }
+    let info = std.sys.Fs.lstat("$dir/program")?
+    if record.key != work.key || !(info.kind is .File) || info.len != record.bytes
+        || (info.mode & 511) != 320 || file_digest("$dir/program")? != record.digest {
+        disable(home, "corrupt_artifact", mut work)?
+        return false
+    }
+    record.uses = record.uses % 8 + 1
+    record.checking = record.checking || work.policy == "verify" || record.uses == 8
+    std.sys.Fs.write_atomic("$dir/record", std.json.encode(record))?
+    if record.checking {
+        work.expected_sha256 = record.digest.clone()
+        work.reason = "sample_rebuild"
+        return false
+    }
+    deliver_program("$dir/program", output, mut work)?
+    if work.artifact_sha256 != record.digest {
+        std.sys.Fs.remove(output)?
+        disable(home, "copy_mismatch", mut work)?
+        return false
+    }
+    work.status = "hit"
+    work.reason = "verified_artifact"
+    true
+}
+
+priv fn store_artifact(home: str, program: str, limit: u64, mut work: Work)
+    needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    if !work.expected_sha256.is_empty() {
+        if work.expected_sha256 != work.artifact_sha256 {
+            disable(home, "sample_mismatch", mut work)?
+            return
+        }
+        work.status = "verified"
+        work.reason = "sample_matched"
+    }
+    if std.sys.Fs.exists("$home/work/blood-v1.disabled")? {
+        work.reason = "recipe_disabled"
+        return
+    }
+    if work.artifact_bytes > limit {
+        work.reason = "byte_limit"
+        return
+    }
+    let dir = "$home/work/cache/${work.key}"
+    if std.sys.Fs.exists(dir)? {
+        trim_cache(home, limit, mut work)?
+    }
+    if std.sys.Fs.exists(dir)? {
+        if file_digest("$dir/program")? != work.artifact_sha256 {
+            disable(home, "concurrent_mismatch", mut work)?
+        } else if !work.expected_sha256.is_empty() {
+            let checked = Artifact { key: work.key.clone(), digest: work.artifact_sha256.clone(), bytes: work.artifact_bytes }
+            std.sys.Fs.write_atomic("$dir/record", std.json.encode(checked))?
+        }
+        return
+    }
+    trim_cache(home, limit - work.artifact_bytes, mut work, 255)?
+    let stage = "$home/work/incoming"
+    std.sys.Fs.create_dir_mode(stage, 448)?
+    let _ = std.sys.Fs.copy_file(program, "$stage/program")?
+    if file_digest("$stage/program")? != work.artifact_sha256 {
+        remove_object(stage)?
+        fail problem("invalid_artifact", "artifact copy failed verification")
+    }
+    permissions("$stage/program", "500")?
+    let record = Artifact { key: work.key.clone(), digest: work.artifact_sha256.clone(), bytes: work.artifact_bytes }
+    std.sys.Fs.write_atomic("$stage/record", std.json.encode(record))?
+    std.sys.Fs.rename(stage, dir)?
+    work.cache_bytes += work.artifact_bytes
+}
+
+priv fn begin_build(home: str, spec: Build, report: Report, limit: u64, mut work: Work) -> Option<std.sys.Fs.Lock>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError } {
+    let gate = std.sys.Fs.lock_path("$home/work/gate")?
+    defer std.sys.Fs.Lock.release(move gate)
+    if !spec.eligible {
+        work.status = "fresh"
+        work.reason = spec.bypass.clone()
+    } else if std.sys.Fs.exists("$home/work/blood-v1.disabled")? {
+        work.status = "fresh"
+        work.reason = "recipe_disabled"
+    } else if work.policy != "observe" {
+        work.status = "built"
+        work.reason = "no_active_job"
+        if work.policy != "coalesce" {
+            let start = std.sys.Clock.now()
+            let prior_hash = work.hash_ns
+            let output = "${object_path(home, report.name, report.id)}/data/output/program"
+            let hit = lookup(home, output, limit, mut work)?
+            work.storage_ns += std.sys.Clock.now() - start - work.copy_ns - (work.hash_ns - prior_hash)
+            if hit { return .None }
+        }
+    }
+    .Some(subscribe(home, spec, report.workspace_path, mut work)?)
+}
+
+priv fn prepare_build(home: str, req: Request, mut report: Report, import_ns: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random }
+    fails { Problem, std.sys.IoError } {
+    let limit = if req.reuse == "artifact" || req.reuse == "verify" { budget()? } else { 0 }
+    let start = std.sys.Clock.now()
+    let spec = build_spec(home, req, report)?
+    let environment: Vec<str> = [std.json.encode(spec.env), std.json.encode(spec.private_dirs)]
+    let work = Work {
+        policy: req.reuse.clone(), recipe: req.recipe.clone(), key: fingerprint(std.json.encode(spec)),
+        inputs_sha256: spec.inputs.clone(), dependencies_sha256: spec.dependencies.clone(),
+        toolchain_sha256: fingerprint(std.json.encode(spec.tools)),
+        environment_sha256: fingerprint(std.json.encode(environment)), platform: spec.platform.clone(),
+        argv: spec.argv.clone(), cwd: spec.cwd.clone(), import_ns,
+        package_dir: req.package_dir.clone(), profile: req.profile.clone(), jobs: req.jobs.clone(),
+        hash_ns: std.sys.Clock.now() - start,
+    }
+    let .Some(lease) = begin_build(home, spec, report, limit, mut work)? else {
+        report.work = .Some(work)
+        return
+    }
+    let root = object_path(home, report.name, report.id)
+    let job = "$home/work/jobs/${work.job_id}"
+    let waiting = std.sys.Clock.now()
+    let result = completion(job) catch {
+        error => {
+            std.sys.Fs.Lock.release(move lease)
+            fail error
+        },
+    }
+    work.wait_ns = std.sys.Clock.now() - waiting
+    let gate = std.sys.Fs.lock_path("$home/work/gate") catch {
+        error => {
+            std.sys.Fs.Lock.release(move lease)
+            fail error
+        },
+    }
+    defer std.sys.Fs.Lock.release(move gate)
+    std.sys.Fs.Lock.release(move lease)
+    if result.exit_code == 0 {
+        deliver_program("$job/program", "$root/data/output/program", mut work)?
+        if work.status == "built" && (work.policy == "artifact" || work.policy == "verify") {
+            let storing = std.sys.Clock.now()
+            store_artifact(home, "$job/program", limit, mut work)?
+            work.storage_ns += std.sys.Clock.now() - storing
+        }
+    } else if !work.expected_sha256.is_empty() {
+        disable(home, "sample_failed", mut work)?
+    }
+    deliver_result(root, job, spec, result, mut work, mut report)?
+    if work.executed { record_observation(home, mut work)? }
+    retire_job(home, work)?
+    report.work = .Some(work)
+}

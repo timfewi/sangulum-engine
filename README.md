@@ -39,6 +39,22 @@ comparisons, retention, private paths, logs and exit codes.
 [Sanguis Build Tuner](https://github.com/timfewi/sanguis-build-tuner) uses
 the public CLI to compare compiler settings on fresh workspace forks.
 
+## Shared builds
+
+Use `--reuse observe` on `prepare` or `exec` to measure duplicate work
+while still running it. For the [standalone Blood recipe](docs/cli-v1.md#optional-shared-builds),
+run in the pinned shell with a private `SANGUIS_HOME`:
+
+```sh
+sanguis prepare --source . --rev HEAD --name hello --recipe blood-v1 --package fixtures/hello --reuse artifact --json
+sanguis fork hello --name example --json
+sanguis exec example --json -- sh -ec '"$SANGUIS_OUTPUT_DIR/program"'
+```
+
+Only the named build can share work. Use distinct names and `--reuse coalesce`
+to share just a concurrent build, or `--reuse artifact` for local reuse
+across invocations. Check `work.status` and `work.reason`. Run tests separately.
+
 ## Development
 
 Use [devenv 2.4.0](https://devenv.sh/) on Linux (x86-64-v3 or Arm64 with
@@ -53,6 +69,7 @@ just start --help          # run from source
 just test                  # use --list to inspect discovery
 just build                 # writes build/sanguis
 just test-clients          # exercise the compiled CLI
+just measure               # compare two builds, forks and program checks per mode
 sanguis --version
 sanguis --help
 ```

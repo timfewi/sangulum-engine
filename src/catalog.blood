@@ -87,9 +87,9 @@ priv fn collect(home: str, req: Request, mut result: Query)
         result.candidates.push(retiring.clone())
     }
     let garbage: Vec<str> = []
-    for dir in ["inputs", "exports"] {
+    for dir in ["inputs", "exports", "work/jobs"] {
         for entry in std.sys.Fs.list("$home/$dir")? {
-            if valid_id(entry.name) && !keep.contains(entry.name) {
+            if valid_id(entry.name) && (dir == "work/jobs" || !keep.contains(entry.name)) {
                 result.candidates.push(entry.name.clone())
                 garbage.push("$home/$dir/${entry.name}")
             }
@@ -109,6 +109,11 @@ priv fn collect(home: str, req: Request, mut result: Query)
     }
     for path in garbage {
         remove_object(path)?
+    }
+    for entry in std.sys.Fs.list("$home/work/active")? {
+        if valid_name(entry.name) {
+            std.sys.Fs.remove("$home/work/active/${entry.name}")?
+        }
     }
     result.collected = result.candidates.clone()
 }

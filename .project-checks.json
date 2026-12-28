@@ -71,6 +71,8 @@
         "cp",
         "chmod",
         "sha256sum",
+        "uname",
+        "env",
         "sh",
         "find"
       ],

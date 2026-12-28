@@ -47,6 +47,10 @@ priv fn state_home(source: str) -> str needs { std.sys.Fs, std.sys.Env } fails {
     for dir in ["objects", "names", "locks", "runners", "pending", "inputs", "exports"] {
         ensure_dir("$home/$dir")?
     }
+    ensure_dir("$home/work")?
+    for dir in ["jobs", "active", "cache", "seen"] {
+        ensure_dir("$home/work/$dir")?
+    }
     home
 }
 
@@ -190,7 +194,7 @@ priv fn operate(home: str, req: Request) -> Report
         return report
     }
     require_roots(object_path(home, name, report.id))?
-    execute(home, mut report, req.argv)?
+    run_request(home, req, mut report)?
     save(home, report)?
     report
 }

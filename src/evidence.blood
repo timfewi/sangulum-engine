@@ -22,6 +22,19 @@ priv fn hash_file(path: str, info: std.sys.Stat, mut hash: std.crypto.Sha256, mu
     }
 }
 
+priv fn file_digest(path: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path)?
+    if !(info.kind is .File) {
+        fail problem("evidence", "expected regular file: $path")
+    }
+    let hash = std.crypto.Sha256.new()
+    let buffer = std.bytes.Bytes.with_capacity(65536)
+    hash_file(path, info, mut hash, mut buffer)?
+    let result = ""
+    std.enc.push_hex(mut result, hash.finish(), 32)
+    result
+}
+
 priv fn tree_digest(root: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     require_dir(root)?
     let hash = std.crypto.Sha256.new()

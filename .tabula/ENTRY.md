@@ -26,7 +26,7 @@ the compiler version and the manifest's `toolchain` together. Refresh the
 
 [Storage](../src/storage.blood) uses one writer lock per name and shared
 locks for snapshot and comparison sources. Private data
-starts at its final absolute path so setup never sees a temporary path that
+starts at its final absolute path so ordinary setup never sees a temporary path that
 will be renamed. Only an atomic name manifest makes an object visible.
 Pending markers cover creation and drop. Recovery skips live locks, preserves
 published names and removes unpublished objects. This handles interrupted
@@ -67,6 +67,30 @@ base or source. The tests also exercise cancellation, busy names, failed
 commands, symlinks, traversal, nested lineage, archive attributes, patch
 application to a disposable copy, replayed Blood builds, GC retention,
 artifact bytes, permissions, symlink targets and literal argument handling.
+
+## Shared builds
+
+[Recipes](../src/recipe.blood) maintain bounded duplicate observations and
+key the standalone Blood recipe over the archive, imported tree, dependency
+and tool identities, package cwd, argv, platform and closed environment.
+Only the pinned tool directories declared by [devenv](../devenv.nix) and
+the restricted package shape permit sharing. An optional numeric package
+version between `name` and `toolchain` stays in the hashed manifest.
+[Manifest tests](../src/recipe_tests.blood) check version syntax, field order
+and restrictions on other fields. Arbitrary commands always run.
+
+[Jobs](../src/jobs.blood) use a detached worker, a shared catalog lock and
+one reader lease per client. Compilation uses an independent package copy.
+Only the first collector records an execution. Unpublished names recover
+normally and idle GC reclaims orphan jobs, even when their UUIDs also name
+successful base runs. No cache hit or join counts as a test.
+
+[Artifacts](../src/artifacts.blood) serialize delivery and eviction under a
+local lock. Publication renames a verified copy; no branch links to cache
+storage. Failed or divergent comparisons disable reuse across the state
+root. [Client tests](../tests/clients.py) cover cancellation, invalidation,
+quarantine and recovery. [Measurements](../tests/measure.py) compare equal
+workloads including forks and program checks; run `just measure` after building.
 
 ## Source entrypoints
 

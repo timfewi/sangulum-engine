@@ -6,6 +6,22 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
         return help()
     }
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc } {
+        if args.len() == 2 && args[0] == "__build" && valid_id(args[1]) {
+            return try {
+                let home = state_home("")?
+                build_worker(home, args[1])?
+                0
+            } catch {
+                Problem { message, .. } => {
+                    std.sys.Stdio.eprintln(message)
+                    return 1
+                },
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("$path: ${std.text.show(kind)}")
+                    return 1
+                },
+            }
+        }
         if args.len() >= 5 && args[0] == "__supervise" && valid_name(args[1])
             && valid_id(args[2]) && valid_id(args[3]) {
             return try {
@@ -28,7 +44,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
 
 priv fn help() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let spec = cli.root("sanguis", "Sanguis Engine: local execution environments for coding agents.")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "prepare", "--source DIR --rev REV --name BASE [-- SETUP...]")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "prepare", "--source DIR --rev REV --name BASE [--recipe blood-v1 --package DIR --reuse MODE | -- SETUP...]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "fork", "BASE --name BRANCH [--copy auto|full]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "exec", "BRANCH -- COMMAND [ARG...]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "inspect", "NAME")
@@ -107,8 +123,10 @@ priv fn dispatch(args: Vec<str>) -> u8
         render(report)
     }
     std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => return 1 }
-    if !report.ok && report.run is .Some(run) {
-        return run.exit_code ?? 1
+    if !report.ok {
+        if report.run is .Some(run) { return run.exit_code ?? 1 }
+        if report.work is .Some(work) { return work.exit_code }
+        return 1
     }
     0
 }
@@ -133,6 +151,9 @@ priv fn render(report: Report) -> str {
     }
     if !report.replay_of.is_empty() {
         text.push("\nreplay ${report.replay_of}: ${report.replay_status}")
+    }
+    if report.work is .Some(work) {
+        text.push("\n${work.status}: ${work.reason} (exit ${work.exit_code})")
     }
     if report.run is .Some(run) {
         let summary = if run.summary.is_empty() { run.result.clone() } else { run.summary.clone() }

@@ -1,0 +1,268 @@
+namespace sanguis
+
+@derive(std.Json)
+priv struct Work {
+    policy: str,
+    recipe: str,
+    key: str = "",
+    inputs_sha256: str = "",
+    dependencies_sha256: str = "",
+    toolchain_sha256: str = "",
+    environment_sha256: str = "",
+    platform: str = "",
+    package_dir: str = "",
+    cwd: str = "",
+    argv: Vec<str> = [],
+    profile: str = "",
+    jobs: str = "",
+    expected_sha256: str = "",
+    status: str = "observed",
+    reason: str = "observation_only",
+    job_id: str = "",
+    executed: bool = false,
+    tests_run: bool = false,
+    exit_code: u8 = 0,
+    command_ns: u64 = 0,
+    import_ns: u64 = 0,
+    hash_ns: u64 = 0,
+    wait_ns: u64 = 0,
+    copy_ns: u64 = 0,
+    storage_ns: u64 = 0,
+    duplicate_count: u64 = 0,
+    potential_saved_ns: u64 = 0,
+    artifact_sha256: str = "",
+    artifact_bytes: u64 = 0,
+    cache_bytes: u64 = 0,
+    evicted_bytes: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct Observation {
+    key: str,
+    count: u64 = 0,
+    first_ns: u64 = 0,
+}
+
+priv fn fingerprint(text: str) -> str {
+    let result = ""
+    std.enc.push_hex(mut result, std.crypto.sha256(text), 32)
+    result
+}
+
+priv fn record_observation(home: str, mut work: Work) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = "$home/work/seen/${work.key[0..3]}"
+    let duration = if work.executed { work.command_ns } else { work.import_ns }
+    let seen = Observation { key: work.key.clone(), first_ns: duration }
+    if std.sys.Fs.exists(path)? {
+        let text = read_text(path)?
+        let prior = std.json.decode<Observation>(text) catch {
+            std.json.Bad { .. } => fail problem("invalid_state", "invalid observation record"),
+        }
+        if prior.key == work.key {
+            seen = prior
+        }
+    }
+    work.duplicate_count = seen.count
+    if seen.count > 0 {
+        work.potential_saved_ns = seen.first_ns
+    }
+    seen.count += 1
+    std.sys.Fs.write_atomic(path, std.json.encode(seen))?
+}
+
+priv fn run_request(home: str, req: Request, mut report: Report, import_ns: u64 = 0)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { Problem, std.sys.IoError } {
+    report.work = .None
+    let work = Work { policy: req.reuse.clone(), recipe: "unclassified", import_ns }
+    if !req.reuse.is_empty() {
+        let start = std.sys.Clock.now()
+        try {
+            work.inputs_sha256 = tree_digest(report.workspace_path)?
+            let fields: Vec<str> = [req.operation.clone(), report.revision.clone(), report.archive_sha256.clone(),
+                work.inputs_sha256.clone(), std.json.encode(req.argv)]
+            work.key = fingerprint(std.json.encode(fields))
+        } catch {
+            Problem { .. } | std.sys.IoError { .. } => {
+                work.status = "fresh"
+                work.reason = "inputs_unavailable"
+            },
+        }
+        work.hash_ns = std.sys.Clock.now() - start
+        if req.reuse != "observe" && !work.key.is_empty() {
+            work.status = "fresh"
+            work.reason = "undeclared_inputs"
+        }
+    }
+    if !req.argv.is_empty() {
+        execute(home, mut report, req.argv)?
+    }
+    if !req.reuse.is_empty() {
+        if report.run is .Some(run) {
+            work.executed = true
+            work.job_id = run.run_id.clone()
+            work.command_ns = run.duration_ns
+            work.exit_code = run.exit_code ?? 1
+        }
+        if !work.key.is_empty() {
+            let gate = std.sys.Fs.lock_path("$home/work/gate")?
+            defer std.sys.Fs.Lock.release(move gate)
+            record_observation(home, mut work)?
+        }
+        report.work = .Some(work)
+    }
+}
+
+@derive(std.Json)
+priv struct Build {
+    recipe: str,
+    revision: str,
+    archive: str,
+    inputs: str,
+    package_dir: str,
+    platform: str,
+    argv: Vec<str>,
+    env: Vec<str>,
+    tools: Vec<str>,
+    cwd: str = "isolated-package-root",
+    dependencies: str = "",
+    private_dirs: Vec<str> = ["HOME", "BLOOD_DB", "BLOOD_CACHE_DIR", "BLOOD_PKG_CACHE", "TMPDIR", "XDG_CACHE_HOME"],
+    eligible: bool = true,
+    bypass: str = "",
+}
+
+priv fn package_root(workspace: str, dir: str) -> str {
+    if dir == "." { workspace.clone() } else { "$workspace/$dir" }
+}
+
+priv fn numeric_version(token: str) -> bool {
+    if token.len() < 7 || !token.starts_with("\"") || !token.ends_with("\"") {
+        return false
+    }
+    let parts = token[1..token.len() - 1].clone().split(".")
+    if parts.len() != 3 { return false }
+    for part in parts {
+        if part.is_empty() || (part.len() > 1 && part.starts_with("0")) {
+            return false
+        }
+        for i in 0..part.len() {
+            if part.byte(i) < '0' || part.byte(i) > '9' { return false }
+        }
+    }
+    true
+}
+
+priv fn reusable_manifest(manifest: str) -> bool {
+    let tokens = std.text.split_whitespace(manifest)
+    let quoted = tokens.get_cloned(3) ?? ""
+    let name = quoted.replace("\"", "")
+    if !valid_name(name) { return false }
+    let version = ""
+    if tokens.len() > 5 && tokens[4] == "version:" {
+        if !numeric_version(tokens[5]) { return false }
+        version = " version: ${tokens[5]}"
+    }
+    let expected = "Package { name: \"$name\"$version toolchain: \"0.0.25\" src: \"src\" entry: \"$name.main\" caps: [.Stdio] }"
+    std.text.join(tokens, " ") == expected
+}
+
+priv fn standalone_package(root: str, jobs: str) -> bool needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let parent = jobs.clone()
+    while !parent.is_empty() {
+        if std.sys.Fs.exists("$parent/workspace.blood")? || std.sys.Fs.exists("$parent/package.blood")? {
+            return false
+        }
+        if parent == "/" { break }
+        parent = std.path.parent(parent) ?? ""
+    }
+    if !std.sys.Fs.exists("$root/package.blood")? || std.sys.Fs.exists("$root/workspace.blood")?
+        || !(std.sys.Fs.lstat("$root/package.blood")?.kind is .File) {
+        return false
+    }
+    if !reusable_manifest(read_text("$root/package.blood")?) {
+        return false
+    }
+    if std.sys.Fs.exists("$root/package.lock")? {
+        if !(std.sys.Fs.lstat("$root/package.lock")?.kind is .File) { return false }
+        let lock = read_text("$root/package.lock")?
+        if std.text.join(std.text.split_whitespace(lock), " ") != "Lock { deps: [] }" {
+            return false
+        }
+    }
+    let dirs: Vec<str> = [root.clone()]
+    while !dirs.is_empty() {
+        let dir = dirs.pop() ?? ""
+        for entry in std.sys.Fs.list(dir)? {
+            let path = "$dir/${entry.name}"
+            match std.sys.Fs.lstat(path)?.kind {
+                .Dir => dirs.push(path),
+                .Symlink | .Other => return false,
+                .File => {
+                    if path.ends_with(".blood") {
+                        let source = read_text(path)?
+                        if source.contains("extern") || source.contains("@") {
+                            return false
+                        }
+                    }
+                },
+            }
+        }
+    }
+    true
+}
+
+priv fn build_spec(home: str, req: Request, report: Report) -> Build
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let root = package_root(report.workspace_path, req.package_dir)
+    require_dir(root)?
+    if std.sys.Fs.resolve(root)? != root {
+        fail problem("unsafe_path", "package path must not use symlinks")
+    }
+    validate_tree(root)?
+    let uname = std.sys.command("uname")
+    uname.args = ["-smr"]
+    let build = Build {
+        recipe: req.recipe.clone(), revision: report.revision.clone(), archive: report.archive_sha256.clone(),
+        inputs: tree_digest(report.workspace_path)?, package_dir: req.package_dir.clone(), platform: tool(uname)?,
+        argv: ["blood", "--frozen", "build", "--${req.profile}", "-o", "../program"],
+        env: ["BLOOD_CPU=generic", "BLOOD_TOOLCHAIN_AUTO=0", "BLOOD_OFFLINE=1", "BLOOD_JOBS=${req.jobs}",
+            "LC_ALL=C", "SOURCE_DATE_EPOCH=1"],
+        tools: [],
+    }
+    if !standalone_package(root, "$home/work/jobs")? {
+        build.eligible = false
+        build.bypass = "undeclared_inputs"
+    }
+    let dirs: Vec<str> = []
+    for program in ["blood", "clang", "env", "sh"] {
+        let .Some(located) = std.sys.which(program, .AllowScripts) else {
+            fail problem("missing_tool", "cannot find $program for the Blood build")
+        }
+        let path = if program == "clang" { std.sys.Env.var("BLOOD_CC") ?? located.clone() } else { located.clone() }
+        if !path.starts_with("/") {
+            fail problem("usage", "use an absolute compiler path for BLOOD_CC")
+        }
+        let resolved = std.sys.Fs.resolve(path)?
+        if !path.starts_with("/nix/store/") || !resolved.starts_with("/nix/store/")
+            || !path.ends_with("/$program") || std.path.normalize(path) != path {
+            build.eligible = false
+            build.bypass = "mutable_toolchain"
+        }
+        build.tools.push(resolved)
+        dirs.push(std.path.parent(path) ?? "")
+        if program == "clang" {
+            build.env.push("BLOOD_CC=$path")
+        }
+    }
+    let path = std.text.join(dirs, ":")
+    if build.eligible && path != (std.sys.Env.var("SANGUIS_BLOOD_V1_PATH") ?? "") {
+        build.eligible = false
+        build.bypass = "unverified_toolchain"
+    }
+    build.env.push("PATH=$path")
+    let lock = if std.sys.Fs.exists("$root/package.lock")? && std.sys.Fs.lstat("$root/package.lock")?.kind is .File {
+        file_digest("$root/package.lock")?
+    } else { "absent" }
+    build.dependencies = fingerprint("bundled-std:${build.tools[0]}:lock:$lock")
+    build
+}

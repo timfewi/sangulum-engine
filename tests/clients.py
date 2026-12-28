@@ -42,7 +42,7 @@ subprocess.run([exe], check=True)
 """
 
 
-class Clients(unittest.TestCase):
+class ClientCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="sanguis-clients-")
         self.addCleanup(tmp.cleanup)
@@ -94,6 +94,8 @@ class Clients(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, marker)
             time.sleep(0.01)
 
+
+class Clients(ClientCase):
     def test_parallel_clients(self):
         original = (self.source / "README.md").read_bytes()
         (self.source / "README.md").write_text("dirty")
@@ -577,6 +579,256 @@ for root in [Path.cwd(), Path(os.environ["SANGUIS_OUTPUT_DIR"])]:
         subprocess.run(["git", "apply", patch], cwd=check, check=True)
         subprocess.run(["git", "diff", "--no-index", "--quiet", check, work], check=True)
         self.assertTrue((self.source / "AGENTS.md").exists())
+
+
+class Sharing(ClientCase):
+    def recipe(self, name, policy="artifact", *options):
+        return [*self.prepare[:-1], name, "--recipe", "blood-v1", "--package", "fixtures/hello",
+                "--reuse", policy, *options]
+
+    def subscription(self, process):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            for fd in Path(f"/proc/{process.pid}/fd").glob("*"):
+                path = fd.resolve()
+                if path.name == ".readers.lock":
+                    return path.parent
+            if process.poll() is not None:
+                self.fail(process.communicate())
+            time.sleep(0.005)
+        self.fail("no active subscription")
+
+    def test_observe_only_and_undeclared_commands(self):
+        original = self.call(*self.prepare, "--reuse", "observe")["work"]
+        duplicate = self.call(*self.prepare[:-1], "duplicate", "--reuse", "observe")["work"]
+        self.assertEqual(duplicate["duplicate_count"], 1)
+        self.assertGreater(original["import_ns"], 0)
+        self.assertEqual(duplicate["potential_saved_ns"], original["import_ns"])
+        marker = self.root / "count"
+        for i, policy in enumerate(["observe", "observe", "artifact"]):
+            name = f"branch{i}"
+            self.call("fork", "base", "--name", name)
+            result = self.call("exec", name, "--reuse", policy, "--", "sh", "-ec",
+                               'echo ran >> "$1"', "test", marker)
+            work = result["work"]
+            self.assertEqual(work["duplicate_count"], i)
+            self.assertTrue(work["executed"])
+            self.assertEqual(work["command_ns"], result["run"]["duration_ns"])
+            if i:
+                self.assertGreater(work["potential_saved_ns"], 0)
+        self.assertEqual(work["reason"], "undeclared_inputs")
+        self.assertEqual(marker.read_text().splitlines(), ["ran"] * 3)
+        self.call("replay", result["run"]["run_id"], "--name", "again")
+        self.assertEqual(len(marker.read_text().splitlines()), 4)
+        self.call(*self.recipe("ambiguous"), "--", "true", code=2)
+        self.call(*self.recipe("bad", "artifact", "--jobs", "0"), code=2)
+        self.call(*self.recipe("bad", "artifact", "--profile", "unknown"), code=2)
+        self.call(*self.prepare, "--recipe", "blood-v1", "--package", "../outside", code=2)
+
+    def test_shared_setup_survives_first_subscriber(self):
+        first = self.start("--json", *self.recipe("first", "coalesce"))
+        job = self.subscription(first)
+        self.wait_for(job / "started", first)
+        clients = [self.start("--json", *self.recipe(name, "coalesce")) for name in ["second", "third"]]
+        for client in clients:
+            self.assertEqual(self.subscription(client), job)
+        self.assertEqual(list(job.parent.iterdir()), [job])
+        first.kill()
+        first.communicate(timeout=3)
+        self.assertEqual(self.call("gc", "--collect", code=1)["error"]["code"], "busy")
+        results = [self.result(client) for client in clients]
+        self.assertEqual({r["work"]["job_id"] for r in results}, {job.name})
+        self.assertEqual({r["work"]["status"] for r in results}, {"built", "joined"})
+        self.assertEqual(sum(r["work"]["executed"] for r in results), 1)
+        self.assertEqual(sum(len(r["runs"]) for r in results), 1)
+        self.assertFalse(job.exists())
+        self.call("inspect", "first", code=1)
+        branches = [self.call("fork", r["name"], "--name", f"trial{i}") for i, r in enumerate(results)]
+        programs = [Path(r["env"]["SANGUIS_OUTPUT_DIR"]) / "program" for r in branches]
+        self.assertEqual(subprocess.check_output([programs[1]]), b"hello from the base\n")
+        programs[0].write_bytes(b"edited")
+        self.assertEqual(subprocess.check_output([programs[1]]), b"hello from the base\n")
+        self.assertFalse(list((self.home / "v1/work/cache").iterdir()))
+        job.mkdir()
+        self.assertIn(job.name, self.call("gc", "--collect")["collected"])
+        self.assertFalse(job.exists())
+        self.assertEqual(self.call("inspect", "second")["work"]["job_id"], job.name)
+
+    def test_orphan_and_failed_build_recovery(self):
+        process = self.start("--json", *self.recipe("retry"))
+        job = self.subscription(process)
+        self.wait_for(job / "started", process)
+        process.kill()
+        process.communicate(timeout=3)
+        deadline = time.monotonic() + 5
+        while True:
+            p = self.start("--json", "gc", "--collect")
+            out, err = p.communicate(timeout=3)
+            report = json.loads(out)
+            if p.returncode == 0:
+                break
+            self.assertEqual(report["error"]["code"], "busy", err)
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        self.assertIn(job.name, report["collected"])
+        self.assertFalse(job.exists())
+        attrs = self.source / ".git/info/attributes"
+        attrs.write_text("fixtures/hello/src/main.blood export-ignore\n")
+        failed = self.call(*self.recipe("retry"), code=1)
+        self.assertEqual(failed["work"]["reason"], "build_failed")
+        self.assertFalse(list((self.home / "v1/work/cache").iterdir()))
+        self.call("inspect", "retry", code=1)
+        attrs.unlink()
+        rebuilt = self.call(*self.recipe("retry"))["work"]
+        self.assertEqual(rebuilt["status"], "built")
+        cache = self.home / "v1/work/cache"
+        previous = cache / failed["work"]["key"]
+        shutil.copytree(cache / rebuilt["key"], previous)
+        record = json.loads((previous / "record").read_text())
+        record["key"] = failed["work"]["key"]
+        (previous / "record").write_text(json.dumps(record))
+        attrs.write_text("fixtures/hello/src/main.blood export-ignore\n")
+        check = self.call(*self.recipe("check", "verify"), code=1)
+        self.assertEqual(check["work"]["reason"], "sample_failed")
+        self.assertFalse(list(cache.iterdir()))
+
+    def test_verified_hit_limits_and_invalidation(self):
+        built = self.call(*self.recipe("cold"))
+        work = built["work"]
+        self.assertEqual(work["status"], "built")
+        self.assertEqual(work["reason"], "key_absent")
+        self.assertEqual(work["cache_bytes"], work["artifact_bytes"])
+        cache = self.home / "v1/work/cache" / work["key"] / "program"
+        self.assertFalse(cache.stat().st_mode & 0o222)
+        hits = [self.start("--json", *self.recipe(f"hit{i}")) for i in range(3)]
+        for client in hits:
+            hit = self.result(client)
+            self.assertEqual(hit["work"]["status"], "hit")
+            self.assertFalse(hit["work"]["tests_run"])
+            self.assertFalse(hit["work"]["executed"])
+            self.assertIsNone(hit["run"])
+            self.assertEqual(hit["work"]["command_ns"], 0)
+            program = Path(hit["env"]["SANGUIS_OUTPUT_DIR"]) / "program"
+            self.assertFalse(cache.samefile(program))
+            self.assertEqual(hashlib.sha256(program.read_bytes()).hexdigest(), work["artifact_sha256"])
+        self.env["SANGUIS_CACHE_BYTES"] = str(work["artifact_bytes"] + 1024)
+        changed = self.call(*self.recipe("parallel", "artifact", "--jobs", "2"))["work"]
+        self.assertNotEqual(changed["key"], work["key"])
+        self.assertNotEqual(changed["environment_sha256"], work["environment_sha256"])
+        self.assertEqual(changed["evicted_bytes"], work["artifact_bytes"])
+        self.assertFalse(cache.exists())
+        self.assertTrue((Path(built["env"]["SANGUIS_OUTPUT_DIR"]) / "program").exists())
+        self.env["SANGUIS_CACHE_BYTES"] = "1"
+        attrs = self.source / ".git/info/attributes"
+        attrs.write_text("README.md export-ignore\n")
+        altered = self.call(*self.recipe("altered"))["work"]
+        self.assertNotEqual(altered["inputs_sha256"], work["inputs_sha256"])
+        self.assertNotEqual(altered["key"], work["key"])
+        self.assertEqual(altered["reason"], "byte_limit")
+        self.assertEqual(altered["cache_bytes"], 0)
+        self.assertFalse(list(cache.parent.parent.iterdir()))
+
+    def test_optional_version_changes_the_covered_input(self):
+        info = self.source / ".git/info"
+        (info / "attributes").write_text("fixtures/hello/package.blood filter=versioned\n")
+        subprocess.run(["git", "-C", self.source, "config", "--local", "filter.versioned.smudge",
+                        "cat .git/info/package.blood"], check=True)
+        manifest = (FIXTURE / "package.blood").read_text()
+
+        def prepare(name, version):
+            text = manifest.replace("toolchain:", f'version: "{version}"\n    toolchain:')
+            (info / "package.blood").write_text(text)
+            result = self.call(*self.recipe(name))
+            self.assertEqual(result["revision"], self.revision)
+            self.assertEqual((Path(result["workspace_path"]) / "fixtures/hello/package.blood").read_text(), text)
+            return result["work"]
+
+        first = prepare("first", "0.1.0")
+        hit = prepare("hit", "0.1.0")
+        changed = prepare("changed", "0.1.1")
+        self.assertEqual([first["status"], hit["status"], changed["status"]], ["built", "hit", "built"])
+        self.assertFalse(hit["executed"])
+        self.assertEqual(hit["key"], first["key"])
+        self.assertTrue(changed["executed"])
+        self.assertNotEqual(changed["inputs_sha256"], first["inputs_sha256"])
+        self.assertNotEqual(changed["key"], first["key"])
+
+    def test_generated_inputs_profile_and_unknown_manifest(self):
+        baseline = self.call(*self.recipe("original"))["work"]
+        release = self.call(*self.recipe("optimized", "artifact", "--profile", "release"))["work"]
+        self.assertNotEqual(release["argv"], baseline["argv"])
+        self.assertNotEqual(release["key"], baseline["key"])
+        self.assertEqual(release["inputs_sha256"], baseline["inputs_sha256"])
+        self.assertTrue(release["executed"])
+        attrs = self.source / ".git/info/attributes"
+        attrs.write_text("fixtures/hello/src/main.blood filter=generated\n")
+        filter_command = """python3 -c 'import sys; print(sys.stdin.read().replace("base", "tree"))'"""
+        subprocess.run(["git", "-C", self.source, "config", "--local", "filter.generated.smudge", filter_command],
+                       check=True)
+        generated = self.call(*self.recipe("generated"))
+        self.assertEqual(generated["revision"], self.revision)
+        self.assertNotEqual(generated["work"]["inputs_sha256"], baseline["inputs_sha256"])
+        self.assertNotEqual(generated["work"]["key"], baseline["key"])
+        self.assertTrue(generated["work"]["executed"])
+        program = Path(generated["env"]["SANGUIS_OUTPUT_DIR"]) / "program"
+        self.assertEqual(subprocess.check_output([program]), b"hello from the tree\n")
+        attrs.write_text("fixtures/hello/package.blood filter=generated\n")
+        subprocess.run(["git", "-C", self.source, "config", "--local", "filter.generated.smudge",
+                        """python3 -c 'import sys; print(sys.stdin.read(), "// extra manifest content")'"""],
+                       check=True)
+        unknown = self.call(*self.recipe("unknown"))["work"]
+        self.assertEqual(unknown["status"], "fresh")
+        self.assertEqual(unknown["reason"], "undeclared_inputs")
+        self.assertFalse((self.home / "v1/work/cache" / unknown["key"]).exists())
+
+    def test_interrupted_verification_cannot_restore_an_unchecked_hit(self):
+        cold = self.call(*self.recipe("cold"))["work"]
+        checking = self.start("--json", *self.recipe("checking", "verify"))
+        job = self.subscription(checking)
+        self.wait_for(job / "started", checking)
+        checking.kill()
+        checking.communicate(timeout=3)
+        retry = self.call(*self.recipe("retry"))["work"]
+        self.assertEqual(retry["status"], "verified")
+        self.assertTrue(retry["executed"])
+        self.assertEqual(retry["expected_sha256"], cold["artifact_sha256"])
+        self.assertEqual(self.call(*self.recipe("warm"))["work"]["status"], "hit")
+
+    def test_sample_mismatch_quarantines_recipe(self):
+        first = self.call(*self.recipe("cold"))["work"]
+        for i in range(7):
+            self.assertEqual(self.call(*self.recipe(f"warm{i}"))["work"]["status"], "hit")
+        sampled = self.call(*self.recipe("sample"))["work"]
+        self.assertEqual(sampled["status"], "verified")
+        self.assertTrue(sampled["executed"])
+        entry = self.home / "v1/work/cache" / first["key"]
+        artifact = entry / "program"
+        artifact.chmod(0o700)
+        artifact.write_bytes(b"unexpected build")
+        artifact.chmod(0o500)
+        record = json.loads((entry / "record").read_text())
+        record.update(bytes=artifact.stat().st_size, digest=hashlib.sha256(artifact.read_bytes()).hexdigest())
+        (entry / "record").write_text(json.dumps(record))
+        verified = self.call(*self.recipe("verify", "verify"))["work"]
+        self.assertEqual(verified["status"], "mismatch")
+        self.assertEqual(verified["reason"], "sample_mismatch")
+        self.assertEqual(verified["artifact_sha256"], first["artifact_sha256"])
+        self.assertFalse(entry.exists())
+        disabled = self.call(*self.recipe("disabled", "artifact", "--jobs", "2"))["work"]
+        self.assertEqual(disabled["status"], "fresh")
+        self.assertEqual(disabled["reason"], "recipe_disabled")
+        self.assertTrue(disabled["executed"])
+
+    def test_external_toolchain_is_never_reusable(self):
+        tools = self.root / "tools"
+        tools.mkdir()
+        (tools / "blood").symlink_to(shutil.which("blood"))
+        self.env["PATH"] = f'{tools}:{self.env["PATH"]}'
+        fresh = self.call(*self.recipe("untrusted"))["work"]
+        self.assertTrue(fresh["executed"])
+        self.assertEqual(fresh["status"], "fresh")
+        self.assertEqual(fresh["reason"], "mutable_toolchain")
+        self.assertFalse(list((self.home / "v1/work/cache").iterdir()))
 
 
 if __name__ == "__main__":
