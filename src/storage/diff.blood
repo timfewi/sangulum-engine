@@ -22,30 +22,138 @@ priv fn git_diff(cwd: str, left: str, right: str, patch: bool) -> str
     output.stdout
 }
 
-priv fn changes(home: str, left: str, right: str) -> Vec<Change>
-    needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+priv fn sorted_names(path: str) -> Vec<str> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let listing = std.sys.Fs.list_lossless(path)?
+    if !listing.invalid.is_empty() {
+        fail problem("diff", "non-UTF-8 filename in $path")
+    }
+    let names: Vec<str> = []
+    for entry in listing.entries {
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    names
+}
+
+priv fn filled(fd: std.os.Fd, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    into.clear()
+    while into.len() < 65536 {
+        if std.sys.Fs.read_some_max(fd, mut into, 65536 - into.len())? == 0 {
+            break
+        }
+    }
+}
+
+priv fn same_bytes(left: str, right: str, mut a: std.bytes.Bytes, mut b: std.bytes.Bytes) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = std.sys.Fs.open(left, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move first)
+    let second = std.sys.Fs.open(right, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move second)
+    loop {
+        filled(first, mut a)?
+        filled(second, mut b)?
+        if a.view_of() != b.view_of() {
+            return false
+        }
+        if a.is_empty() {
+            return true
+        }
+    }
+}
+
+priv fn change_status(
+    left: str,
+    right: str,
+    old: std.sys.Stat,
+    new: std.sys.Stat,
+    mut a: std.bytes.Bytes,
+    mut b: std.bytes.Bytes,
+) -> Option<str> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    match old.kind {
+        .File => {
+            if !(new.kind is .File) {
+                return .Some("T")
+            }
+            let same = (old.mode & 64) == (new.mode & 64) && old.len == new.len && same_bytes(left, right, mut a, mut b)?
+            if same { .None } else { .Some("M") }
+        },
+        .Symlink => {
+            if !(new.kind is .Symlink) {
+                return .Some("T")
+            }
+            if std.sys.Fs.read_link(left)? == std.sys.Fs.read_link(right)? { .None } else { .Some("M") }
+        },
+        _ => fail problem("diff", "unsupported file type: $left"),
+    }
+}
+
+priv fn entry_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path)?
+    if info.kind is .Other {
+        fail problem("diff", "unsupported file type: $path")
+    }
+    info
+}
+
+priv fn walk_changes(
+    left: Option<str>,
+    right: Option<str>,
+    relative: str,
+    settled: Map<str, std.sys.Stat>,
+    mut result: Vec<Change>,
+    mut a: std.bytes.Bytes,
+    mut b: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let olds: Vec<str> = if left is .Some(path) { sorted_names(path)? } else { [] }
+    let news: Vec<str> = if right is .Some(path) { sorted_names(path)? } else { [] }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < olds.len() || j < news.len() {
+        let in_old = i < olds.len() && (j >= news.len() || olds[i] <= news[j])
+        let in_new = j < news.len() && (i >= olds.len() || news[j] <= olds[i])
+        let name = if in_old { olds[i].clone() } else { news[j].clone() }
+        if in_old { i += 1 }
+        if in_new { j += 1 }
+        let path = if relative.is_empty() { name.clone() } else { "$relative/$name" }
+        let before: Option<str> = if in_old && left is .Some(dir) { .Some("$dir/$name") } else { .None }
+        let after: Option<str> = if in_new && right is .Some(dir) { .Some("$dir/$name") } else { .None }
+        let old: Option<std.sys.Stat> = if before is .Some(full) { .Some(entry_stat(full)?) } else { .None }
+        let new: Option<std.sys.Stat> = if after is .Some(full) { .Some(entry_stat(full)?) } else { .None }
+        let old_dir = old is .Some(info) && info.kind is .Dir
+        let new_dir = new is .Some(info) && info.kind is .Dir
+        let status: Option<str> = match (old, new) {
+            (.Some(was), .Some(now)) if !old_dir && !new_dir => {
+                let current = after ?? ""
+                if unchanged_since(current, now, settled) {
+                    .None
+                } else {
+                    change_status(before ?? "", current, was, now, mut a, mut b)?
+                }
+            },
+            (.Some(_), _) if !old_dir => .Some("D"),
+            (_, .Some(_)) if !new_dir => .Some("A"),
+            _ => .None,
+        }
+        if status is .Some(letter) {
+            result.push(Change { status: letter, path: path.clone() })
+        }
+        if old_dir || new_dir {
+            let below_old: Option<str> = if old_dir { before } else { .None }
+            let below_new: Option<str> = if new_dir { after } else { .None }
+            walk_changes(below_old, below_new, path, settled, mut result, mut a, mut b)?
+        }
+    }
+}
+
+priv fn changes(left: str, right: str, settled: Map<str, std.sys.Stat>) -> Vec<Change>
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     require_dir(left)?
     require_dir(right)?
-    let fields = git_diff(home, left, right, false)?.split("\0")
-    if fields.len() % 2 != 1 || !fields[fields.len() - 1].is_empty() {
-        fail problem("diff", "incomplete path list returned by git diff")
-    }
     let result: Vec<Change> = []
-    let before = "$left/"
-    let after = "$right/"
-    let index: u64 = 0
-    while index + 1 < fields.len() {
-        let path = fields[index + 1]
-        let offset = if path.starts_with(before) {
-            before.len()
-        } else if path.starts_with(after) {
-            after.len()
-        } else {
-            fail problem("diff", "unexpected path returned by git diff")
-        }
-        result.push(Change { status: fields[index].clone(), path: path[offset..path.len()].clone() })
-        index += 2
-    }
+    let a = std.bytes.Bytes.with_capacity(65536)
+    let b = std.bytes.Bytes.with_capacity(65536)
+    walk_changes(.Some(left.clone()), .Some(right.clone()), "", settled, mut result, mut a, mut b)?
     result
 }
 
@@ -100,7 +208,7 @@ priv fn compare(home: str, req: Request, mut result: Query)
     }
     require_roots(object_path(home, left.name, left.id))?
     require_roots(object_path(home, right.name, right.id))?
-    result.changes = changes(home, left.workspace_path, right.workspace_path)?
+    result.changes = changes(left.workspace_path, right.workspace_path, Map.new())?
     if req.operation == "export" {
         result.patch_path = write_patch(home, left, right, req.output)?
     }

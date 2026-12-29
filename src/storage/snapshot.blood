@@ -33,10 +33,43 @@ priv fn require_roots(root: str) needs { std.sys.Fs } fails { Problem, std.sys.I
     }
 }
 
+priv fn remember(path: str, info: std.sys.Stat, settled_before_ns: i64, mut settled: Map<str, std.sys.Stat>) {
+    if info.changed.ns > 0 && info.changed.ns < settled_before_ns {
+        settled.insert(path.clone(), info)
+    }
+}
+
+priv fn unchanged_since(path: str, info: std.sys.Stat, seen: Map<str, std.sys.Stat>) -> bool {
+    try { seen.get(path)? == info } catch { std.NotFound { .. } => false }
+}
+
+priv fn keep_settled(dir: str, seen: Map<str, std.sys.Stat>, mut kept: Map<str, std.sys.Stat>)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !unchanged_since(dir, std.sys.Fs.lstat(dir)?, seen) {
+        return
+    }
+    for item in std.sys.Fs.list(dir)? {
+        let path = "$dir/${item.name}"
+        let info = std.sys.Fs.lstat(path)?
+        if info.kind is .Dir {
+            keep_settled(path, seen, mut kept)?
+        } else if info.kind is .File && unchanged_since(path, info, seen) {
+            kept.insert(path, info)
+        }
+    }
+}
+
 priv fn validate_tree(root: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let settled: Map<str, std.sys.Stat> = Map.new()
+    survey_tree(root, 0, mut settled)?
+}
+
+priv fn survey_tree(root: str, settled_before_ns: i64, mut settled: Map<str, std.sys.Stat>)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     let dirs: Vec<str> = [root.clone()]
     while !dirs.is_empty() {
         let dir = dirs.pop() ?? ""
+        remember(dir, std.sys.Fs.lstat(dir)?, settled_before_ns, mut settled)
         let listing = std.sys.Fs.list_lossless(dir)?
         if !listing.invalid.is_empty() {
             fail problem("unsafe_path", "non-UTF-8 filename in $dir")
@@ -50,6 +83,7 @@ priv fn validate_tree(root: str) needs { std.sys.Fs } fails { Problem, std.sys.I
                     if info.nlink > 1 {
                         fail problem("unsafe_path", "hard-linked file in prepared state: $path")
                     }
+                    remember(path, info, settled_before_ns, mut settled)
                 },
                 .Symlink => {
                     let target = std.sys.Fs.read_link(path)?

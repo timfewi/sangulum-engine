@@ -657,21 +657,29 @@ and error envelope. All paths in file changes are workspace-relative.
   writes a Git binary-capable patch to a new file outside engine state and
   reports `patch_path`. Review it with `git apply --check` at the left tree.
   Nothing is applied automatically. Neither operation exports private roots.
-  Git compares file bytes, symlinks and executable bits, not empty directories
+  Both compare file bytes, symlinks and executable bits, not empty directories
   or general filesystem metadata. An empty comparison writes an empty file.
-  `diff` and `export` take no admission slot. Their helpers inherit shared
-  leases on the catalog and both endpoints. If the CLI dies, both GC modes
-  and conflicting operations such as `drop` return `busy` until the last
-  helper releases its leases. Then `gc --dry-run` can list an abandoned
-  export stage and `gc --collect` can remove it. GC leaves the external
+  `diff` and `export` take no admission slot. `diff` compares inside the CLI.
+  The helpers of `export` inherit shared leases on the catalog and both
+  endpoints. If the CLI dies, both GC modes and conflicting operations such as
+  `drop` return `busy` until the last helper releases its leases. Then
+  `gc --dry-run` can list an abandoned export stage and `gc --collect` can
+  remove it. GC leaves the external
   patch untouched. File existence alone does not confirm export success.
 - `exec` captures a private copy **before** launching the command, including
   direct edits and all declared roots. `run.changes` describes changes made
   by the command, relative to its input, not to the base. Check `changes_error`
-  before treating an empty array as no changes. `run.input_id` is the run
-  UUID for a captured execution. The recipe is argv, workspace cwd, null
-  stdin and the private-root policy. There is no inherited environment dump.
-  Do not store credentials in captured files, arguments or output.
+  before treating an empty array as no changes. To list the changes, the
+  comparison does not read a file again when its metadata, including the
+  status-change time, matches what it was before the command, and the file and
+  every directory above it had then been unchanged for over a second and stayed
+  so while the input was copied. The evidence digests still read every
+  workspace and output file. A process that survived an earlier run can defeat
+  the shortcut by writing through a memory mapping it already held.
+  `run.input_id` is the run UUID for a captured execution. The recipe is argv,
+  workspace cwd, null stdin and the private-root policy. There is no inherited
+  environment dump. Do not store credentials in captured files, arguments or
+  output.
 - `replay RUN_ID --name BRANCH` creates a fresh editable branch from that
   input and reruns the command. It returns the normal branch and new run,
   `replay_of` and `replay_status`: `reproduced_failure`, `reproduced_success`,
