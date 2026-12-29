@@ -147,9 +147,9 @@ Under `src/`, the CLI sits at the root. `execution/` runs commands,
 monitors. Direct Linux and virtio support live under `vm/kvm/`.
 
 - [Agent instructions](../AGENTS.md): working rules.
-- [Doctor](../.project-doctor.py) checks prerequisites.
-- [Pre-commit](../.husky/pre-commit) runs fast [checks](../.project-checks.json): formatting, Nix analysis, Blood check, lint and tests.
-- The [formatter](../.project-format.py) skips the vendored skill, runs [Biome](../biome.json) on supported formats and checks four-space Blood indentation via [EditorConfig](../.editorconfig). Blood 0.0.25 lacks `blood fmt`.
+- [Doctor](../.githooks/checks/doctor.py) checks prerequisites.
+- [Pre-commit](../.githooks/pre-commit) runs fast [checks](../.githooks/checks/config.json): formatting, Nix analysis, Blood check, lint and tests.
+- The [formatter](../.githooks/checks/format.py) skips the vendored skill, runs [Biome](../biome.json) on supported formats and checks four-space Blood indentation via [EditorConfig](../.editorconfig). Blood 0.0.25 lacks `blood fmt`.
 - [Recipes](../Justfile) pass `--frozen` to Blood. Builds publish by rename. `just verify` adds the release build, client tests and [flake](../flake.nix) check for both Linux formatters. Blood targets the host.
 - The [shell](../devenv.nix) adds the ignored `build/` directory to `PATH`.
 

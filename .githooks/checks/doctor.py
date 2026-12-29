@@ -14,18 +14,18 @@ def report(label: str, ready: bool, *, optional: bool = False) -> bool:
 
 def main() -> int:
     ok = True
-    for tool in ("git", "just", "husky", "project-check", "blood", "clang"):
+    for tool in ("git", "just", "checkflow", "blood", "clang"):
         ok &= report(tool, shutil.which(tool) is not None)
     for name in (
-        ".project-scaffold",
-        ".project-checks.json",
+        ".githooks/checks/template",
+        ".githooks/checks/config.json",
         "devenv.nix",
         "package.blood",
         "secretspec.toml",
     ):
         ok &= report(name, Path(name).is_file())
 
-    marker = Path(".project-scaffold")
+    marker = Path(".githooks/checks/template")
     template = marker.read_text().strip() if marker.is_file() else ""
     if template == "rust":
         ok &= report("Cargo.toml", Path("Cargo.toml").is_file())
@@ -42,17 +42,15 @@ def main() -> int:
             text=True,
             check=False,
         )
-        dispatcher = Path(".husky/_/pre-commit")
+        hook = Path(".githooks/pre-commit")
         installed = (
             hooks.returncode == 0
-            and hooks.stdout.strip() == ".husky/_"
-            and Path(".husky/pre-commit").is_file()
-            and Path(".husky/_/h").is_file()
-            and dispatcher.is_file()
-            and os.access(dispatcher, os.X_OK)
-            and os.environ.get("HUSKY") != "0"
+            and hooks.stdout.strip() == ".githooks"
+            and hook.is_file()
+            and not hook.is_symlink()
+            and os.access(hook, os.X_OK)
         )
-        ok &= report("Husky pre-commit (check HUSKY and just hooks)", installed)
+        ok &= report("Git pre-commit (run just hooks)", installed)
     else:
         print("info: no local Git hook detected")
 
@@ -60,8 +58,8 @@ def main() -> int:
     report("Tabula baseline", Path(".tabula/state.json").is_file(), optional=True)
     report("Ichnora CLI", shutil.which("ichnora") is not None, optional=True)
 
-    if shutil.which("project-check") and Path(".project-checks.json").is_file():
-        plan = subprocess.run(["project-check", "full", "--plan"], check=False)
+    if shutil.which("checkflow") and Path(".githooks/checks/config.json").is_file():
+        plan = subprocess.run(["checkflow", "full", "--plan"], check=False)
         ok &= plan.returncode == 0
     return 0 if ok else 1
 

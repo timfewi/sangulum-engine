@@ -576,14 +576,14 @@ class Clients(ClientCase):
     def test_archive_identity(self):
         first = self.call(*self.prepare)
         path = self.source / ".git/info/attributes"
-        path.write_text(".just-shell binary export-ignore\n")
+        path.write_text(".githooks/just-shell binary export-ignore\n")
         second = self.call(*self.prepare[:-1], "filtered")
         self.assertEqual(first["revision"], second["revision"])
         self.assertNotEqual(first["archive_sha256"], second["archive_sha256"])
         archive = subprocess.check_output(["git", "-C", self.source, "archive", "HEAD"])
         self.assertEqual(second["archive_sha256"], hashlib.sha256(archive).hexdigest())
-        self.assertTrue((Path(first["workspace_path"]) / ".just-shell").exists())
-        self.assertFalse((Path(second["workspace_path"]) / ".just-shell").exists())
+        self.assertTrue((Path(first["workspace_path"]) / ".githooks/just-shell").exists())
+        self.assertFalse((Path(second["workspace_path"]) / ".githooks/just-shell").exists())
         branch = self.call("fork", "filtered", "--name", "child")
         self.assertEqual(branch["archive_sha256"], second["archive_sha256"])
         self.assertEqual(branch["source_mode"], "git_archive")

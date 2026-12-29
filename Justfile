@@ -1,4 +1,4 @@
-set shell := ["bash", ".just-shell"]
+set shell := ["bash", ".githooks/just-shell"]
 set positional-arguments
 
 [private]
@@ -11,12 +11,12 @@ default:
 # Install Git hooks after reviewing existing configuration.
 [group('Setup')]
 hooks:
-    @python3 .husky-setup.py
+    @python3 .githooks/setup.py
 
 # Inspect setup and check prerequisites without running checks.
 [group('Setup')]
 doctor:
-    @python3 .project-doctor.py
+    @python3 .githooks/checks/doctor.py
 
 # Check the freshness of the project guide.
 [group('Setup')]
@@ -96,21 +96,21 @@ measure:
 # Run fast checks manually when pre-commit will not run. Supports --json.
 [group('Checks')]
 check *args:
-    @project-check fast "$@"
+    @checkflow fast "$@"
 
 # Run the full project checks.
 [group('Checks')]
 verify *args:
-    @project-check full "$@"
+    @checkflow full "$@"
 
 # ── Formatting ────────────────────────────────────────────────────────────────
 
 # Format supported repository files using pinned tools.
 [group('Formatting')]
 fmt:
-    @python3 .project-format.py write default
+    @python3 .githooks/checks/format.py write default
 
 # Check formatting without changing files.
 [group('Formatting')]
 fmt-check:
-    @python3 .project-format.py check default
+    @python3 .githooks/checks/format.py check default

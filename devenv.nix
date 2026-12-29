@@ -50,7 +50,7 @@ in
   '';
 
   packages = [
-    inputs.project-check.packages.${system}.project-check
+    inputs.checkflow.packages.${system}.checkflow
     blood
     pkgs.age
     pkgs.bashInteractive
@@ -61,7 +61,6 @@ in
     pkgs.findutils
     pkgs.git
     pkgs.gnutar
-    pkgs.husky
     pkgs.jq
     pkgs.just
     pkgs.nix

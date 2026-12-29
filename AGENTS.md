@@ -14,7 +14,7 @@ and license together when refreshing it.
 
 ## Repository
 
-Read the README, `.tabula/ENTRY.md` and `.project-checks.json` before editing.
+Read the README, `.tabula/ENTRY.md` and `.githooks/checks/config.json` before editing.
 Inspect staged and unstaged changes. Preserve other contributors' work and
 coordinate shared checks when several agents work in the same checkout.
 Keep credentials, personal data and generated runtime files out of Git.
@@ -41,7 +41,7 @@ Run targeted checks while editing. Use `just doctor` for setup diagnostics
 and `just fmt-check` for formatting alone. Choose one final fast check.
 
 - When committing with the active pre-commit hook, let the hook run
-  `project-check fast`. Skip the separate `just check` and never bypass the hook.
+  `checkflow fast`. Skip the separate `just check` and never bypass the hook.
 - Without a commit or an active hook, run `just check` once before handoff.
 
 `just verify` includes the fast checks. Use it when the full build workload
@@ -62,4 +62,4 @@ real commands and verify test discovery.
 
 For dependency upgrades, verify the supported stable or LTS release and keep
 exact pins and lockfiles together. Keep formatter ownership in
-`.project-format.py`, with project-specific tools for unsupported file types.
+`.githooks/checks/format.py`, with project-specific tools for unsupported file types.
