@@ -95,7 +95,7 @@ priv fn run_request(home: str, req: Request, mut report: Report, import_ns: u64 
         }
     }
     if !req.argv.is_empty() {
-        execute(home, mut report, req.argv)?
+        execute(home, mut report, req.argv, req.policy)?
     }
     if !req.reuse.is_empty() {
         if report.run is .Some(run) {

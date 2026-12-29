@@ -260,6 +260,9 @@ priv fn operate_locked(home: str, req: Request) -> Report
     }
     if req.slot.is_some() { plan_snapshot(home, req, report)? }
     if vm_backend(report.backend) {
+        if restricted(req.policy) {
+            fail problem("unsupported", "--clean-env and --timeout require the directory backend")
+        }
         vm_run(home, req, mut report)?
         save(home, report)?
         let _ = prune_generations(home, report, true)?

@@ -38,6 +38,10 @@ Use `sangulum replay RUN_ID --name fresh --json` to repeat an `exec` from
 its input. `sangulum diff dev saved --json` compares the two workspaces.
 Only `export` writes a patch, and applying it is up to the caller.
 
+A command inherits your environment, including any tokens in it. Add
+`--clean-env` to drop them and `--timeout SECONDS` to stop a command that hangs.
+See [restricting a command](docs/cli-v1.md#restricting-a-command).
+
 Each execution stores a copy of the workspace and private roots. Use
 `gc --collect` to reclaim unreferenced inputs after dropping trials. Named
 bases require explicit expiry. See [CLI v1](docs/cli-v1.md) for replay
