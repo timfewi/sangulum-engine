@@ -33,6 +33,15 @@ priv struct Change {
 }
 
 @derive(std.Json)
+priv struct ExecPolicy {
+    clean_env: bool = false,
+    pass_env: Vec<str> = [],
+    timeout_s: u64 = 0,
+}
+
+priv fn restricted(policy: ExecPolicy) -> bool { policy.clean_env || policy.timeout_s != 0 }
+
+@derive(std.Json)
 priv struct Run {
     run_id: str,
     argv: Vec<str>,
@@ -53,6 +62,8 @@ priv struct Run {
     launch_failed: bool = false,
     input_id: str = "",
     changes_error: str = "",
+    policy: ExecPolicy = ExecPolicy {},
+    timed_out: bool = false,
 }
 
 @derive(std.Json)
@@ -105,7 +116,29 @@ priv struct Request {
     profile: str = "",
     jobs: str = "",
     reuse: str = "",
+    policy: ExecPolicy = ExecPolicy {},
     argv: Vec<str>,
+}
+
+priv fn reserved_variable(name: str) -> bool {
+    let reserved: Vec<str> = ["BLOOD_DB", "BLOOD_CACHE_DIR", "BLOOD_PKG_CACHE", "XDG_CACHE_HOME", "TMPDIR", "SANGULUM_OUTPUT_DIR", "SANGULUM_HOME", "PWD", "TMP", "TEMP", "TAR_OPTIONS"]
+    reserved.contains(name) || name.starts_with("GIT_")
+}
+
+priv fn valid_variable(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+            continue
+        }
+        if i == 0 || c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
 }
 
 priv fn valid_name(name: str) -> bool {
@@ -189,6 +222,11 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
     }
     while i < options.len() {
         let flag = options[i]
+        if flag == "--clean-env" && !req.policy.clean_env && (op == "exec" || op == "prepare") {
+            req.policy.clean_env = true
+            i += 1
+            continue
+        }
         let value = options.get_cloned(i + 1) ?? ""
         if value.is_empty() || value.starts_with("--") {
             fail problem("usage", "unexpected or incomplete option '$flag'")
@@ -220,6 +258,15 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
             req.jobs = "$count"
         } else if op == "fork" && flag == "--copy" && req.copy.is_empty() && (value == "auto" || value == "full") {
             req.copy = value
+        } else if (op == "exec" || op == "prepare") && flag == "--pass-env" && valid_variable(value)
+            && !reserved_variable(value) && !req.policy.pass_env.contains(value) {
+            req.policy.pass_env.push(value)
+        } else if (op == "exec" || op == "prepare") && flag == "--timeout" && req.policy.timeout_s == 0 {
+            let seconds = std.num.parse_u64(value) ?? 0
+            if seconds == 0 || seconds > 604800 || value != "$seconds" {
+                fail problem("usage", "--timeout requires whole seconds from 1 to 604800")
+            }
+            req.policy.timeout_s = seconds
         } else if op == "export" && flag == "--output" && req.output.is_empty() {
             req.output = value
         } else {
@@ -236,6 +283,15 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
     }
     if op == "export" && req.output.is_empty() {
         fail problem("usage", "export requires --output FILE")
+    }
+    if !req.policy.pass_env.is_empty() && !req.policy.clean_env {
+        fail problem("usage", "--pass-env requires --clean-env")
+    }
+    if restricted(req.policy) && op == "prepare" && !separated {
+        fail problem("usage", "--clean-env and --timeout require a setup command")
+    }
+    if vm_backend(req.backend) && restricted(req.policy) {
+        fail problem("unsupported", "--clean-env and --timeout require the directory backend")
     }
     if vm_backend(req.backend) && (!req.recipe.is_empty() || !req.reuse.is_empty()) {
         fail problem("unsupported", "build policies require the directory backend")

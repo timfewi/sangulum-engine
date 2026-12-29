@@ -63,6 +63,35 @@ and opaque IDs for comparisons. Unknown options and invalid names fail.
 - `drop BRANCH` removes only an inactive branch. Bases cannot be dropped.
   Concurrent operations on a busy name may fail with `busy`; retry later.
 
+## Restricting a command
+
+`exec` and a `prepare` setup command inherit the caller's environment and run
+without a time limit. Both can be restricted, on the directory backend only:
+
+```sh
+sangulum exec trial-a --json --clean-env --pass-env BLOOD_CC --timeout 600 -- blood build
+```
+
+- `--clean-env` starts the command with the caller's `PATH`, a private `HOME`
+  below the branch data, the runner's private roots and `PWD`. Nothing else of
+  the caller's environment reaches it. The private `HOME` is copied with the
+  workspace. The source checkout, the real home and the network stay reachable:
+  this removes variables, it does not isolate.
+- `--pass-env NAME` adds one variable of the caller and requires `--clean-env`.
+  Repeat it for more. An unset name fails with `missing_env` before anything
+  runs. `PATH` and `HOME` may be passed to replace the defaults. Variables that
+  the runner sets or removes, including `GIT_*` and `SANGULUM_HOME`, are
+  refused.
+- `--timeout SECONDS` accepts whole seconds from 1 to 604800. At the limit the
+  engine kills the command's process group. The run is `failed` with
+  `exit_code: 124` and `timed_out: true`. A process that left the group can
+  outlive it and yields `runner_lost`. With `prepare`, a timed-out setup
+  publishes nothing.
+
+Each run records `policy` (`clean_env`, `pass_env`, `timeout_s`) and
+`timed_out`. Variable names are recorded, values are not. `replay` applies the
+recorded policy and reads the passed variables from its own caller.
+
 ## Project admission
 
 One private `SANGULUM_HOME/v1` is one project. Limits are **off by default**.
@@ -194,7 +223,7 @@ With `--json`, read **one JSON object on stdout**, even for command failures.
 Read it before checking the process exit code. Ignore additional keys; reject
 unknown schema versions. Engine errors return nonzero with `schema_version: 1`,
 `operation`, `ok: false` and `error: {code, message}`. A completed command
-returns its exit code (signal: 128 + signal). A nonzero result sets `ok: false`
+returns its exit code (signal: 128 + signal, `--timeout`: 124). A nonzero result sets `ok: false`
 and includes `run` (or `work.exit_code` for a joined failure).
 Successful operations return 0 and `ok: true`.
 `drop` returns `schema_version`, `operation`, `ok`, `name`, `id` and
@@ -241,7 +270,7 @@ skips the pending object until its writers stop.
 
 The runner sets `BLOOD_DB`, `BLOOD_CACHE_DIR`, `BLOOD_PKG_CACHE`,
 `XDG_CACHE_HOME`, `TMPDIR` and `SANGULUM_OUTPUT_DIR` under the object's data
-directory. These roots are copied with the workspace, unlike the run logs.
+directory. [Restrictions](#restricting-a-command) narrow the rest. These roots are copied with the workspace, unlike the run logs.
 `PWD` is the workspace. Inherited `GIT_*`, `TAR_OPTIONS`, `TEMP` and `TMP`
 are removed. Use `env KEY=value ...` after `--` for explicit overrides.
 

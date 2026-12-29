@@ -26,6 +26,28 @@ priv fn environment(env: Map<str, str>, cwd: str) -> Vec<str> needs { std.sys.En
     vars
 }
 
+priv fn closed_environment(env: Map<str, str>, cwd: str, home: str, pass_env: Vec<str>) -> Vec<str>
+    needs { std.sys.Env } fails { Problem } {
+    let vars: Vec<str> = []
+    if !pass_env.contains("PATH") && std.sys.Env.var("PATH") is .Some(path) {
+        vars.push("PATH=$path")
+    }
+    if !pass_env.contains("HOME") {
+        vars.push("HOME=$home")
+    }
+    for name in pass_env {
+        let .Some(value) = std.sys.Env.var(name) else {
+            fail problem("missing_env", "--pass-env $name is not set")
+        }
+        vars.push("$name=$value")
+    }
+    env.for_each { key, value =>
+        vars.push("$key=$value")
+    }
+    vars.push("PWD=$cwd")
+    vars
+}
+
 priv fn status(exit: std.sys.Exit) -> u8 {
     match exit {
         .Code(code) => code,
@@ -38,10 +60,17 @@ priv fn status(exit: std.sys.Exit) -> u8 {
 priv struct CommandExit {
     code: u8,
     launch_error: str = "",
+    timed_out: bool = false,
 }
 
+priv fn expired(limit_ns: u64, started: u64) -> bool needs { std.sys.Clock } {
+    limit_ns != 0 && std.sys.Clock.now() - started >= limit_ns
+}
+
+priv fn timeout_exit() -> CommandExit { CommandExit { code: 124, timed_out: true } }
+
 priv fn supervise(home: str, args: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
     let catalog = inherited_lock(home, .Shared, "catalog")?
     defer std.sys.Fs.close_quiet(move catalog)
     let lease = inherited_lock("$home/runners", .ExclusiveNonBlocking, args[1])?
@@ -50,38 +79,91 @@ priv fn supervise(home: str, args: Vec<str>) -> u8
         return 130
     }
     let receipt = "${object_path(home, args[1], args[2])}/logs/${args[3]}.exit"
-    let cmd = std.sys.command(args[4])
-    cmd.args = args.slice(5, args.len())
+    let limit_ns = (std.num.parse_u64(args[4]) ?? 0) * 1000000000
+    let cmd = std.sys.command(args[6])
+    cmd.args = args.slice(7, args.len())
+    if args[5] == "clean" {
+        let vars: Vec<str> = []
+        for (key, value) in std.sys.Env.vars() {
+            if key != "SANGULUM_HOME" {
+                vars.push("$key=$value")
+            }
+        }
+        cmd.env = .Some(vars)
+    }
+    let started = std.sys.Clock.now()
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true,
     }) catch {
         error => {
             let reason = std.text.show(error.kind)
             std.sys.Stdio.eprintln("sangulum: ${error.path}: $reason")
-            std.sys.Fs.write_atomic(receipt, std.json.encode(CommandExit { code: 127, launch_error: reason }))?
+            let failed = if expired(limit_ns, started) { timeout_exit() } else { CommandExit { code: 127, launch_error: reason } }
+            std.sys.Fs.write_atomic(receipt, std.json.encode(failed))?
             return 0
         },
     }
-    defer std.sys.IoChild.abort(move child)
-    loop {
-        if child.wait_within(20_000_000)? is .Some(exit) {
-            if exit is .Unknown { return 1 }
-            std.sys.Fs.write_atomic(receipt, std.json.encode(CommandExit { code: status(exit) }))?
-            return 0
-        }
-        if std.os.term_poll(0, 0, 0) != 0 {
-            return 130
-        }
+    match watch(move child, limit_ns, started)? {
+        .Finished(result) => {
+            std.sys.Fs.write_atomic(receipt, std.json.encode(result))?
+            0
+        },
+        .Unknown => 1,
+        .Abandoned => 130,
     }
 }
 
-priv fn execute(home: str, mut report: Report, argv: Vec<str>)
+priv enum Watched {
+    Finished(CommandExit),
+    Unknown,
+    Abandoned,
+}
+
+priv fn watch(move child: std.sys.IoChild, limit_ns: u64, started: u64) -> Watched
+    needs { std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    defer std.sys.IoChild.abort(move child)
+    loop {
+        let elapsed = std.sys.Clock.now() - started
+        if limit_ns != 0 && elapsed >= limit_ns { break }
+        let step = if limit_ns == 0 { 20_000_000 } else { std.num.min(20_000_000, limit_ns - elapsed) }
+        if child.wait_within(step)? is .Some(exit) {
+            if expired(limit_ns, started) { break }
+            if exit is .Unknown { return .Unknown }
+            return .Finished(CommandExit { code: status(exit) })
+        }
+        if std.os.term_poll(0, 0, 0) != 0 {
+            return .Abandoned
+        }
+    }
+    .Finished(timeout_exit())
+}
+
+priv fn released(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let lease = std.sys.Fs.lock_path_within(path, std.time.millis(2000)) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return false,
+        error => fail error,
+    }
+    std.sys.Fs.Lock.release(move lease)
+    true
+}
+
+priv fn execute(home: str, mut report: Report, argv: Vec<str>, policy: ExecPolicy)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, Problem } {
     let id = fresh_id()?
     let root = object_path(home, report.name, report.id)
     let logs = "$root/logs"
     let input = "$home/inputs/$id"
+    let cwd = report.workspace_path.clone()
+    let vars = if policy.clean_env {
+        let user_home = "$root/data/home"
+        let vars = closed_environment(report.env, cwd, user_home, policy.pass_env)?
+        vars.push("SANGULUM_HOME=${std.sys.Env.var("SANGULUM_HOME") ?? ""}")
+        ensure_dir(user_home)?
+        vars
+    } else {
+        environment(report.env, cwd)
+    }
     if report.kind == "branch" {
         validate_tree("$root/data")?
         std.sys.Fs.create_dir_mode(input, 448)?
@@ -90,6 +172,7 @@ priv fn execute(home: str, mut report: Report, argv: Vec<str>)
     let run = Run {
         run_id: id.clone(), argv: argv.clone(), started_at_ns: std.time.wall_ns(),
         stdout_path: "$logs/$id.out", stderr_path: "$logs/$id.err",
+        policy: policy.clone(),
     }
     if report.kind == "branch" {
         run.input_id = id.clone()
@@ -101,12 +184,12 @@ priv fn execute(home: str, mut report: Report, argv: Vec<str>)
         save(home, report)?
     }
     let cmd = std.sys.command("/proc/self/exe")
-    cmd.args = ["__supervise", report.name.clone(), report.id.clone(), id.clone()]
+    cmd.args = ["__supervise", report.name.clone(), report.id.clone(), id.clone(), "${policy.timeout_s}", if policy.clean_env { "clean" } else { "inherit" }]
     for arg in argv {
         cmd.args.push(arg.clone())
     }
-    cmd.cwd = report.workspace_path.clone()
-    cmd.env = .Some(environment(report.env, cmd.cwd))
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(vars)
     let start = std.sys.Clock.now()
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .File { path: run.stdout_path.clone() },
@@ -116,19 +199,27 @@ priv fn execute(home: str, mut report: Report, argv: Vec<str>)
     run.duration_ns = std.sys.Clock.now() - start
     run.finished_at_ns = std.time.wall_ns()
     let receipt = "$logs/$id.exit"
-    if !(exit is .Code(0)) || !idle("$home/runners/${report.name}")? || !std.sys.Fs.exists(receipt)? {
+    if !(exit is .Code(0)) || !std.sys.Fs.exists(receipt)? {
         fail problem("runner_lost", "foreground completion unavailable; inspect the branch after writers stop")
     }
     let text = read_text(receipt)?
     let result = std.json.decode<CommandExit>(text) catch {
         std.json.Bad { .. } => fail problem("runner_lost", "invalid foreground completion"),
     }
+    let lease = "$home/runners/${report.name}"
+    if !idle(lease)? && !(result.timed_out && released(lease)?) {
+        fail problem("runner_lost", "foreground completion unavailable; inspect the branch after writers stop")
+    }
     std.sys.Fs.remove(receipt)?
     let code = result.code
     run.exit_code = .Some(code)
     report.ok = code == 0
     run.result = if report.ok { "success" } else { "failed" }
+    run.timed_out = result.timed_out
     run.summary = "${run.result} (exit $code)"
+    if result.timed_out {
+        run.summary = "timed out after ${policy.timeout_s}s (exit $code)"
+    }
     if !result.launch_error.is_empty() {
         run.launch_failed = true
         run.summary = "cannot launch ${argv[0]}: ${result.launch_error} (exit $code)"

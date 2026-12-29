@@ -30,6 +30,9 @@ priv fn completion_key(record: Capture) -> Option<str> {
         record.archive_sha256.clone(), record.data.clone(), record.run.run_id.clone(),
         std.json.encode(record.run.argv), record.run.result.clone(), "$code",
     ]
+    if restricted(record.run.policy) {
+        fields.push(std.json.encode(record.run.policy))
+    }
     .Some(fingerprint(std.json.encode(fields)))
 }
 
@@ -86,7 +89,7 @@ priv fn outcome(expected: Run, actual: Run) -> str {
     if !has_evidence(expected) || !has_evidence(actual) {
         return "insufficient_evidence"
     }
-    if expected.launch_failed || expected.exit_code != actual.exit_code
+    if expected.launch_failed || expected.exit_code != actual.exit_code || expected.timed_out != actual.timed_out
         || expected.stdout_sha256 != actual.stdout_sha256 || expected.stderr_sha256 != actual.stderr_sha256
         || expected.workspace_sha256 != actual.workspace_sha256 || expected.output_sha256 != actual.output_sha256
         || expected.changes != actual.changes {
@@ -140,7 +143,7 @@ priv fn replay(home: str, req: Request, data: str, mut report: Report)
     for arg in record.run.argv {
         argv.push(relocate(arg, record.data, data))
     }
-    execute(home, mut report, argv)?
+    execute(home, mut report, argv, record.run.policy)?
     if report.run is .Some(actual) {
         report.replay_status = outcome(record.run, actual)
     }

@@ -985,6 +985,133 @@ os.execv({shutil.which(tool)!r}, sys.argv)
         self.assertTrue((self.source / "AGENTS.md").exists())
 
 
+class Restrictions(ClientCase):
+    REPORT = "import os; print(os.environ.get('CALLER_SECRET', 'hidden'), os.environ.get('CALLER_ALLOWED', 'missing'))"
+
+    def setUp(self):
+        super().setUp()
+        self.env.update(CALLER_SECRET="secret", CALLER_ALLOWED="allowed")
+        self.call(*self.prepare)
+        self.workspace = Path(self.call("fork", "base", "--name", "work")["workspace_path"])
+
+    def output(self, result):
+        return Path(result["run"]["stdout_path"]).read_text()
+
+    def test_clean_environment(self):
+        dump = [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"]
+        inherited = json.loads(self.output(self.call("exec", "work", "--", *dump)))
+        self.assertEqual(inherited["CALLER_SECRET"], "secret")
+        result = self.call("exec", "work", "--clean-env", "--pass-env", "CALLER_ALLOWED", "--", *dump)
+        seen = json.loads(self.output(result))
+        seen.pop("LC_CTYPE", None)
+        self.assertEqual(set(seen), {*result["env"], "CALLER_ALLOWED", "HOME", "PATH", "PWD"})
+        self.assertEqual(seen["CALLER_ALLOWED"], "allowed")
+        self.assertEqual(seen["PATH"], self.env["PATH"])
+        self.assertEqual(Path(seen["HOME"]), self.workspace.parent / "home")
+        self.assertTrue(Path(seen["HOME"]).is_dir())
+        self.assertEqual(result["run"]["policy"],
+                         {"clean_env": True, "pass_env": ["CALLER_ALLOWED"], "timeout_s": 0})
+
+    def test_replay_keeps_the_environment_policy(self):
+        run = self.call("exec", "work", "--clean-env", "--pass-env", "CALLER_ALLOWED", "--",
+                        sys.executable, "-c", self.REPORT)
+        replay = self.call("replay", run["run"]["run_id"], "--name", "again")
+        self.assertEqual(replay["replay_status"], "reproduced_success")
+        self.assertEqual(self.output(replay), "hidden allowed\n")
+        del self.env["CALLER_ALLOWED"]
+        for args in [("replay", run["run"]["run_id"], "--name", "third"),
+                     ("exec", "work", "--clean-env", "--pass-env", "CALLER_ALLOWED", "--", "true")]:
+            self.assertEqual(self.call(*args, code=1)["error"]["code"], "missing_env")
+        self.assertEqual(len(self.call("inspect", "work")["runs"]), 1)
+
+    def assert_terminated(self, pid):
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except (FileNotFoundError, ProcessLookupError):
+                return
+            if state == "Z":
+                return
+            self.assertLess(time.monotonic(), deadline, f"process {pid} survived the timeout")
+            time.sleep(0.01)
+
+    def test_timeout_kills_the_process_group(self):
+        script = ("import os, pathlib, subprocess, time; child = subprocess.Popen(['sleep', '20']); "
+                  "pathlib.Path(os.environ['XDG_CACHE_HOME'], 'pid').write_text(str(child.pid)); "
+                  "print('started', flush=True); time.sleep(20)")
+        started = time.monotonic()
+        result = self.call("exec", "work", "--timeout", "1", "--", sys.executable, "-c", script, code=124)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual((result["run"]["timed_out"], result["run"]["exit_code"], result["run"]["result"]),
+                         (True, 124, "failed"))
+        self.assertEqual(self.output(result), "started\n")
+        self.assert_terminated(int(Path(result["env"]["XDG_CACHE_HOME"], "pid").read_text()))
+        quick = self.call("exec", "work", "--timeout", "20", "--", "true")
+        self.assertFalse(quick["run"]["timed_out"])
+        replay = self.call("replay", result["run"]["run_id"], "--name", "again", code=124)
+        self.assertEqual(replay["replay_status"], "reproduced_failure")
+
+    def test_late_exit_is_a_timeout_when_the_supervisor_is_delayed(self):
+        ready = self.workspace / "ready"
+        script = "import pathlib, time; pathlib.Path('ready').touch(); time.sleep(1.2)"
+        client = self.start("--json", "exec", "work", "--timeout", "1", "--", sys.executable, "-c", script)
+        self.wait_for(ready, client)
+        _, supervisor = self.child(client.pid, CLI, b"__supervise")
+        signal.pidfd_send_signal(supervisor, signal.SIGSTOP)
+        try:
+            time.sleep(1.5)
+        finally:
+            signal.pidfd_send_signal(supervisor, signal.SIGCONT)
+        result = self.result(client, 124)
+        self.assertTrue(result["run"]["timed_out"])
+
+    def test_a_command_exiting_124_is_not_a_timeout(self):
+        gate = self.root / "slow"
+        script = "import pathlib, sys, time; time.sleep(5 if pathlib.Path(sys.argv[1]).exists() else 0); sys.exit(124)"
+        run = self.call("exec", "work", "--timeout", "1", "--", sys.executable, "-c", script, gate, code=124)
+        self.assertFalse(run["run"]["timed_out"])
+        gate.touch()
+        replay = self.call("replay", run["run"]["run_id"], "--name", "again", code=124)
+        self.assertEqual(replay["replay_status"], "changed_outcome")
+
+    def test_timed_out_setup_publishes_nothing(self):
+        prepare = ["prepare", "--source", self.source, "--rev", "HEAD", "--name", "slow"]
+        result = self.call(*prepare, "--timeout", "1", "--", "sleep", "20", code=124)
+        self.assertEqual((result["state"], result["run"]["timed_out"], result["run"]["exit_code"]),
+                         ("failed", True, 124))
+        self.assertEqual(self.call("inspect", "slow", code=1)["error"]["code"], "not_found")
+        self.assertEqual(self.call(*prepare)["state"], "ready")
+
+    def test_setup_accepts_restrictions(self):
+        self.call("prepare", "--source", self.source, "--rev", "HEAD", "--name", "setup",
+                  "--clean-env", "--timeout", "20", "--", "sh", "-c", 'test -z "${CALLER_SECRET-}"')
+
+    def test_restriction_usage(self):
+        for flags in [("--pass-env", "PATH"), ("--clean-env", "--clean-env"), ("--timeout", "0"),
+                      ("--timeout", "01"), ("--timeout", "604801"), ("--clean-env", "--pass-env", "BLOOD_DB"),
+                      ("--clean-env", "--pass-env", "GIT_DIR"), ("--clean-env", "--pass-env", "A=B")]:
+            with self.subTest(flags=flags):
+                result = self.call("exec", "work", *flags, "--", "true", code=2)
+                self.assertEqual(result["error"]["code"], "usage")
+        self.call("prepare", "--source", self.source, "--rev", "HEAD", "--name", "none", "--clean-env", code=2)
+        result = self.call("prepare", "--source", self.source, "--rev", "HEAD", "--name", "guest",
+                           "--backend", "firecracker", "--timeout", "1", "--", "true", code=1)
+        self.assertEqual(result["error"]["code"], "unsupported")
+
+    def test_state_without_policy_stays_replayable(self):
+        run = self.call("exec", "work", "--", "true")["run"]
+        for path in [self.home / "v1/names/work", self.home / "v1/inputs" / run["run_id"] / "record"]:
+            data = json.loads(path.read_text())
+            for item in [*data.get("runs", []), data.get("run")]:
+                if item:
+                    del item["policy"], item["timed_out"]
+            path.write_text(json.dumps(data))
+        self.assertEqual(self.call("inspect", "work")["run"]["run_id"], run["run_id"])
+        self.assertEqual(self.call("replay", run["run_id"], "--name", "again")["replay_status"],
+                         "reproduced_success")
+
+
 class Admission(ClientCase):
     def setUp(self):
         super().setUp()
