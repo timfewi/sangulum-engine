@@ -21,5 +21,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+      - name: Remove the runner's LLD so that only the pinned linker is used
+        run: sudo rm -f /usr/bin/ld.lld* /usr/lib/llvm-*/bin/ld.lld*
       - name: Run all checks
         run: nix develop --no-update-lock-file -c just verify

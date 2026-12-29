@@ -132,6 +132,14 @@ sangulum fork hello --name example --json
 sangulum exec example --json -- sh -ec '"$SANGULUM_OUTPUT_DIR/program"'
 ```
 
+Blood 0.0.25 also searches `/usr/bin` for `ld.lld-23` down to `ld.lld-16` and
+then `ld.lld`, and looks in LLVM install directories such as
+`/usr/lib/llvm-18/bin`. It passes what it finds, such as `-fuse-ld=lld-18`, to
+Clang.
+The recipe runs with an isolated `PATH`, so the pinned Clang cannot find that
+linker and the build fails with `invalid linker name`. Remove the distribution's
+LLD to use this recipe there. NixOS has none in `/usr/bin`.
+
 Only the named build can share work. Use distinct names and `--reuse coalesce`
 to share just a concurrent build, or `--reuse artifact` for local reuse
 across invocations. Check `work.status` and `work.reason`. Run tests separately.
