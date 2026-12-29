@@ -147,6 +147,8 @@ priv fn released(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { 
     true
 }
 
+priv const RACY_NS: i64 = 1_000_000_000
+
 priv fn execute(home: str, mut report: Report, argv: Vec<str>, policy: ExecPolicy)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, Problem } {
@@ -164,10 +166,13 @@ priv fn execute(home: str, mut report: Report, argv: Vec<str>, policy: ExecPolic
     } else {
         environment(report.env, cwd)
     }
+    let settled: Map<str, std.sys.Stat> = Map.new()
     if report.kind == "branch" {
-        validate_tree("$root/data")?
+        let seen: Map<str, std.sys.Stat> = Map.new()
+        survey_tree("$root/data", std.time.wall_ns() - RACY_NS, mut seen)?
         std.sys.Fs.create_dir_mode(input, 448)?
         let _ = copy_tree("$root/data", "$input/data", false)?
+        keep_settled("$root/data", seen, mut settled)?
     }
     let run = Run {
         run_id: id.clone(), argv: argv.clone(), started_at_ns: std.time.wall_ns(),
@@ -228,7 +233,7 @@ priv fn execute(home: str, mut report: Report, argv: Vec<str>, policy: ExecPolic
     run.stderr_sha256 = digest(run.stderr_path)?
     if report.kind == "branch" {
         record_evidence("$root/data", mut run)
-        run.changes = changes(home, "$input/data/workspace", report.workspace_path) catch {
+        run.changes = changes("$input/data/workspace", report.workspace_path, settled) catch {
             Problem { message, .. } => {
                 run.changes_error = message
                 []

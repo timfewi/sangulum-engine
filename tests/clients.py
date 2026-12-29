@@ -930,14 +930,13 @@ os.execv({shutil.which(tool)!r}, sys.argv)
         for tool, flag, command in (
             ("git", "--binary", export),
             ("cp", "--no-preserve=links", export),
-            ("git", "--name-status", diff),
         ):
             with self.subTest(helper=tool, flag=flag):
                 self.interrupt_comparison(tool, flag, *command)
                 self.assertFalse(patch.exists())
                 self.assertEqual(self.call("list")["objects"], inventory)
                 ids = self.call("gc", "--dry-run")["candidates"]
-                self.assertEqual(len(ids), 1 if command == export else 0)
+                self.assertEqual(len(ids), 1)
                 collected = self.call("gc", "--collect")
                 self.assertEqual(collected["candidates"], ids)
                 self.assertEqual(collected["collected"], ids)
@@ -948,6 +947,115 @@ os.execv({shutil.which(tool)!r}, sys.argv)
         self.assertEqual(self.call("gc", "--dry-run")["candidates"], [])
         self.call("drop", "left")
         self.call("drop", "right")
+
+    def test_changes_match_git_for_every_kind_of_edit(self):
+        self.call(*self.prepare)
+        self.call("fork", "base", "--name", "old")
+        self.call("fork", "base", "--name", "new")
+        old, new = (Path(self.call("inspect", name)["workspace_path"]) for name in ("old", "new"))
+
+        def put(root, name, text, mode=None):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            if mode is not None:
+                path.chmod(mode)
+
+        for root, side in ((old, 0), (new, 1)):
+            put(root, "content", ("one", "two")[side])
+            put(root, "length", ("one", "longer")[side])
+            put(root, "large", "x" * 200000 + str(side))
+            put(root, "executable", "x", (0o644, 0o755)[side])
+            put(root, "readable", "x", (0o644, 0o600)[side])
+            put(root, "group", "x", (0o644, 0o654)[side])
+            (root / "target").symlink_to(("content", "length")[side])
+            for name in ("a.txt", "a/z", "a-b", "B", ".git-like/config", "space name/uni \u00e4"):
+                put(root, "order/" + name, str(side))
+        put(old, "removed", "x")
+        put(new, "added/deep/file", "x")
+        put(old, "to-link", "x")
+        (new / "to-link").symlink_to("content")
+        (old / "to-file").symlink_to("content")
+        put(new, "to-file", "x")
+        put(old, "becomes-directory", "x")
+        put(new, "becomes-directory/inner", "x")
+        put(old, "becomes-file/inner", "x")
+        put(new, "becomes-file", "x")
+        (old / "empty-only").mkdir()
+        (new / "other-empty").mkdir()
+
+        def git_changes():
+            process = subprocess.run(
+                ["git", "diff", "--no-index", "--no-renames", "--name-status", "-z", "--", str(old), str(new)],
+                env=self.env, capture_output=True, text=True,
+            )
+            fields = process.stdout.split("\0")[:-1]
+            return [{"status": status, "path": path.removeprefix(f"{old}/").removeprefix(f"{new}/")}
+                    for status, path in zip(fields[::2], fields[1::2])]
+
+        expected = git_changes()
+        self.assertGreater(len(expected), 15)
+        self.assertEqual(self.call("diff", "old", "new")["changes"], expected)
+
+    def test_settled_files_are_still_reported_when_their_content_changes(self):
+        self.call(*self.prepare)
+        work = Path(self.call("fork", "base", "--name", "work")["workspace_path"])
+        (work / "same-size").write_text("before")
+        (work / "untouched").write_text("steady")
+        time.sleep(1.1)
+        script = ('import os; old = os.stat("same-size"); open("same-size", "r+").write("after!"); '
+                  'os.utime("same-size", ns=(old.st_atime_ns, old.st_mtime_ns)); os.chmod("README.md", 0o755)')
+        run = self.call("exec", "work", "--", sys.executable, "-c", script)["run"]
+        self.assertEqual(run["changes"], [{"status": "M", "path": "README.md"}, {"status": "M", "path": "same-size"}])
+
+    def test_directories_exchanged_around_the_input_copy_are_compared(self):
+        self.call(*self.prepare)
+        work = Path(self.call("fork", "base", "--name", "work")["workspace_path"])
+        for name, text in (("x", "aaaa"), ("y", "bbbb")):
+            (work / name).mkdir()
+            (work / name / "file").write_text(text)
+        time.sleep(1.1)
+        exchange = f'mv "{work}/x" "{work}/held" && mv "{work}/y" "{work}/x" && mv "{work}/held" "{work}/y"'
+        directory = self.root / "shim"
+        directory.mkdir()
+        shim = directory / "cp"
+        shim.write_text(
+            "#!/bin/sh\n"
+            f'PATH="{self.env["PATH"]}"\n'
+            f'case " $* " in *"/inputs/"*) [ -e "{directory}/done" ] || {{ touch "{directory}/done"; {exchange}; }};; esac\n'
+            'exec cp "$@"\n')
+        shim.chmod(0o755)
+        self.env["PATH"] = f"{directory}:{self.env['PATH']}"
+        run = self.call("exec", "work", "--", "sh", "-c", exchange)["run"]
+        self.assertEqual(run["changes"], [{"status": "M", "path": "x/file"}, {"status": "M", "path": "y/file"}])
+
+    def test_diff_runs_no_comparison_helper(self):
+        self.call(*self.prepare)
+        self.call("fork", "base", "--name", "work")
+        directory = self.root / "shim"
+        directory.mkdir()
+        shim = directory / "git"
+        shim.write_text(
+            "#!/bin/sh\n"
+            f'PATH="{self.env["PATH"]}"\n'
+            'case " $* " in *" --no-index "*) exit 9;; esac\n'
+            'exec git "$@"\n')
+        shim.chmod(0o755)
+        self.env["PATH"] = f"{directory}:{self.env['PATH']}"
+        run = self.call("exec", "work", "--", "sh", "-c", "echo new > added")["run"]
+        self.assertEqual(run["changes"], [{"status": "A", "path": "added"}])
+        self.assertEqual(self.call("diff", "work")["changes"], run["changes"])
+
+    def test_special_files_cannot_be_compared(self):
+        self.call(*self.prepare)
+        self.call("fork", "base", "--name", "old")
+        for name, replaced in (("added", False), ("README.md", True)):
+            with self.subTest(replaced=replaced):
+                work = Path(self.call("fork", "base", "--name", f"with-{name}")["workspace_path"])
+                if replaced:
+                    (work / name).unlink()
+                os.mkfifo(work / name)
+                self.assertEqual(self.call("diff", "old", f"with-{name}", code=1)["error"]["code"], "diff")
 
     def test_diff_and_explicit_patch(self):
         base = self.call(*self.prepare)

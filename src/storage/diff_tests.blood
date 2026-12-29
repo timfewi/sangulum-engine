@@ -1,0 +1,54 @@
+namespace sangulum
+
+priv layer ShortReads: std.sys.Fs needs { std.sys.Fs } {
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.read_some_max(fd, mut into, std.num.min(max_bytes, 7))?
+    }
+    ..
+}
+
+test "identical files stay equal when reads come back short" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let directory = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move directory)?
+        let root = std.sys.Fs.resolve(directory.path())?
+        std.sys.Fs.make_dir_all("$root/a")?
+        std.sys.Fs.write_atomic("$root/a/file", "some content that needs several short reads")?
+        std.sys.Fs.write_atomic("$root/a/copy", "some content that needs several short reads")?
+        let a = std.bytes.Bytes.with_capacity(65536)
+        let b = std.bytes.Bytes.with_capacity(65536)
+        provide { ShortReads } {
+            assert same_bytes("$root/a/file", "$root/a/copy", mut a, mut b)?
+        }
+    }
+}
+
+test "only settled files that are still the same are skipped" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.os.Libc } {
+        let directory = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move directory)?
+        let root = std.sys.Fs.resolve(directory.path())?
+        std.sys.Fs.make_dir_all("$root/input/folder")?
+        std.sys.Fs.make_dir_all("$root/work/folder")?
+        std.sys.Fs.write_atomic("$root/input/folder/file", "before")?
+        std.sys.Fs.write_atomic("$root/work/folder/file", "after!")?
+
+        let recent: Map<str, std.sys.Stat> = Map.new()
+        survey_tree("$root/work", 1, mut recent)?
+        assert recent.is_empty()
+        assert changes("$root/input", "$root/work", recent)?.len() == 1
+
+        let seen: Map<str, std.sys.Stat> = Map.new()
+        survey_tree("$root/work", std.time.wall_ns() + 1_000_000_000, mut seen)?
+        let settled: Map<str, std.sys.Stat> = Map.new()
+        keep_settled("$root/work", seen, mut settled)?
+        assert changes("$root/input", "$root/work", settled)?.is_empty()
+
+        let folder = std.sys.Fs.open("$root/work/folder", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move folder)
+        std.sys.set_file_mode(folder, 457)?
+        let changed: Map<str, std.sys.Stat> = Map.new()
+        keep_settled("$root/work", seen, mut changed)?
+        assert changed.is_empty()
+    }
+}
