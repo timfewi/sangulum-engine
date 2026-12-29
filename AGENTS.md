@@ -1,65 +1,56 @@
 # Sangulum Engine
 
-Keep the engine local and independent of model providers. Put tuning policy
-and hosted integrations in clients. Treat workspace copies and VM isolation
-as distinct capabilities.
+Native Linux CLI, written in Blood, that forks, runs and replays local
+workspaces. Read the [README](README.md) for setup, [CLI v1](docs/cli-v1.md)
+for the public contract and the [Justfile](Justfile) for all commands.
+
+## Principles
+
+- Keep the engine local and independent of model providers. Tuning policy
+  and hosted integrations belong in clients.
+- Directory copies do not isolate anything. Only the VM backends run commands
+  in a guest. Keep the two distinct in code, output and docs.
+- JSON v1 is public. Change `src/contract.blood`, `docs/cli-v1.md` and the
+  tests together.
+- Child processes inherit locks. Close descriptors and never unlock
+  explicitly, so the last holder releases the lock.
+- Publish by atomic rename. Only the name manifest commits a result.
+
+## Code map
+
+- `src/main.blood`: options, dispatch and output
+- `src/execution/`: runner, replay, evidence and admission limits
+- `src/storage/`: named objects, locks, Git snapshots, diffs and GC
+- `src/builds/`: shared build recipes, jobs and artifact cache
+- `src/vm/`: guest protocol, Firecracker and direct KVM (`kvm/`, `native/kvm.c`)
+- `guest/`: guest image setup, see [Firecracker](docs/firecracker.md)
+- `src/**/*_tests.blood`: unit tests; `tests/*.py`: tests of the built CLI
 
 ## Blood
 
-Load the `blood` skill before working on Blood code, manifests, or diagnostics.
-If skill discovery is unavailable, read [.agents/skills/blood/SKILL.md](.agents/skills/blood/SKILL.md).
-Its `examples/` and `references/` are upstream resources, not project sources
-or tests. Keep the vendored directory intact and update its source revision
-and license together when refreshing it.
+Load the `blood` skill before touching Blood code, manifests or diagnostics,
+or read [SKILL.md](.agents/skills/blood/SKILL.md). The skill directory is
+vendored: do not edit it, and refresh its revision and license together.
+Blood has no formatter yet. Indent with four spaces.
 
-## Repository
+## Workflow
 
-Read the README, `.tabula/ENTRY.md` and `.githooks/checks/config.json` before editing.
-Inspect staged and unstaged changes. Preserve other contributors' work and
-coordinate shared checks when several agents work in the same checkout.
-Keep credentials, personal data and generated runtime files out of Git.
+Run everything inside `nix develop`, and `just hooks` once per clone.
 
-## Project knowledge
+| Command                                          | Use                                                 |
+| ------------------------------------------------ | --------------------------------------------------- |
+| `just test`                                      | unit tests while editing                            |
+| `just fmt`                                       | format supported files                              |
+| `just check`                                     | fast final check, also run by the pre-commit hook   |
+| `just build && just test-clients`                | after changes to CLI behavior or `tests/clients.py` |
+| `just verify`                                    | everything above plus `nix flake check`             |
+| `just test-firecracker`, `just test-kvm-backend` | VM changes; need KVM and `SANGULUM_VM_DIR`          |
 
-Use the Markdown guide directly when Tabula is unavailable. With Tabula,
-run `just tabula-check` and use `just tabula-context PATH` for relevant
-sections. Run `tabula doctor .` to diagnose missing files and broken links.
-
-Keep setup in the README and document architecture decisions, behavior and
-ownership in the guide with links to their sources. Review affected sections
-after edits. A new clone has no local baseline. Review all cards before the
-first `tabula update .`. After review, update the baseline and confirm with
-`just tabula-check`. Never refresh hashes just to clear a warning.
-
-If Ichnora is configured, verify the project and worktree with `ichnora status`
-or `memory_status` before recalling or recording decisions. Check recalled
-claims against source. Skip memory when unavailable or scoped elsewhere.
-
-## Verification
-
-Run targeted checks while editing. Use `just doctor` for setup diagnostics
-and `just fmt-check` for formatting alone. Choose one final fast check.
-
-- When committing with the active pre-commit hook, let the hook run
-  `checkflow fast`. Skip the separate `just check` and never bypass the hook.
-- Without a commit or an active hook, run `just check` once before handoff.
-
-`just verify` includes the fast checks. Use it when the full build workload
-is authorized. Investigate failures before retrying. Avoid repeating a
-successful manual check unless relevant inputs change. Report passed, failed,
-blocked and skipped checks with reasons.
-
-## Development
-
-Declare development tools in `devenv.nix` and enter the Linux toolchain
-with `devenv shell`. In Git, stage only reviewed source files.
-Run `nix flake lock` and review the lock before running the Git-backed Nix
-checks. Keep runtime data outside the source tree because `path:.` also copies
-ignored files.
-
-Run `just hooks` once per clone. Wire the start, test and build recipes to
-real commands and verify test discovery.
-
-For dependency upgrades, verify the supported stable or LTS release and keep
-exact pins and lockfiles together. Keep formatter ownership in
-`.githooks/checks/format.py`, with project-specific tools for unsupported file types.
+- Let the hook run `just check` when committing. Never bypass it.
+- Find the cause of a failure before retrying. Report skipped checks.
+- Shared tools live in `flake.nix`. Commit lockfile changes with their cause.
+  The README lists every place that pins the Blood version.
+- Set `SANGULUM_HOME` outside the checkout. Keep credentials, personal data
+  and generated files out of Git.
+- Others may work in the same checkout. Review staged and unstaged changes
+  first and stage only your own files.
