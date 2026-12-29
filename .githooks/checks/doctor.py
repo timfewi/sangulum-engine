@@ -14,26 +14,13 @@ def report(label: str, ready: bool, *, optional: bool = False) -> bool:
 
 def main() -> int:
     ok = True
-    for tool in ("git", "just", "checkflow", "blood", "clang"):
-        ok &= report(tool, shutil.which(tool) is not None)
-    for name in (
-        ".githooks/checks/template",
-        ".githooks/checks/config.json",
-        "devenv.nix",
-        "package.blood",
-        "secretspec.toml",
+    for tool in (
+        "git", "just", "blood", "clang", "rg", "nixfmt", "shfmt",
+        "biome", "editorconfig-checker", "statix", "deadnix", "nix",
     ):
+        ok &= report(tool, shutil.which(tool) is not None)
+    for name in ("package.blood", "package.lock", "flake.nix", "flake.lock"):
         ok &= report(name, Path(name).is_file())
-
-    marker = Path(".githooks/checks/template")
-    template = marker.read_text().strip() if marker.is_file() else ""
-    if template == "rust":
-        ok &= report("Cargo.toml", Path("Cargo.toml").is_file())
-    elif template == "web":
-        ok &= report(
-            "Web dependencies (just setup)",
-            Path("node_modules/@biomejs/biome").is_dir(),
-        )
 
     if shutil.which("git") and Path(".git").exists():
         hooks = subprocess.run(

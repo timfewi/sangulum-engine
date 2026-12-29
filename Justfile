@@ -93,15 +93,35 @@ measure:
 
 # ── Checks ────────────────────────────────────────────────────────────────────
 
-# Run fast checks manually when pre-commit will not run. Supports --json.
+# Run fast checks. Local checkflow installations can also pass --json.
 [group('Checks')]
 check *args:
-    @checkflow fast "$@"
+    @just _checks fast "$@"
 
 # Run the full project checks.
 [group('Checks')]
 verify *args:
-    @checkflow full "$@"
+    @just _checks full "$@"
+
+[private]
+_checks profile *args:
+    @if [[ -f .githooks/checks/config.json ]] && command -v checkflow >/dev/null; then exec checkflow "$@"; fi; \
+      if (( $# > 1 )); then echo "Check options require a local checkflow setup." >&2; exit 2; fi; \
+      just "_$1"
+
+[private]
+_fast: fmt-check
+    statix check .
+    deadnix --fail .
+    blood --frozen check
+    blood --frozen lint
+    just test
+
+[private]
+_full: _fast
+    just build
+    just test-clients
+    nix flake check --all-systems --no-write-lock-file .
 
 # ── Formatting ────────────────────────────────────────────────────────────────
 

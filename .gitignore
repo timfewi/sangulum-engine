@@ -1,10 +1,23 @@
 .devenv/
 .direnv/
-/build/
+/devenv.nix
+/devenv.yaml
+/devenv.lock
+/devenv.local.nix
+/devenv.local.yaml
+/.envrc
 /.env
+/.env.local
+/secretspec.toml
 /secrets.enc.yaml
-/.tabula/state.json
-/.tabula/index.html
+/.githooks/checks/config.json
+/.githooks/checks/template
+/build/
+/.tabula/
 result
 result-*
 __pycache__/
+
+# Generated Tabula files (local to this checkout).
+/.tabula/state.json
+/.tabula/index.html

@@ -16,7 +16,7 @@ the binary and boot bundle that created it.
 
 ## Local forks
 
-After `just build` in the development shell, set `SANGULUM_HOME` to a fresh
+After `just build` in the [development shell](#development), set `SANGULUM_HOME` to a fresh
 absolute path outside the source checkout. From a Git project:
 
 ```sh
@@ -138,12 +138,14 @@ across invocations. Check `work.status` and `work.reason`. Run tests separately.
 
 ## Development
 
-Use [devenv 2.4.0](https://devenv.sh/) on Linux (x86-64-v3 or Arm64 with
-dot product support). The shell provides [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25),
-its precompiled standard library, and Clang from the locked nixpkgs.
+On Linux (x86-64-v3 or Arm64 with dot product support), install Nix with
+flakes enabled and Git. From the repository root, enter the development
+shell. It provides [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25),
+its precompiled standard library, Clang and the project tools. The directory
+backend and unit tests need no KVM access.
 
 ```sh
-devenv shell
+nix develop
 just hooks                 # once per clone
 just doctor
 just start --help          # run from source
@@ -155,20 +157,29 @@ sangulum --version
 sangulum --help
 ```
 
+The [flake](flake.nix) provides the Linux toolchain and adds `build/` to
+`PATH`. Personal devenv, SecretSpec and checkflow files stay local. When
+both `.githooks/checks/config.json` and `checkflow` are available,
+`just check` and `just verify` use the local fast and full profiles.
+Otherwise the [Justfile](Justfile) runs the checks directly.
+
 `just fmt` formats supported files. Blood has no native formatter yet, so
 EditorConfig fixes line endings and trailing whitespace and reports incorrect
 indentation. `just fmt-check` checks without writing.
 
 The pre-commit hook runs fast checks, including `blood check`, `blood lint`
 and the tests. Use `just check` when not committing, or `just verify` for the
-same checks plus a native build, parallel client tests and `nix flake check`. See the
-[project guide](.tabula/ENTRY.md) for ownership and pin updates.
+same checks plus a native build, parallel client tests and `nix flake check`.
+
+To upgrade Blood, change the version and both archive hashes in the
+[flake](flake.nix). Use the same version in the [engine](package.blood) and
+[fixture](fixtures/hello/package.blood) manifests, the
+[build recipe](src/builds/recipe.blood), its [tests](src/builds/recipe_tests.blood)
+and this README. Run `blood pkg lock` after dependency changes.
 
 ## License
 
 Sangulum Engine is licensed under the [Apache License, Version 2.0](LICENSE).
-The project tooling adapted from [repo-scaffold](https://github.com/timfewi/repo-scaffold)
-retains its [MIT license](LICENSE.repo-scaffold).
 
 The [Blood skill](.agents/skills/blood/SKILL.md), examples, and references are
 vendored from [anomalyco/blood at 2b99255](https://github.com/anomalyco/blood/tree/2b99255f1be4559374d97afedc34193628bab921/skills/blood)

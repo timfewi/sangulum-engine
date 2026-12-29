@@ -128,7 +128,7 @@ def main() -> int:
         for command in plan:
             if shutil.which(command[0]) is None:
                 print(
-                    f"format: blocked: missing {command[0]}; enter devenv shell",
+                    f"format: blocked: missing {command[0]}; run nix develop",
                     file=sys.stderr,
                 )
                 return 127
@@ -141,7 +141,7 @@ def main() -> int:
         return 2
     except FileNotFoundError as error:
         print(
-            f"format: blocked: missing {error.filename}; enter devenv shell",
+            f"format: blocked: missing {error.filename}; run nix develop",
             file=sys.stderr,
         )
         return 127

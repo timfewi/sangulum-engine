@@ -1,2 +1,2 @@
 #!/bin/sh
-checkflow fast
+just check
