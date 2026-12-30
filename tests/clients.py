@@ -1232,10 +1232,13 @@ class Sandbox(ClientCase):
 
     def setUp(self):
         super().setUp()
+        self.caller_home = self.root / "caller-home"
+        self.caller_home.mkdir()
+        self.env["HOME"] = str(self.caller_home)
         self.env["CALLER_SECRET"] = "secret"
         self.call(*self.prepare)
         self.workspace = Path(self.call("fork", "base", "--name", "work")["workspace_path"])
-        self.secret = self.root / "secret"
+        self.secret = self.caller_home / "secret"
         self.secret.write_text("outside")
 
     def run_python(self, script, *args, flags=(), code=0):
@@ -1336,7 +1339,8 @@ class Sandbox(ClientCase):
             [*outer, str(CLI), "--json", "exec", "work", "--sandbox", *flags, "--", *command],
             env=self.env, cwd=self.root, text=True, capture_output=True, timeout=30,
         )
-        self.assertEqual(json.loads(process.stdout)["error"]["code"], code, process.stderr)
+        error = json.loads(process.stdout)["error"]
+        self.assertEqual(error["code"], code, (error["message"], process.stderr))
 
     def test_bind_mount_aliases_of_home_are_rejected(self):
         home = self.root / "aliased-home"
@@ -1345,6 +1349,11 @@ class Sandbox(ClientCase):
         for source in (home, home / "keys"):
             with self.subTest(source=source):
                 self.with_bind_mount(source, "/etc/ssl", "true")
+
+    def test_branch_mounted_below_caller_home_is_rejected(self):
+        alias = self.caller_home / "alias"
+        alias.mkdir()
+        self.with_bind_mount(self.workspace, alias, "true")
 
     def test_mounts_inside_the_branch_are_rejected(self):
         outside = self.root / "outside"
