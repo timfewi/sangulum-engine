@@ -7,7 +7,8 @@ Set `SANGULUM_HOME` to an absolute, canonical, dedicated private directory
 outside the source checkout.
 Use the same root for all clients. Use a fresh name for each preparation.
 Run inside `nix develop` or supply Git, GNU tar, GNU coreutils (`cp`,
-`chmod`, `sha256sum`) and GNU findutils (`find`) on `PATH`. The runner
+`chmod`, `sha256sum`) and GNU findutils (`find`) on `PATH`, plus `bwrap` for
+[`--sandbox`](#sandbox). The runner
 needs Linux `/proc` and a filesystem with advisory
 locking and atomic renames. Source paths and arguments must be UTF-8.
 
@@ -42,12 +43,13 @@ and opaque IDs for comparisons. Unknown options and invalid names fail.
   and evidence rules below describe directories. For either VM backend,
   treat `workspace_path` and paths in `env` as opaque guest paths. Only
   `run.stdout_path` and `run.stderr_path` locate host logs.
-- `prepare` requires `--source`, `--rev`, `--name`. It imports a local Git
-  commit with `git archive` from the source directory, excluding
-  uncommitted changes and `.git`. A subdirectory becomes the workspace
-  root. If its prefix is absent at that commit, Git exports an empty tree.
-  Archive attributes apply; submodule contents are not fetched (see
-  [source identity](#source-identity)). Executable
+- `prepare` requires `--source`, `--name` and exactly one of `--rev` or
+  `--working-tree`. `--rev` imports a local Git commit with `git archive` from
+  the source directory, excluding uncommitted changes and `.git`. A
+  subdirectory becomes the workspace root. If its prefix is absent at that
+  commit, Git exports an empty tree. Archive attributes apply; submodule
+  contents are not fetched. `--working-tree` imports the current files instead
+  (see [source identity](#source-identity)). Executable
   files and internal relative symlinks are supported. Absolute or escaping
   links, special files and hard-linked setup outputs are rejected. Successful
   setup publishes a read-only base. Retry an unpublished name after any
@@ -65,8 +67,9 @@ and opaque IDs for comparisons. Unknown options and invalid names fail.
 
 ## Restricting a command
 
-`exec` and a `prepare` setup command inherit the caller's environment and run
-without a time limit. Both can be restricted, on the directory backend only:
+`exec` and a `prepare` setup command inherit the caller's environment, see the
+whole host and run without a time limit. All three can be restricted, on the
+directory backend only:
 
 ```sh
 sangulum exec trial-a --json --clean-env --pass-env BLOOD_CC --timeout 600 -- blood build
@@ -76,8 +79,9 @@ sangulum exec trial-a --json --clean-env --pass-env BLOOD_CC --timeout 600 -- bl
   below the branch data, the runner's private roots and `PWD`. Nothing else of
   the caller's environment reaches it. The private `HOME` is copied with the
   workspace. The source checkout, the real home and the network stay reachable:
-  this removes variables, it does not isolate.
-- `--pass-env NAME` adds one variable of the caller and requires `--clean-env`.
+  this removes variables, it does not isolate. Use `--sandbox` for that.
+- `--pass-env NAME` adds one variable of the caller and requires `--clean-env`
+  or `--sandbox`.
   Repeat it for more. An unset name fails with `missing_env` before anything
   runs. `PATH` and `HOME` may be passed to replace the defaults. Variables that
   the runner sets or removes, including `GIT_*` and `SANGULUM_HOME`, are
@@ -88,9 +92,66 @@ sangulum exec trial-a --json --clean-env --pass-env BLOOD_CC --timeout 600 -- bl
   outlive it and yields `runner_lost`. With `prepare`, a timed-out setup
   publishes nothing.
 
-Each run records `policy` (`clean_env`, `pass_env`, `timeout_s`) and
-`timed_out`. Variable names are recorded, values are not. `replay` applies the
-recorded policy and reads the passed variables from its own caller.
+Each run records `policy` (`clean_env`, `pass_env`, `timeout_s`, and for
+sandboxed runs `sandbox` and `allow_read`) and `timed_out`. Variable names are
+recorded, values are not. `replay` applies the recorded policy and reads the
+passed variables from its own caller.
+
+### Sandbox
+
+```sh
+sangulum exec trial-a --json --sandbox --pass-env BLOOD_CC --timeout 600 -- blood build
+```
+
+`--sandbox` runs the command through
+[bubblewrap](https://github.com/containers/bubblewrap) in its own user, mount,
+PID, IPC, UTS and network namespaces. It implies `--clean-env`.
+
+- Writable and visible: the branch's `data` directory, which holds the
+  workspace, the private roots and `HOME`.
+- Visible read-only, if present: `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`,
+  `/etc`, `/nix/store` and `/run/current-system`, and with `--allow-net` also
+  `/run/systemd/resolve` for name resolution.
+- `/tmp`, `/proc` and `/dev` are private. Everything else is absent: the real
+  home, the source checkout, other branches and host sockets outside those
+  paths.
+- The system paths are shown completely. A state root or real home reachable
+  below one, in whole or in part, also through a bind mount, fails with
+  `sandbox_layout`, as does a `prepare --source` there. Keep checkouts outside
+  them: a later `exec` does not know where the source was. A file system
+  mounted anywhere inside the state root, or a `HOME` inside it, fails the same
+  way. The checks read the mounts present at launch; do not change mounts while
+  sandboxed commands run. They err on the side of rejecting: a layout where a
+  later mount only partly hides such a path can fail although nothing leaks.
+- `bwrap` is resolved once, from an absolute `PATH` entry outside the state
+  root.
+- The network is off, including the host's loopback. `--allow-net` shares the
+  host network, including its abstract sockets, and records `sandbox:
+  "network"` instead of `"offline"`.
+- `--allow-read PATH` adds one absolute path read-only, for a toolchain outside
+  the paths above. It exposes everything below that path. A path through
+  symbolic links is bound at its resolved location. A missing path fails with
+  `missing_path`. A path that contains or lies inside the state root, `/proc`
+  or `/dev`, including through a bind mount, fails with `sandbox_layout`. The
+  same applies to a real home inside the state root. All of this is checked before the operation takes a lock or
+  recovers anything.
+- The command gets stdin, stdout and stderr. It inherits none of the engine's
+  locks or other open files.
+- `--pass-env` refuses `LD_*` names: they would also load into bubblewrap,
+  which runs outside the sandbox.
+- No process survives the command.
+
+A missing `bwrap` fails with `missing_tool`, a host that forbids unprivileged
+user namespaces with `sandbox_unavailable`. A command that cannot be started
+inside the sandbox exits 1 and explains itself on stderr, not 127. On Ubuntu
+24.04 and later, AppArmor blocks these namespaces until
+`kernel.apparmor_restrict_unprivileged_userns` is `0` or a profile allows
+`bwrap`.
+
+The sandbox keeps a mistaken command away from your files and network. It
+shares the host kernel, applies no seccomp filter or resource limit and is not
+a boundary against hostile code. Use a VM backend with trusted workloads as
+documented; neither mode is certified for untrusted ones.
 
 ## Project admission
 
@@ -235,7 +296,7 @@ For `prepare`, `fork`, `checkpoint`, `exec`, `replay` and `inspect`, use these t
 | ----------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `schema_version`, `operation`, `ok` | Number `1`, operation string, boolean                                                           |
 | `name`, `id`, `kind`, `state`       | Strings; `base` or `branch`, normally `ready`                                                   |
-| `parent_id`, `revision`             | Preceding base ID (empty for a preparation), full Git commit ID                                 |
+| `parent_id`, `revision`             | Preceding base ID (empty for a preparation), full Git commit ID (empty without commits)         |
 | `workspace_path`                    | Absolute working directory; never edit a base                                                   |
 | `copy_mode`                         | `import`, `full` or `reflink`                                                                   |
 | `env`                               | Absolute private paths for the variables below                                                  |
@@ -275,7 +336,7 @@ directory. [Restrictions](#restricting-a-command) narrow the rest. These roots a
 are removed. Use `env KEY=value ...` after `--` for explicit overrides.
 
 With `backend: "directory"` only `filesystem_snapshot` is true.
-There is no process or VM isolation. `unmanaged_paths` names potentially
+Without [`--sandbox`](#sandbox) there is no process or VM isolation. `unmanaged_paths` names potentially
 shared locations, not a trace of accesses. Host tools, `HOME`, other
 environment and undeclared paths can be shared. Use trusted foreground
 commands only. A live supervisor terminates the command's process group
@@ -775,13 +836,38 @@ idle pending publications and deletions. Coordinate direct edits externally.
 
 ### Source identity
 
-Git source identity is **archive semantics**, not a raw checkout. `revision`
-names the resolved commit. `source_mode: "git_archive"` means `export-ignore`
+With `--rev`, `revision` names the resolved commit. `source_mode: "git_archive"` means `export-ignore`
 can omit tracked files (including binaries), `export-subst` can rewrite
 contents, and gitlinks do not include submodule contents. Local archive
 attributes can change the export of the same revision. `source_limits` lists
 these qualifications. `archive_sha256` identifies the actual tar stream
 before setup and follows the lineage; it is empty for pre-M2 archives.
+
+With `--working-tree` the report has `source_mode: "git_working_tree"`, and
+`revision` is the commit the files are based on, not their content, and empty
+for a repository without commits. The import
+holds every tracked file as it is on disk, including staged and unstaged edits,
+and every untracked file that Git does not ignore, including the caller's
+global excludes. A listed path with a `.git` component or a file with more than
+one hard link fails with `unsafe_path`. Deleted files, absent sparse-checkout files, files that are
+now behind a symlinked directory and empty directories are left out. Submodules and untracked nested repositories stay
+empty. A directory with files the outer repository tracks stays part of it,
+even after a later `git init` there. Archive attributes such as `export-ignore`
+do not apply. Modes are
+reduced to executable or not. `archive_sha256` is a digest of the imported
+paths, contents, executable bits and link targets. Replay checks the source
+mode against the completed run and preserves it in the new branch.
+
+Each file is opened without following links, and its real location is verified
+before it is read. After copying, the files are listed and examined again, and
+the import fails with `source_changed` when the paths to import or their
+metadata differ from the first pass. Changes that leave the result alone, such
+as staging, are accepted. This catches edits made while files are copied, but
+it is not a file system snapshot. Each pass lists the files with several Git calls and then examines
+them; a change that lands between those steps of one pass can go unnoticed,
+and the result then matches the files after that change. Leave the checkout
+alone while it is imported. Untracked files that are not ignored are copied into the
+state directory, so check that no secrets are among them.
 
 ## Optional shared builds
 

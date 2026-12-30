@@ -10,6 +10,7 @@ from pathlib import Path
 import select
 import signal
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1218,6 +1219,638 @@ class Restrictions(ClientCase):
         self.assertEqual(self.call("inspect", "work")["run"]["run_id"], run["run_id"])
         self.assertEqual(self.call("replay", run["run_id"], "--name", "again")["replay_status"],
                          "reproduced_success")
+
+
+class Sandbox(ClientCase):
+    PROBE = "import json, os, sys; print(json.dumps({p: os.path.exists(p) for p in sys.argv[1:]}))"
+    CONNECT = ("import socket, sys\n"
+               "try:\n"
+               "    socket.create_connection(('127.0.0.1', int(sys.argv[1])), 2).close()\n"
+               "    print('connected')\n"
+               "except OSError:\n"
+               "    print('blocked')\n")
+
+    def setUp(self):
+        super().setUp()
+        self.env["CALLER_SECRET"] = "secret"
+        self.call(*self.prepare)
+        self.workspace = Path(self.call("fork", "base", "--name", "work")["workspace_path"])
+        self.secret = self.root / "secret"
+        self.secret.write_text("outside")
+
+    def run_python(self, script, *args, flags=(), code=0):
+        result = self.call("exec", "work", "--sandbox", *flags, "--", sys.executable, "-c", script, *args, code=code)
+        return result, Path(result["run"]["stdout_path"]).read_text()
+
+    def test_only_the_branch_and_system_paths_are_visible(self):
+        other = Path(self.call("fork", "base", "--name", "other")["workspace_path"])
+        hidden = [self.secret, ROOT / "README.md", self.source / "README.md", other / "README.md",
+                  self.home / "v1/names/work"]
+        result, output = self.run_python(self.PROBE, *hidden, self.workspace / "README.md")
+        self.assertEqual(json.loads(output), {**{str(p): False for p in hidden},
+                                              str(self.workspace / "README.md"): True})
+        self.assertEqual(result["run"]["policy"], {"clean_env": True, "pass_env": [], "timeout_s": 0,
+                                                   "sandbox": "offline"})
+        script = ("import os, pathlib; print(os.environ.get('CALLER_SECRET', 'hidden')); "
+                  "pathlib.Path('written').write_text('kept'); "
+                  "pathlib.Path(os.environ['HOME'], 'note').write_text('kept')")
+        _, output = self.run_python(script)
+        self.assertEqual(output, "hidden\n")
+        self.assertEqual((self.workspace / "written").read_text(), "kept")
+        self.assertEqual((self.workspace.parent / "home/note").read_text(), "kept")
+
+    def test_network_is_off_unless_allowed(self):
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            port = str(server.getsockname()[1])
+            self.assertEqual(self.run_python(self.CONNECT, port)[1], "blocked\n")
+            result, output = self.run_python(self.CONNECT, port, flags=["--allow-net"])
+        self.assertEqual(output, "connected\n")
+        self.assertEqual(result["run"]["policy"]["sandbox"], "network")
+
+    def test_allowed_paths_are_read_only_and_replayed(self):
+        script = ("import pathlib, sys; target = pathlib.Path(sys.argv[1]); print(target.read_text())\n"
+                  "try:\n    target.write_text('changed')\n    print('writable')\n"
+                  "except OSError:\n    print('read-only')\n")
+        result, output = self.run_python(script, self.secret, flags=["--allow-read", self.secret])
+        self.assertEqual(output, "outside\nread-only\n")
+        self.assertEqual(result["run"]["policy"]["allow_read"], [str(self.secret)])
+        before = self.secret.read_text()
+        replay = self.call("replay", result["run"]["run_id"], "--name", "again")
+        self.assertEqual(replay["replay_status"], "reproduced_success")
+        self.assertEqual(Path(replay["run"]["stdout_path"]).read_text(), "outside\nread-only\n")
+        self.assertEqual(replay["run"]["policy"], result["run"]["policy"])
+        self.assertEqual(replay["run"]["policy"]["sandbox"], "offline")
+        self.assertEqual(self.secret.read_text(), before)
+        self.secret.unlink()
+        error = self.call("replay", result["run"]["run_id"], "--name", "third", code=1)["error"]
+        self.assertEqual(error["code"], "missing_path")
+
+    def test_no_process_outlives_the_command(self):
+        late = self.workspace / "late"
+        spawn = "import subprocess; subprocess.Popen(['sh', '-c', 'sleep 2; touch late'])"
+        self.run_python(spawn)
+        result, _ = self.run_python(spawn + "; import time; time.sleep(20)", flags=["--timeout", "1"], code=124)
+        self.assertTrue(result["run"]["timed_out"])
+        time.sleep(2.5)
+        self.assertFalse(late.exists())
+        self.call("exec", "work", "--sandbox", "--", "true")
+
+    def test_setup_runs_in_the_sandbox(self):
+        self.call("prepare", "--source", self.source, "--rev", "HEAD", "--name", "setup",
+                  "--sandbox", "--", "sh", "-c", f'test ! -e "{self.secret}"')
+
+    def fake_bwrap(self, directory, script):
+        directory.mkdir(parents=True, exist_ok=True)
+        fake = directory / "bwrap"
+        fake.write_text("#!/bin/sh\n" + script)
+        fake.chmod(0o755)
+
+    def test_bwrap_from_the_branch_is_never_run(self):
+        self.fake_bwrap(self.workspace / "bin", f'touch "{self.root}/escaped"\n')
+        self.env["PATH"] = "bin:" + self.env["PATH"]
+        self.call("exec", "work", "--sandbox", "--", "true")
+        self.assertFalse((self.root / "escaped").exists())
+
+    def test_nothing_runs_without_a_user_namespace(self):
+        self.fake_bwrap(self.root / "fake", f'echo "$@" > "{self.root}/arguments"\n'
+                        f'export -p > "{self.root}/environment"\nexit 1\n')
+        self.env["PATH"] = f"{self.root}/fake:{self.env['PATH']}"
+        error = self.call("exec", "work", "--sandbox", "--", "touch", "ran", code=1)["error"]
+        self.assertEqual(error["code"], "sandbox_unavailable")
+        self.assertIn("--unshare-user ", (self.root / "arguments").read_text())
+        self.assertNotIn("CALLER_SECRET", (self.root / "environment").read_text())
+        self.assertFalse((self.workspace / "ran").exists())
+        self.assertEqual(self.call("inspect", "work")["runs"], [])
+
+    def test_home_inside_a_visible_path_is_rejected(self):
+        self.env["HOME"] = "/etc"
+        error = self.call("exec", "work", "--sandbox", "--", "true", code=1)["error"]
+        self.assertEqual(error["code"], "sandbox_layout")
+
+    def with_bind_mount(self, source, target, *command, code="sandbox_layout", flags=(), first=()):
+        outer = [shutil.which("bwrap"), "--unshare-user", "--dev-bind", "/", "/"]
+        for below, above in (*first, (source, target)):
+            outer += ["--bind", str(below), str(above)]
+        outer.append("--")
+        process = subprocess.run(
+            [*outer, str(CLI), "--json", "exec", "work", "--sandbox", *flags, "--", *command],
+            env=self.env, cwd=self.root, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(json.loads(process.stdout)["error"]["code"], code, process.stderr)
+
+    def test_bind_mount_aliases_of_home_are_rejected(self):
+        home = self.root / "aliased-home"
+        (home / "keys").mkdir(parents=True)
+        self.env["HOME"] = str(home)
+        for source in (home, home / "keys"):
+            with self.subTest(source=source):
+                self.with_bind_mount(source, "/etc/ssl", "true")
+
+    def test_mounts_inside_the_branch_are_rejected(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.workspace / "mounted").mkdir()
+        self.with_bind_mount(outside, self.workspace / "mounted", "touch", "mounted/written")
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_another_branch_mounted_over_the_data_is_rejected(self):
+        other = Path(self.call("fork", "base", "--name", "other")["workspace_path"]).parent
+        before = sorted(str(p) for p in other.rglob("*"))
+        self.with_bind_mount(other, self.workspace.parent, "touch", "written")
+        self.assertEqual(sorted(str(p) for p in other.rglob("*")), before)
+        self.assertFalse((self.workspace / "written").exists())
+
+    def test_bwrap_bind_mounted_out_of_the_branch_is_never_run(self):
+        self.fake_bwrap(self.workspace / "bin", f'touch "{self.root}/escaped"\n')
+        tools = self.root / "tools"
+        tools.mkdir()
+        self.env["PATH"] = f"{tools}:{self.env['PATH']}"
+        self.with_bind_mount(self.workspace / "bin", tools, "true", code="missing_tool")
+        self.assertFalse((self.root / "escaped").exists())
+
+    def test_a_covered_mount_does_not_hide_a_bwrap_from_the_branch(self):
+        self.fake_bwrap(self.workspace / "bin", f'touch "{self.root}/escaped"\n')
+        tools, unrelated = self.root / "tools", self.root / "unrelated"
+        (tools / "bin").mkdir(parents=True)
+        unrelated.mkdir()
+        self.env["PATH"] = f"{tools}/bin:{self.env['PATH']}"
+        self.with_bind_mount(self.workspace, tools, "true", code="missing_tool", first=[(unrelated, tools / "bin")])
+        self.assertFalse((self.root / "escaped").exists())
+
+    def test_grants_cannot_overlap_private_or_writable_paths(self):
+        for path in (self.workspace / "README.md", self.workspace.parent, self.home, self.root, "/proc", "/dev/shm"):
+            with self.subTest(path=path):
+                result = self.call("exec", "work", "--sandbox", "--allow-read", path, "--", "true", code=1)
+                self.assertEqual(result["error"]["code"], "sandbox_layout")
+
+    def test_grants_through_bind_mount_aliases_are_rejected(self):
+        alias = self.root / "alias"
+        alias.mkdir()
+        for source in (self.workspace, "/proc"):
+            with self.subTest(source=source):
+                self.with_bind_mount(source, alias, "true", flags=["--allow-read", str(alias)])
+
+    def test_home_inside_the_state_is_rejected_before_it_exists(self):
+        for home in (self.workspace.parent / "home", self.workspace / "missing/home"):
+            with self.subTest(home=home):
+                self.env["HOME"] = str(home)
+                error = self.call("exec", "work", "--sandbox", "--", "true", code=1)["error"]
+                self.assertEqual(error["code"], "sandbox_layout")
+                self.assertFalse(home.exists())
+
+    def test_a_rejected_setup_writes_nothing_into_the_state(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        for name in ("objects", "pending", "locks", "runners"):
+            target = self.home / "v1" / name
+            with self.subTest(target=target.name):
+                outer = [shutil.which("bwrap"), "--unshare-user", "--dev-bind", "/", "/",
+                         "--bind", str(outside), str(target), "--"]
+                process = subprocess.run(
+                    [*outer, str(CLI), "--json", "prepare", "--source", str(self.source), "--rev", "HEAD",
+                     "--name", "rejected", "--sandbox", "--", "true"],
+                    env=self.env, cwd=self.root, text=True, capture_output=True, timeout=30,
+                )
+                self.assertEqual(json.loads(process.stdout)["error"]["code"], "sandbox_layout", process.stderr)
+                self.assertEqual(list(outside.iterdir()), [])
+
+    def test_a_rejected_grant_leaves_the_state_unchanged(self):
+        def state():
+            return sorted((str(p), p.lstat().st_mtime_ns) for p in self.home.rglob("*"))
+
+        dangling = self.root / "dangling"
+        dangling.symlink_to(self.root / "nowhere")
+        for path, code in (("/proc", "sandbox_layout"), (self.root / "absent", "missing_path"),
+                           (dangling, "missing_path"), (self.home / "v1/names", "sandbox_layout")):
+            with self.subTest(path=str(path)):
+                before = state()
+                error = self.call("prepare", "--source", self.source, "--rev", "HEAD", "--name", "rejected",
+                                  "--sandbox", "--allow-read", path, "--", "true", code=1)["error"]
+                self.assertEqual(error["code"], code)
+                self.assertEqual(state(), before)
+
+    def test_a_grant_into_the_workspace_is_rejected_before_recovery(self):
+        marker = self.home / "v1/pending/stale"
+        marker.write_text("11111111-1111-4111-8111-111111111111")
+        (self.workspace / "file").write_text("mine")
+        error = self.call("exec", "work", "--sandbox", "--allow-read", self.workspace / "file", "--", "true", code=1)
+        self.assertEqual(error["error"]["code"], "sandbox_layout")
+        self.assertTrue(marker.exists())
+
+    def test_a_home_behind_a_dangling_link_into_the_state_is_rejected(self):
+        for target in (self.workspace.parent / "home", self.workspace / "missing"):
+            with self.subTest(target=target.name):
+                link = self.root / f"home-{target.name}"
+                link.symlink_to(target)
+                self.env["HOME"] = str(link)
+                error = self.call("exec", "work", "--sandbox", "--", "true", code=1)["error"]
+                self.assertEqual(error["code"], "sandbox_layout")
+                self.assertFalse(target.exists())
+
+    def test_replaying_an_unknown_run_changes_nothing(self):
+        def state():
+            return sorted((str(p), p.lstat().st_mtime_ns) for p in self.home.rglob("*"))
+
+        before = state()
+        missing = "11111111-1111-4111-8111-111111111111"
+        error = self.call("replay", missing, "--name", "again", code=1)["error"]
+        self.assertEqual(error["code"], "input_unavailable")
+        self.assertEqual(state(), before)
+
+    def test_replaying_an_incomplete_capture_changes_nothing(self):
+        def state():
+            return sorted((str(p), p.lstat().st_mtime_ns) for p in self.home.rglob("*"))
+
+        run_id = self.call("exec", "work", "--sandbox", "--", "true")["run"]["run_id"]
+        captured = self.home / "v1/inputs" / run_id / "data"
+        captured.rename(self.root / "moved")
+        (self.home / "v1/pending/stale").write_text("11111111-1111-4111-8111-111111111111")
+        before = state()
+        self.call("replay", run_id, "--name", "again", code=1)
+        self.assertEqual(state(), before)
+
+    def test_a_rejected_replay_writes_nothing_into_the_state(self):
+        run_id = self.call("exec", "work", "--sandbox", "--", "true")["run"]["run_id"]
+        outside = self.root / "outside"
+        outside.mkdir()
+        for target in (self.home / "v1/objects", self.home / "v1/pending"):
+            with self.subTest(target=target.name):
+                before = outside.stat().st_mtime_ns
+                outer = [shutil.which("bwrap"), "--unshare-user", "--dev-bind", "/", "/",
+                         "--bind", str(outside), str(target), "--"]
+                process = subprocess.run([*outer, str(CLI), "--json", "replay", run_id, "--name", "again"],
+                                         env=self.env, cwd=self.root, text=True, capture_output=True, timeout=30)
+                self.assertEqual(json.loads(process.stdout)["error"]["code"], "sandbox_layout", process.stderr)
+                self.assertEqual(outside.stat().st_mtime_ns, before)
+
+    def test_a_grant_through_a_link_is_bound_where_it_resolves(self):
+        outside = self.root / "outside"
+        outside.write_text("shared")
+        link = self.root / "link"
+        link.symlink_to(outside)
+        self.call("exec", "work", "--sandbox", "--allow-read", link, "--", "sh", "-c",
+                  'test "$(cat "$1")" = shared && test ! -e "$2" && ! echo changed > "$1"', "sh", outside, link)
+        self.assertEqual(outside.read_text(), "shared")
+
+    def test_the_command_inherits_no_engine_descriptors(self):
+        self.call("limits", "--set", "--workers", "2", "--cpu", "2", "--memory-mib", "1024", "--disk-mib", "2048",
+                  "--job-memory-mib", "384", "--job-disk-mib", "256")
+        script = ("import os, json\n"
+                  "def target(fd):\n"
+                  "    try:\n        return os.readlink(f'/proc/self/fd/{fd}')\n"
+                  "    except OSError:\n        return ''\n"
+                  "print(json.dumps([target(fd) for fd in os.listdir('/proc/self/fd') if int(fd) > 2]))")
+        descriptor = os.open(self.secret, os.O_RDWR)
+        self.addCleanup(os.close, descriptor)
+        process = subprocess.run(
+            [str(CLI), "--json", "exec", "work", "--sandbox", "--", sys.executable, "-c", script],
+            env=self.env, cwd=self.root, text=True, capture_output=True, timeout=30, pass_fds=[descriptor],
+        )
+        inherited = json.loads(Path(json.loads(process.stdout)["run"]["stdout_path"]).read_text())
+        self.assertEqual([path for path in inherited if str(self.home) in path or path == str(self.secret)], [])
+
+    def test_the_resolver_directory_is_shown_only_with_the_network(self):
+        resolver = "/run/systemd/resolve"
+        self.assertEqual(json.loads(self.run_python(self.PROBE, resolver)[1])[resolver], False)
+        output = self.run_python(self.PROBE, resolver, flags=["--allow-net"])[1]
+        self.assertEqual(json.loads(output)[resolver], os.path.exists(resolver))
+
+    def test_sandbox_usage(self):
+        for flags in [("--allow-net",), ("--allow-read", "/usr"), ("--sandbox", "--sandbox"),
+                      ("--sandbox", "--allow-read", "relative"), ("--sandbox", "--allow-read", "/"),
+                      ("--sandbox", "--allow-read", "/usr/../etc"), ("--sandbox", "--pass-env", "LD_LIBRARY_PATH")]:
+            with self.subTest(flags=flags):
+                result = self.call("exec", "work", *flags, "--", "true", code=2)
+                self.assertEqual(result["error"]["code"], "usage")
+        self.call("exec", "work", "--sandbox", "--clean-env", "--", "true")
+        result = self.call("prepare", "--source", self.source, "--rev", "HEAD", "--name", "guest",
+                           "--backend", "firecracker", "--sandbox", "--", "true", code=1)
+        self.assertEqual(result["error"]["code"], "unsupported")
+
+
+class WorkingTree(ClientCase):
+    def setUp(self):
+        super().setUp()
+        (self.source / ".gitignore").write_text("ignored\n")
+        for name, text in [("kept", "kept"), ("gone", "gone"), ("tool.sh", "#!/bin/sh\n")]:
+            (self.source / name).write_text(text)
+        (self.source / "folder").mkdir()
+        (self.source / "folder/inside").write_text("inside")
+        self.commit()
+        (self.source / "kept").write_text("edited")
+        (self.source / "gone").unlink()
+        (self.source / "new file").write_text("new")
+        (self.source / "-dashed").write_text("dashed")
+        (self.source / "ignored").write_text("secret")
+        (self.source / "tool.sh").chmod(0o700)
+        (self.source / "link").symlink_to("kept")
+
+    def commit(self):
+        for command in (["add", "-A"], ["-c", "user.name=test", "-c", "user.email=test@invalid",
+                                        "commit", "-q", "-m", "state"]):
+            subprocess.run(["git", "-C", str(self.source), *command], env=self.env, check=True)
+
+    def import_tree(self, name="live", code=0):
+        return self.call("prepare", "--source", self.source, "--working-tree", "--name", name, code=code)
+
+    def test_working_tree_setup_and_replay_in_the_sandbox(self):
+        base = self.call("prepare", "--source", "source", "--working-tree", "--name", "live",
+                         "--sandbox", "--", "sh", "-ec",
+                         'test ! -e "$1" && test ! -e ignored && cp kept snapshot', "sh", self.source)
+        self.assertEqual(base["source_mode"], "git_working_tree")
+        self.assertEqual((Path(base["workspace_path"]) / "snapshot").read_text(), "edited")
+        self.call("fork", "live", "--name", "trial")
+        run = self.call("exec", "trial", "--sandbox", "--", "cat", "snapshot")["run"]
+        (self.source / "kept").write_text("different")
+        replay = self.call("replay", run["run_id"], "--name", "again")
+        self.assertEqual(replay["replay_status"], "reproduced_success")
+        self.assertEqual(replay["source_mode"], "git_working_tree")
+        self.assertEqual(replay["archive_sha256"], base["archive_sha256"])
+        self.assertEqual(replay["run"]["policy"]["sandbox"], "offline")
+        self.assertEqual(Path(replay["run"]["stdout_path"]).read_text(), "edited")
+
+    def test_imports_the_current_files(self):
+        result = self.import_tree()
+        head = subprocess.check_output(["git", "-C", str(self.source), "rev-parse", "HEAD"], env=self.env, text=True)
+        self.assertEqual((result["source_mode"], result["revision"]), ("git_working_tree", head.strip()))
+        self.assertEqual(result["source_limits"], ["ignored files excluded", "no submodule contents"])
+        branch = self.call("fork", "live", "--name", "work-tree")
+        self.assertEqual(branch["source_mode"], "git_working_tree")
+        workspace = Path(branch["workspace_path"])
+        files = {"kept": "edited", "new file": "new", "-dashed": "dashed", "folder/inside": "inside"}
+        self.assertEqual({name: (workspace / name).read_text() for name in files}, files)
+        for name in ("gone", "ignored", ".git"):
+            self.assertFalse((workspace / name).exists(), name)
+        self.assertEqual(os.readlink(workspace / "link"), "kept")
+        self.assertTrue(os.access(workspace / "tool.sh", os.X_OK))
+        self.assertFalse(os.access(workspace / "kept", os.X_OK))
+        self.assertEqual(self.call("prepare", "--source", self.source, "--rev", "HEAD", "--name",
+                                   "committed")["source_mode"], "git_archive")
+
+    def test_the_archive_digest_depends_only_on_content(self):
+        first = self.import_tree()["archive_sha256"]
+        os.utime(self.source / "kept", (1, 1))
+        (self.source / "kept").chmod(0o4600)
+        self.assertEqual(self.import_tree("again")["archive_sha256"], first)
+        subprocess.run(["git", "-C", str(self.source), "-c", "user.name=test", "-c", "user.email=test@invalid",
+                        "commit", "-q", "--allow-empty", "-m", "empty"], env=self.env, check=True)
+        later = self.import_tree("later")
+        self.assertEqual(later["archive_sha256"], first)
+        self.assertEqual((Path(later["workspace_path"]) / "kept").stat().st_mode & 0o7777, 0o444)
+        (self.source / "kept").write_text("changed")
+        self.assertNotEqual(self.import_tree("changed")["archive_sha256"], first)
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.source), *args], env=self.env, check=True)
+
+    def test_absent_sparse_entries_are_left_out(self):
+        self.git("update-index", "--skip-worktree", "kept", "folder/inside")
+        (self.source / "kept").unlink()
+        shutil.rmtree(self.source / "folder")
+        workspace = Path(self.import_tree()["workspace_path"])
+        self.assertFalse((workspace / "kept").exists())
+        self.assertFalse((workspace / "folder").exists())
+        self.assertTrue((workspace / "tool.sh").exists())
+
+    def test_staging_does_not_change_the_digest(self):
+        (self.source / "kept").unlink()
+        (self.source / "kept").mkdir()
+        (self.source / "kept/below").write_text("below")
+        first = self.import_tree()["archive_sha256"]
+        self.git("add", "-A")
+        self.assertEqual(self.import_tree("staged")["archive_sha256"], first)
+
+    def test_a_file_replaced_by_a_directory_without_visible_files_is_absent(self):
+        for name, ignored in (("kept", None), ("tool.sh", "ignored")):
+            with self.subTest(ignored=ignored):
+                (self.source / name).unlink()
+                (self.source / name).mkdir()
+                if ignored:
+                    (self.source / name / ignored).write_text("secret")
+                first = self.import_tree(f"before-{name}")
+                self.assertFalse((Path(first["workspace_path"]) / name).exists())
+                self.git("add", "-A")
+                staged = self.import_tree(f"after-{name}")
+                self.assertEqual(staged["archive_sha256"], first["archive_sha256"])
+
+    def test_replay_and_checkpoint_keep_the_source_mode(self):
+        self.import_tree()
+        self.call("fork", "live", "--name", "run")
+        run = self.call("exec", "run", "--", "true")["run"]
+        for result in (self.call("checkpoint", "run", "--name", "saved"),
+                       self.call("replay", run["run_id"], "--name", "again")):
+            self.assertEqual(result["source_mode"], "git_working_tree")
+
+    def test_replay_rejects_a_changed_source_mode(self):
+        self.import_tree()
+        self.call("fork", "live", "--name", "run")
+        run_id = self.call("exec", "run", "--", "true")["run"]["run_id"]
+        record = self.home / "v1/inputs" / run_id / "record"
+        data = json.loads(record.read_text())
+        data["source_mode"] = "git_archive"
+        record.write_text(json.dumps(data))
+        error = self.call("replay", run_id, "--name", "again", code=1)["error"]
+        self.assertEqual(error["code"], "input_unavailable")
+
+    def test_global_excludes_apply(self):
+        home = self.root / "user-home"
+        home.mkdir()
+        (home / "excludes").write_text("new file\n")
+        (home / ".gitconfig").write_text(f"[core]\n\texcludesFile = {home}/excludes\n")
+        self.env["HOME"] = str(home)
+        workspace = Path(self.import_tree()["workspace_path"])
+        self.assertFalse((workspace / "new file").exists())
+        self.assertTrue((workspace / "-dashed").exists())
+
+    def test_files_behind_a_symlinked_directory_are_not_followed(self):
+        (self.source / "folder").rename(self.source / "moved")
+        (self.source / "folder").symlink_to("moved")
+        workspace = Path(self.import_tree()["workspace_path"])
+        self.assertTrue((workspace / "folder").is_symlink())
+        self.assertEqual((workspace / "moved/inside").read_text(), "inside")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "inside").write_text("private")
+        (self.source / "folder").unlink()
+        (self.source / "folder").symlink_to(outside)
+        self.assertEqual(self.import_tree("escaped", code=1)["error"]["code"], "unsafe_path")
+
+    def test_only_untracked_nested_repositories_stay_empty(self):
+        for directory in ("nested", "folder"):
+            subprocess.run(["git", "init", "-q", str(self.source / directory)], env=self.env, check=True)
+        (self.source / "nested/file").write_text("nested")
+        (self.source / "folder/later").write_text("untracked")
+        workspace = Path(self.import_tree()["workspace_path"])
+        self.assertEqual(list((workspace / "nested").iterdir()), [])
+        self.assertEqual(sorted(p.name for p in (workspace / "folder").iterdir()), ["inside", "later"])
+
+    def shim_git(self, call, mutation):
+        directory = self.root / "shim"
+        directory.mkdir()
+        shim = directory / "git"
+        shim.write_text(
+            "#!/bin/sh\n"
+            f'PATH="{self.env["PATH"]}"\n'
+            'case " $* " in *" ls-files "*) ;; *) exec git "$@";; esac\n'
+            f'count=$(($(cat "{directory}/count" 2>/dev/null || echo 0) + 1))\n'
+            f'echo "$count" > "{directory}/count"\n'
+            'git "$@"\n'
+            "status=$?\n"
+            f'if [ "$count" = {call} ]; then {mutation}; fi\n'
+            "exit $status\n")
+        shim.chmod(0o755)
+        self.env["PATH"] = f"{directory}:{self.env['PATH']}"
+
+    def test_a_file_changed_during_the_import_fails_it(self):
+        self.shim_git(4, f'echo later >> "{self.source}/kept"')
+        self.assertEqual(self.import_tree(code=1)["error"]["code"], "source_changed")
+        self.assertEqual(self.call("inspect", "live", code=1)["error"]["code"], "not_found")
+
+    def test_a_directory_replaced_by_a_link_is_not_followed(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "inside").write_text("private")
+        folder = self.source / "folder"
+        self.shim_git(3, f'mv "{folder}" "{self.root}/moved" && ln -s "{outside}" "{folder}"')
+        self.assertEqual(self.import_tree(code=1)["error"]["code"], "source_changed")
+        self.assertEqual([p for p in self.home.rglob("inside") if p.is_file()], [])
+
+    def test_a_file_removed_during_the_inventory_fails_the_import(self):
+        self.shim_git(3, f'rm "{self.source}/kept"')
+        self.assertEqual(self.import_tree(code=1)["error"]["code"], "source_changed")
+
+    def test_a_present_sparse_entry_removed_during_the_import_fails_it(self):
+        self.git("update-index", "--skip-worktree", "kept")
+        self.shim_git(3, f'rm "{self.source}/kept"')
+        self.assertEqual(self.import_tree(code=1)["error"]["code"], "source_changed")
+
+    def test_a_nested_repository_replaced_between_the_passes_fails_the_import(self):
+        nested = self.source / "nested"
+        nested.mkdir()
+        subprocess.run(["git", "init", "-q", nested], env=self.env, check=True)
+        self.shim_git(4, f'mv "{nested}" "{self.root}/first" && git init -q "{nested}"')
+        self.assertEqual(self.import_tree(code=1)["error"]["code"], "source_changed")
+
+    def test_an_untracked_file_replaced_by_a_directory_fails_the_import(self):
+        (self.source / "untracked").write_text("new\n")
+        self.shim_git(3, f'rm "{self.source}/untracked" && mkdir "{self.source}/untracked"')
+        self.assertEqual(self.import_tree(code=1)["error"]["code"], "source_changed")
+
+    def test_a_nested_repository_mode_change_between_the_passes_fails_the_import(self):
+        nested = self.source / "nested"
+        nested.mkdir()
+        subprocess.run(["git", "init", "-q", nested], env=self.env, check=True)
+        nested.chmod(0o755)
+        self.shim_git(4, f'chmod 700 "{nested}"')
+        self.assertEqual(self.import_tree(code=1)["error"]["code"], "source_changed")
+
+    def test_global_case_insensitive_excludes_are_honoured(self):
+        home = self.root / "user"
+        home.mkdir()
+        (home / ".gitconfig").write_text(f"[core]\n\tignoreCase = true\n\texcludesFile = {home}/excludes\n")
+        (home / "excludes").write_text("SECRET\n")
+        (self.source / "secret").write_text("private")
+        self.env["HOME"] = str(home)
+        workspace = Path(self.import_tree()["workspace_path"])
+        self.assertFalse((workspace / "secret").exists())
+
+    def test_hard_linked_files_are_rejected(self):
+        outside = self.root / "outside"
+        outside.write_text("shared")
+        for name, source in (("inside", self.source / "kept"), ("outside", outside)):
+            with self.subTest(name=name):
+                os.link(source, self.source / "alias")
+                self.assertEqual(self.import_tree(code=1)["error"]["code"], "unsafe_path")
+                (self.source / "alias").unlink()
+
+    def test_an_ignored_broken_link_in_place_of_a_directory_omits_its_files(self):
+        shutil.rmtree(self.source / "folder")
+        (self.source / ".git/info/exclude").write_text("/folder\n")
+        for name, target in (("dangling", "nowhere"), ("loop", "folder")):
+            with self.subTest(name=name):
+                (self.source / "folder").symlink_to(target)
+                workspace = Path(self.import_tree(name)["workspace_path"])
+                self.assertFalse(os.path.lexists(workspace / "folder"))
+                (self.source / "folder").unlink()
+
+    def test_a_selected_global_configuration_is_honoured(self):
+        (self.root / "excludes").write_text("secret\n")
+        (self.root / "selected").write_text(f"[core]\n\texcludesFile = {self.root}/excludes\n")
+        (self.source / "secret").write_text("private")
+        self.env["GIT_CONFIG_GLOBAL"] = str(self.root / "selected")
+        workspace = Path(self.import_tree()["workspace_path"])
+        self.assertFalse((workspace / "secret").exists())
+
+    def test_a_file_replaced_by_a_nested_repository_matches_the_staged_gitlink(self):
+        nested = self.source / "kept"
+        nested.unlink()
+        for command in (["init", "-q", str(nested)],
+                        ["-C", str(nested), "-c", "user.name=test", "-c", "user.email=test@invalid",
+                         "commit", "-q", "--allow-empty", "-m", "nested"]):
+            subprocess.run(["git", *command], env=self.env, check=True)
+        (nested / "private").write_text("private")
+        first = self.import_tree("first")
+        self.assertEqual(list((Path(first["workspace_path"]) / "kept").iterdir()), [])
+        subprocess.run(["git", "-C", str(self.source), "add", "kept"], env=self.env, check=True)
+        self.assertEqual(self.import_tree("second")["archive_sha256"], first["archive_sha256"])
+
+    def test_the_default_global_ignore_file_is_honoured(self):
+        config = self.root / "config"
+        (config / "git").mkdir(parents=True)
+        (config / "git/ignore").write_text("secret\n")
+        (self.source / "secret").write_text("private")
+        self.env["XDG_CONFIG_HOME"] = str(config)
+        workspace = Path(self.import_tree()["workspace_path"])
+        self.assertFalse((workspace / "secret").exists())
+
+    def test_listed_repository_metadata_is_not_copied(self):
+        (self.source / "xgit").mkdir()
+        (self.source / "xgit/config").write_text("listed\n")
+        self.git("add", "xgit/config")
+        index = self.source / ".git/index"
+        content = index.read_bytes()[:-20].replace(b"xgit/config", b".git/config")
+        index.write_bytes(content + hashlib.sha1(content).digest())
+        self.assertIn(self.import_tree(code=1)["error"]["code"], ("unsafe_path", "tool"))
+        self.assertEqual(self.call("inspect", "live", code=1)["error"]["code"], "not_found")
+
+    def test_a_repository_without_commits_is_imported(self):
+        shutil.rmtree(self.source / ".git")
+        self.git("init", "-q")
+        self.git("add", "kept")
+        report = self.import_tree()
+        self.assertEqual(report["revision"], "")
+        self.assertEqual((Path(report["workspace_path"]) / "kept").read_bytes(), (self.source / "kept").read_bytes())
+
+    def test_a_directory_replaced_by_a_file_is_imported_as_a_file(self):
+        shutil.rmtree(self.source / "folder")
+        (self.source / "folder").write_text("now a file\n")
+        workspace = Path(self.import_tree()["workspace_path"])
+        self.assertEqual((workspace / "folder").read_text(), "now a file\n")
+
+    def test_repository_configuration_cannot_run_programs(self):
+        hook = self.root / "hook"
+        hook.write_text(f'#!/bin/sh\ntouch "{self.root}/ran"\n')
+        hook.chmod(0o755)
+        subprocess.run(["git", "-C", str(self.source), "config", "core.fsmonitor", str(hook)], env=self.env, check=True)
+        self.import_tree()
+        self.assertFalse((self.root / "ran").exists())
+
+    def test_state_without_a_source_mode_reads_as_an_archive(self):
+        self.call("prepare", "--source", self.source, "--rev", "HEAD", "--name", "committed")
+        self.call("fork", "committed", "--name", "old")
+        run = self.call("exec", "old", "--", "true")["run"]
+        record = self.home / "v1/inputs" / run["run_id"] / "record"
+        data = json.loads(record.read_text())
+        del data["source_mode"]
+        record.write_text(json.dumps(data))
+        self.assertEqual(self.call("replay", run["run_id"], "--name", "again")["source_mode"], "git_archive")
+
+    def test_exactly_one_source_selection_is_required(self):
+        prepare = ["prepare", "--source", self.source, "--name", "bad"]
+        for flags in [(), ("--rev", "HEAD", "--working-tree"), ("--working-tree", "--working-tree")]:
+            with self.subTest(flags=flags):
+                self.assertEqual(self.call(*prepare, *flags, code=2)["error"]["code"], "usage")
+        self.call("exec", "bad", "--working-tree", "--", "true", code=2)
 
 
 class Admission(ClientCase):

@@ -3,8 +3,8 @@
 Forkable local execution environments for coding agents. The project targets
 Linux and uses [Blood](https://github.com/anomalyco/blood).
 
-The native Linux CLI prepares Git archives, forks writable directories
-and replays commands from saved inputs. Directory copies are the default
+The native Linux CLI imports Git archives or working trees, forks writable
+directories and replays commands from saved inputs. Directory copies are the default
 and do not isolate processes or access to the host. On Linux x86-64,
 Firecracker and the experimental direct KVM backend restore full guest
 checkpoints. Use trusted workloads only.
@@ -32,15 +32,18 @@ sangulum gc --dry-run --json
 ```
 
 Edit the branch's `workspace_path` directly. Append `-- COMMAND ...` to
-`prepare` for a one-time setup. Git archive attributes apply, including
-`export-ignore` and `export-subst`; submodule contents are excluded.
+`prepare` for a one-time setup. `--rev` imports a commit and respects
+Git archive attributes, including `export-ignore` and `export-subst`. Use
+`--working-tree` instead to import the files as they are now, with uncommitted
+edits and without ignored files. Submodule contents are excluded either way.
 Use `sangulum replay RUN_ID --name fresh --json` to repeat an `exec` from
 its input. `sangulum diff dev saved --json` compares the two workspaces.
 Only `export` writes a patch, and applying it is up to the caller.
 
-A command inherits your environment, including any tokens in it. Add
-`--clean-env` to drop them and `--timeout SECONDS` to stop a command that hangs.
-See [restricting a command](docs/cli-v1.md#restricting-a-command).
+A command inherits your environment, including any tokens in it, and can reach
+your files. Add `--sandbox` to hide your home, the checkout and the network,
+or `--clean-env` to drop only the variables. `--timeout SECONDS` stops a command
+that hangs. See [restricting a command](docs/cli-v1.md#restricting-a-command).
 
 Each execution stores a copy of the workspace and private roots. Use
 `gc --collect` to reclaim unreferenced inputs after dropping trials. Named

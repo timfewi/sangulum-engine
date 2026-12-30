@@ -1,0 +1,107 @@
+namespace sangulum
+
+test "a path below a system path cannot be hidden from the sandbox" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let policy = ExecPolicy { clean_env: true, sandbox: "offline" }
+        let refused = try {
+            require_hidden("/etc", policy)?
+            ""
+        } catch {
+            Problem { code, message } => code,
+            std.sys.IoError { .. } => "io",
+        }
+        assert refused == "sandbox_layout"
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        require_hidden(tmp.path(), policy)?
+    }
+}
+
+test "bind mounts of a state path below a system path are detected" {
+    let table: Vec<Mount> = [
+        Mount { id: "100", parent: "0", device: "0:1", root: "/", point: "/" },
+        Mount { id: "101", parent: "100", device: "0:2", root: "/@usr", point: "/usr" },
+        Mount { id: "102", parent: "100", device: "0:2", root: "/@usr/local/private", point: "/mnt/private" },
+        Mount { id: "103", parent: "100", device: "0:3", root: "/@home", point: "/home" },
+        Mount { id: "104", parent: "100", device: "0:3", root: "/@home/user/state", point: "/etc/alias" },
+    ]
+    assert shows(table, "/usr", "/mnt/private/state")?
+    assert shows(table, "/etc", "/home/user/state/v1")?
+    assert !shows(table, "/usr", "/home/user/state")?
+    assert !shows(table, "/etc", "/home/user/other")?
+}
+
+test "mounts of a part of a protected tree are detected" {
+    let table: Vec<Mount> = [
+        Mount { id: "105", parent: "0", device: "0:1", root: "/", point: "/" },
+        Mount { id: "106", parent: "105", device: "0:3", root: "/@home", point: "/home" },
+        Mount { id: "107", parent: "105", device: "0:3", root: "/@home/user/.ssh", point: "/etc/alias" },
+        Mount { id: "108", parent: "106", device: "0:4", root: "/disk", point: "/home/user/disk" },
+        Mount { id: "109", parent: "105", device: "0:4", root: "/disk/photos", point: "/usr/photos" },
+    ]
+    assert shows(table, "/etc", "/home/user")?
+    assert shows(table, "/usr", "/home/user")?
+    assert !shows(table, "/etc", "/home/other")?
+    assert !visible_below(table, "/home/user")?.is_empty()
+    assert visible_below(table, "/home/user/disk")?.is_empty()
+}
+
+test "a tree is found through a bind mount but an ancestor of it is not inside" {
+    let table: Vec<Mount> = [
+        Mount { id: "110", parent: "0", device: "0:1", root: "/", point: "/" },
+        Mount { id: "111", parent: "110", device: "0:3", root: "/@home", point: "/home" },
+        Mount { id: "112", parent: "110", device: "0:3", root: "/@home/user/state/data/workspace", point: "/mnt/alias" },
+        Mount { id: "113", parent: "110", device: "0:5", root: "/", point: "/proc" },
+        Mount { id: "114", parent: "110", device: "0:5", root: "/", point: "/mnt/processes" },
+    ]
+    assert lies_within(table, "/mnt/alias", "/home/user/state/data")?
+    assert lies_within(table, "/home/user/state/data/home", "/home/user/state/data")?
+    assert !lies_within(table, "/home/user", "/home/user/state/data")?
+    assert shows(table, "/proc", "/mnt/processes")?
+    assert !shows(table, "/proc", "/mnt/alias")?
+}
+
+test "a mount covered by a later mount does not hide the branch" {
+    let table: Vec<Mount> = [
+        Mount { id: "1", parent: "0", device: "0:1", root: "/", point: "/" },
+        Mount { id: "2", parent: "1", device: "0:2", root: "/unrelated", point: "/tools/bin" },
+        Mount { id: "3", parent: "1", device: "0:3", root: "/state/data/workspace", point: "/tools" },
+        Mount { id: "4", parent: "1", device: "0:4", root: "/", point: "/stack" },
+        Mount { id: "5", parent: "4", device: "0:5", root: "/top", point: "/stack" },
+    ]
+    assert lies_within(table, "/tools/bin/bwrap", "/tools")?
+    assert located(table, "/tools/bin/bwrap")?.root == "/state/data/workspace/bin/bwrap"
+    assert located(table, "/stack/file")?.root == "/top/file"
+}
+
+test "descendant mounts hidden by a later mount are ignored" {
+    let table: Vec<Mount> = [
+        Mount { id: "1", parent: "0", device: "0:1", root: "/", point: "/" },
+        Mount { id: "2", parent: "1", device: "0:3", root: "/@home", point: "/home" },
+        Mount { id: "3", parent: "1", device: "0:3", root: "/@home/user/keys", point: "/etc/ssl/private" },
+        Mount { id: "4", parent: "1", device: "0:4", root: "/", point: "/etc/ssl" },
+    ]
+    assert !shows(table, "/etc", "/home/user")?
+    assert visible_below(table, "/etc")?.len() == 1
+}
+
+test "a root mounted from a subvolume still contains its directories" {
+    let table: Vec<Mount> = [Mount { id: "1", parent: "0", device: "0:1", root: "/@", point: "/" }]
+    assert located(table, "/")?.root == "/@"
+    assert located(table, "/usr")?.root == "/@/usr"
+    assert shows(table, "/usr", "/")?
+}
+
+test "policies without a sandbox keep their encoding and completion keys" {
+    let policy = ExecPolicy { clean_env: true, timeout_s: 5 }
+    assert std.json.encode(policy) == "{\"clean_env\":true,\"pass_env\":[],\"timeout_s\":5}"
+    let record = Capture {
+        run: Run {
+            run_id: "00000000-0000-4000-8000-000000000001", argv: ["true"], result: "success",
+            exit_code: .Some(0), started_at_ns: 0, stdout_path: "/out", stderr_path: "/err",
+            input_id: "00000000-0000-4000-8000-000000000001", policy,
+        },
+        source_id: "source", parent_id: "parent", revision: "revision", archive_sha256: "archive", data: "/data",
+    }
+    assert completion_key(record) == .Some("e4e422f5f0faaecda075cbc4f815efe0bb37046b6610b26d84db2b7006fcba0f")
+}

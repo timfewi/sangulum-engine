@@ -123,7 +123,13 @@ priv fn git_command(cwd: str) -> std.sys.Command needs { std.sys.Env } {
 
 priv fn import_commit(home: str, req: Request, root: str, mut report: Report)
     needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem, std.sys.IoError } {
-    let git = git_command(std.sys.Fs.resolve(req.source)?)
+    let source = std.sys.Fs.resolve(req.source)?
+    if req.working_tree {
+        report.revision = head_revision(source)?
+        import_working_tree(home, req, source, root, mut report)?
+        return
+    }
+    let git = git_command(source)
     git.args = ["rev-parse", "--verify", "--end-of-options", "${req.rev}^{commit}"]
     report.revision = tool(git)?
     let estimate: u64 = 0
@@ -190,6 +196,8 @@ priv fn create(home: str, id: str, req: Request) -> Report
         if parent.backend == "directory" { require_roots(source)? }
         report.revision = parent.revision.clone()
         report.archive_sha256 = parent.archive_sha256.clone()
+        report.source_mode = parent.source_mode.clone()
+        report.source_limits = source_limits(parent.source_mode)
         if req.operation == "checkpoint" {
             if parent.kind != "branch" {
                 fail problem("not_branch", "checkpoint requires a writable branch")

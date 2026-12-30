@@ -1,0 +1,334 @@
+namespace sangulum
+
+priv struct WorkingFile {
+    path: str,
+    info: std.sys.Stat,
+}
+
+priv fn configured(source: str, kind: str, key: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let git = std.sys.command("git")
+    git.cwd = source.clone()
+    let env = environment(Map.new(), source)
+    for (name, value) in std.sys.Env.vars() {
+        if name.starts_with("GIT_CONFIG_") {
+            env.push("$name=$value")
+        }
+    }
+    git.env = .Some(env)
+    git.args = ["config", "--type=$kind", "--null", "--get", key.clone()]
+    let output = std.sys.Process.run_status(git)?
+    let code = status(output.status)
+    if code == 1 {
+        return .None
+    }
+    if code != 0 {
+        fail problem("tool", "git: ${output.stderr.trim()}")
+    }
+    let fields = output.stdout.split("\0")
+    .Some(fields[0].clone())
+}
+
+priv fn head_revision(source: str) -> str
+    needs { std.sys.Env, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let git = git_command(source)
+    git.args = ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]
+    let head = std.sys.Process.run_status(git)?
+    let code = status(head.status)
+    if code == 0 {
+        return head.stdout.trim()
+    }
+    if code == 1 {
+        git.args = ["symbolic-ref", "--quiet", "HEAD"]
+        let branch = tool(git)?
+        git.args = ["show-ref", "--verify", "--quiet", branch]
+        if status(std.sys.Process.run_status(git)?.status) == 1 {
+            return ""
+        }
+    }
+    fail problem("tool", "git: cannot resolve HEAD ${head.stderr.trim()}")
+}
+
+priv fn list_files(source: str, selection: Vec<str>) -> Vec<str>
+    needs { std.sys.Env, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let git = git_command(source)
+    git.args = ["-c", "core.fsmonitor=false"]
+    if configured(source, "path", "core.excludesFile")? is .Some(path) {
+        git.args.push("-c")
+        git.args.push("core.excludesFile=$path")
+    }
+    if configured(source, "bool", "core.ignoreCase")? is .Some(value) {
+        git.args.push("-c")
+        git.args.push("core.ignoreCase=$value")
+    }
+    git.args.push("ls-files")
+    git.args.push("-z")
+    for word in selection {
+        git.args.push(word.clone())
+    }
+    let output = std.sys.Process.run_status(git)?
+    if status(output.status) != 0 {
+        fail problem("tool", "git: ${output.stderr.trim()}")
+    }
+    let paths: Vec<str> = []
+    for field in output.stdout.split("\0") {
+        if !field.is_empty() {
+            paths.push(field.clone())
+        }
+    }
+    paths
+}
+
+priv fn behind_link(source: str, path: str) -> bool needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let parts = path.split("/")
+    let current = source.clone()
+    let index: u64 = 0
+    while index + 1 < parts.len() {
+        current = "$current/${parts[index]}"
+        if !std.sys.Fs.exists(current)? {
+            return false
+        }
+        let info = std.sys.Fs.lstat(current) catch {
+            std.sys.IoError { path: missing, kind } => {
+                if kind is .NotFound {
+                    fail problem("source_changed", "removed during the import: $missing")
+                }
+                fail std.sys.IoError { path: missing, kind }
+            },
+        }
+        if info.kind is .Symlink {
+            return true
+        }
+        index += 1
+    }
+    false
+}
+
+priv fn working_tree_files(source: str) -> Vec<WorkingFile>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let deleted: Map<str, bool> = Map.new()
+    for path in list_files(source, ["--deleted"])? {
+        deleted.insert(path.clone(), true)
+    }
+    let repositories: Map<str, bool> = Map.new()
+    let tracked: Map<str, bool> = Map.new()
+    for entry in list_files(source, ["-t", "--stage"])? {
+        let fields = entry.split("\t")
+        let header = fields[0]
+        let path = entry[header.len() + 1..entry.len()].clone()
+        tracked.insert(path.clone(), true)
+        if header.starts_with("S ") && !std.sys.Fs.exists("$source/$path")? {
+            deleted.insert(path.clone(), true)
+        }
+        if header[2..header.len()].starts_with("160000 ") {
+            repositories.insert(path, true)
+        }
+    }
+    let listed: Vec<str> = []
+    for entry in list_files(source, ["--cached", "--others", "--exclude-standard"])? {
+        if entry.ends_with("/") {
+            let path = entry[0..entry.len() - 1].clone()
+            repositories.insert(path.clone(), true)
+            listed.push(path)
+        } else {
+            listed.push(entry.clone())
+        }
+    }
+    listed.sort()
+    listed.dedup()
+    let files: Vec<WorkingFile> = []
+    for path in listed {
+        for part in path.split("/") {
+            if part.lower() == ".git" {
+                fail problem("unsafe_path", "Git listed repository metadata: $path")
+            }
+        }
+        let full = "$source/$path"
+        if behind_link(source, path)? {
+            continue
+        }
+        if !std.sys.Fs.exists(full)? {
+            if deleted.contains(path) {
+                continue
+            }
+            fail problem("source_changed", "removed during the import: $path")
+        }
+        let info = std.sys.Fs.lstat(full) catch {
+            std.sys.IoError { path: missing, kind } => {
+                if kind is .NotFound {
+                    fail problem("source_changed", "removed during the import: $path")
+                }
+                fail std.sys.IoError { path: missing, kind }
+            },
+        }
+        if info.kind is .Dir && !repositories.contains(path) {
+            if !tracked.contains(path) {
+                fail problem("source_changed", "replaced during the import: $path")
+            }
+            if !std.sys.Fs.exists("$full/.git")? {
+                continue
+            }
+        }
+        if info.kind is .File && info.nlink > 1 {
+            fail problem("unsafe_path", "hard-linked file in the working tree: $path")
+        }
+        files.push(WorkingFile { path: path.clone(), info })
+    }
+    files
+}
+
+priv fn copy_file(from: str, to: str, info: std.sys.Stat, mut hash: std.crypto.Sha256, mut buffer: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(from, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw = std.os.Fd.borrow(fd).raw_fd()
+    if std.sys.Fs.read_link("/proc/self/fd/$raw")? != from || std.sys.Fs.stat_fd(fd)? != info {
+        fail problem("source_changed", "file changed before reading: $from")
+    }
+    let executable = (info.mode & 73) != 0
+    hash.update("f:$executable:${info.len}:")
+    let out = std.sys.Fs.open(to, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move out)
+    let total: u64 = 0
+    loop {
+        buffer.clear()
+        let count = std.sys.Fs.read_some(fd, mut buffer)?
+        if count == 0 {
+            break
+        }
+        total += count
+        if total > info.len {
+            fail problem("source_changed", "file grew while reading: $from")
+        }
+        hash.update(buffer.view_of())
+        std.sys.Fs.write_all(out, buffer.view_of())?
+    }
+    if total != info.len || std.sys.Fs.stat_fd(fd)? != info {
+        fail problem("source_changed", "file changed while reading: $from")
+    }
+    std.sys.set_file_mode(out, if executable { 493 } else { 420 })?
+}
+
+priv fn read_pinned_link(from: str, info: std.sys.Stat) -> str
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(std.path.parent(from) ?? "/", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw = std.os.Fd.borrow(fd).raw_fd()
+    let pinned = "/proc/self/fd/$raw/${std.path.file_name(from) ?? ""}"
+    if std.sys.Fs.lstat(pinned)? != info {
+        fail problem("source_changed", "link changed before reading: $from")
+    }
+    let target = std.sys.Fs.read_link(pinned)?
+    if std.sys.Fs.lstat(pinned)? != info {
+        fail problem("source_changed", "link changed while reading: $from")
+    }
+    target
+}
+
+priv fn parents(files: Vec<WorkingFile>) -> Map<str, bool> {
+    let found: Map<str, bool> = Map.new()
+    for file in files {
+        let parent = std.path.parent(file.path) ?? ""
+        while !parent.is_empty() && !found.contains(parent) {
+            found.insert(parent.clone(), true)
+            parent = std.path.parent(parent) ?? ""
+        }
+    }
+    found
+}
+
+priv fn copy_working_tree(source: str, workspace: str, files: Vec<WorkingFile>) -> str
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let filled = parents(files)
+    let hash = std.crypto.Sha256.new()
+    hash.update("sangulum-working-tree-v1\0")
+    let buffer = std.bytes.Bytes.with_capacity(65536)
+    for file in files {
+        if file.info.kind is .Symlink {
+            continue
+        }
+        let to = "$workspace/${file.path}"
+        match file.info.kind {
+            .Dir => {
+                if !filled.contains(file.path) {
+                    hash.update("${file.path.len()}:${file.path}d:")
+                }
+                std.sys.Fs.make_dir_all(to)?
+            },
+            .File => {
+                hash.update("${file.path.len()}:${file.path}")
+                std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
+                copy_file("$source/${file.path}", to, file.info, mut hash, mut buffer)?
+            },
+            _ => fail problem("unsafe_path", "special file in the working tree: ${file.path}"),
+        }
+    }
+    for file in files {
+        if !(file.info.kind is .Symlink) {
+            continue
+        }
+        let to = "$workspace/${file.path}"
+        let parent = std.path.parent(to) ?? "/"
+        std.sys.Fs.make_dir_all(parent)?
+        if std.sys.Fs.resolve(parent)? != parent {
+            fail problem("unsafe_path", "link behind a link: ${file.path}")
+        }
+        let target = read_pinned_link("$source/${file.path}", file.info)?
+        hash.update("${file.path.len()}:${file.path}l:${target.len()}:$target")
+        std.sys.Fs.symlink(target, to)?
+    }
+    let result = ""
+    std.enc.push_hex(mut result, hash.finish(), 32)
+    result
+}
+
+priv fn require_unchanged(source: str, files: Vec<WorkingFile>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let now = working_tree_files(source)?
+    if now.len() != files.len() {
+        fail problem("source_changed", "files were added or removed during the import")
+    }
+    for i in 0..now.len() {
+        let same = if files[i].info.kind is .Dir {
+            now[i].info.kind is .Dir && now[i].info.inode == files[i].info.inode && now[i].info.dev == files[i].info.dev
+                && now[i].info.mode == files[i].info.mode
+        } else {
+            now[i].info == files[i].info
+        }
+        if now[i].path != files[i].path || !same {
+            fail problem("source_changed", "changed during the import: ${files[i].path}")
+        }
+    }
+}
+
+priv fn copy_inventory(source: str, workspace: str, files: Vec<WorkingFile>) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    copy_working_tree(source, workspace, files) catch {
+        std.sys.IoError { path, kind } => {
+            if kind is .NotFound {
+                fail problem("source_changed", "removed during the import: $path")
+            }
+            require_unchanged(source, files)?
+            fail std.sys.IoError { path, kind }
+        },
+        _ => ?,
+    }
+}
+
+priv fn import_working_tree(home: str, req: Request, source: str, root: str, mut report: Report)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { Problem, std.sys.IoError } {
+    report.source_mode = "git_working_tree"
+    report.source_limits = source_limits(report.source_mode)
+    let files = working_tree_files(source)?
+    if req.slot.is_some() {
+        let sizes: Vec<str> = []
+        for file in files {
+            sizes.push(if file.info.kind is .Dir { "-" } else { "${file.info.len}" })
+        }
+        plan_writes(home, req, import_estimate(std.text.join(sizes, "\n"))?)?
+    }
+    let workspace = "$root/data/workspace"
+    report.archive_sha256 = copy_inventory(source, workspace, files)?
+    require_unchanged(source, files)?
+    validate_tree(workspace)?
+}

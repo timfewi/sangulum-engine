@@ -67,9 +67,9 @@ priv fn help() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "kvm-boot", "Experimental x86-64 Linux boot and shutdown diagnostic")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "kvm-disk", "Experimental x86-64 Linux private disk and command diagnostic")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "kvm-restore", "Experimental x86-64 Linux full checkpoint and fork diagnostic")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "prepare", "--source DIR --rev REV --name BASE [--backend directory|firecracker|kvm] [--recipe blood-v1 --package DIR --reuse MODE | [--clean-env [--pass-env NAME]...] [--timeout SEC] -- SETUP...]")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "prepare", "--source DIR (--rev REV | --working-tree) --name BASE [--backend directory|firecracker|kvm] [--recipe blood-v1 --package DIR --reuse MODE | RESTRICTIONS -- SETUP...]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "fork", "BASE --name BRANCH [--copy auto|full] [--backend TYPE]")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "exec", "BRANCH [--backend directory|firecracker|kvm] [--clean-env [--pass-env NAME]...] [--timeout SEC] -- COMMAND [ARG...]")
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "exec", "BRANCH [--backend directory|firecracker|kvm] [RESTRICTIONS] -- COMMAND [ARG...]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "inspect", "NAME [--backend TYPE]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "drop", "BRANCH [--backend TYPE]")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "checkpoint", "BRANCH --name BASE [--backend TYPE]")
@@ -79,7 +79,7 @@ priv fn help() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "export", "[LEFT] RIGHT --output FILE")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "replay", "RUN_ID --name BRANCH")
     let _ = cli.sub(mut spec, cli.ROOT_CMD, "gc", "--dry-run|--collect [--expire BASE]")
-    spec = cli.with_after_help(move spec, "Set SANGULUM_HOME to a private absolute directory. Use --json before -- for JSON v1. The kvm backend is experimental.")
+    spec = cli.with_after_help(move spec, "Restrictions: [--clean-env | --sandbox [--allow-net] [--allow-read PATH]...] [--pass-env NAME]... [--timeout SEC]. Set SANGULUM_HOME to a private absolute directory. Use --json before -- for JSON v1. The kvm backend is experimental.")
     let versioned = cli.with_version(move spec, "sangulum 0.1.0")
     if !std.os.args().is_empty() {
         let _ = cli.match_env_bytes(versioned.clone()) catch {
@@ -175,6 +175,7 @@ priv fn dispatch(args: Vec<str>) -> u8
             }
         }
         let home = state_home(req.source)?
+        require_policy_layout(home, req)?
         let mode: std.sys.Fs.Lock.Kind = if op == "gc" { .Exclusive } else { .Shared }
         let .Some(lease) = std.sys.Fs.try_lock_path("$home/catalog", mode)? else {
             fail problem("busy", "state is in use; retry after active operations finish")
@@ -231,7 +232,10 @@ priv fn render(report: Report) -> str {
     if report.vm is .Some(vm) {
         text.push("\n${report.backend}: ${vm.format}, stopped, sequence ${vm.sequence}")
     }
-    if report.operation == "prepare" {
+    if report.operation == "prepare" && report.source_mode == "git_working_tree" {
+        let base = if report.revision.is_empty() { "a repository without commits" } else { report.revision.clone() }
+        text.push("\nGit working tree on $base: ignored files and submodule contents excluded")
+    } else if report.operation == "prepare" {
         text.push("\nGit archive ${report.revision}: export attributes apply; submodule contents excluded")
     }
     if !report.replay_of.is_empty() {

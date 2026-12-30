@@ -8,8 +8,9 @@ for the public contract and the [Justfile](Justfile) for all commands.
 
 - Keep the engine local and independent of model providers. Tuning policy
   and hosted integrations belong in clients.
-- Directory copies do not isolate anything. Only the VM backends run commands
-  in a guest. Keep the two distinct in code, output and docs.
+- Directory copies do not isolate anything. `--sandbox` restricts one command
+  with Linux namespaces, and only the VM backends run commands in a guest. Keep
+  the three distinct in code, output and docs.
 - JSON v1 is public. Change `src/contract.blood`, `docs/cli-v1.md` and the
   tests together.
 - Child processes inherit locks. Close descriptors and never unlock
@@ -19,7 +20,7 @@ for the public contract and the [Justfile](Justfile) for all commands.
 ## Code map
 
 - `src/main.blood`: options, dispatch and output
-- `src/execution/`: runner, replay, evidence and admission limits
+- `src/execution/`: runner, sandbox, replay, evidence and admission limits
 - `src/storage/`: named objects, locks, Git snapshots, diffs and GC
 - `src/builds/`: shared build recipes, jobs and artifact cache
 - `src/vm/`: guest protocol, Firecracker and direct KVM (`kvm/`, `native/kvm.c`)

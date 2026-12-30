@@ -1,0 +1,264 @@
+namespace sangulum
+
+priv fn sandbox_visible(network: bool) -> Vec<str> {
+    let visible: Vec<str> = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/nix/store", "/run/current-system"]
+    if network {
+        visible.push("/run/systemd/resolve")
+    }
+    visible
+}
+
+priv struct Mount {
+    id: str,
+    parent: str,
+    device: str,
+    root: str,
+    point: str,
+}
+
+priv fn unescaped(field: str) -> str {
+    field.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+}
+
+priv fn mount_table() -> Vec<Mount> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let table: Vec<Mount> = []
+    let text = std.sys.Fs.read_text("/proc/self/mountinfo") catch {
+        std.Malformed { .. } => fail problem("sandbox_layout", "cannot read the mount table"),
+        _ => ?,
+    }
+    for line in text.lines() {
+        let fields = line.split(" ")
+        if fields.len() < 5 {
+            fail problem("sandbox_layout", "cannot read the mount table")
+        }
+        table.push(Mount {
+            id: fields[0].clone(), parent: fields[1].clone(), device: fields[2].clone(),
+            root: unescaped(fields[3]), point: unescaped(fields[4]),
+        })
+    }
+    table
+}
+
+priv fn below(path: str, root: str) -> bool {
+    path == root || root == "/" || path.starts_with("$root/")
+}
+
+priv fn mounted_over(table: Vec<Mount>, move current: Mount, point: str) -> Mount {
+    loop {
+        let moved = for mount in table {
+            if mount.parent == current.id && mount.id != current.id && mount.point == point {
+                current = mount.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !moved {
+            return current
+        }
+    }
+}
+
+priv fn base_mount(table: Vec<Mount>) -> Mount fails { Problem } {
+    for mount in table {
+        if mount.point != "/" {
+            continue
+        }
+        let stacked = false
+        for other in table {
+            if other.id == mount.parent && other.id != mount.id && other.point == "/" {
+                stacked = true
+            }
+        }
+        if !stacked {
+            return mount.clone()
+        }
+    }
+    fail problem("sandbox_layout", "cannot find the root mount")
+}
+
+priv fn located(table: Vec<Mount>, path: str) -> Mount fails { Problem } {
+    let found = mounted_over(table, move base_mount(table)?, "/")
+    let prefix = ""
+    for part in path.split("/") {
+        if part.is_empty() {
+            continue
+        }
+        prefix = "$prefix/$part"
+        found = mounted_over(table, move found, prefix)
+    }
+    let tail = if found.point != "/" {
+        path[found.point.len()..path.len()].clone()
+    } else if path == "/" {
+        ""
+    } else {
+        path.clone()
+    }
+    let inner = if found.root == "/" { tail } else { "${found.root}$tail" }
+    Mount {
+        id: found.id.clone(), parent: found.parent.clone(), device: found.device.clone(),
+        root: if inner.is_empty() { "/" } else { inner }, point: path.clone(),
+    }
+}
+
+priv fn visible_below(table: Vec<Mount>, path: str) -> Vec<Mount> fails { Problem } {
+    let found: Vec<Mount> = []
+    for mount in table {
+        if mount.point != path && below(mount.point, path) && located(table, mount.point)?.id == mount.id {
+            found.push(mount.clone())
+        }
+    }
+    found
+}
+
+priv fn places(table: Vec<Mount>, path: str) -> Vec<Mount> fails { Problem } {
+    let found: Vec<Mount> = [located(table, path)?]
+    for mount in visible_below(table, path)? {
+        found.push(mount.clone())
+    }
+    found
+}
+
+priv fn shows(table: Vec<Mount>, shown: str, path: str) -> bool fails { Problem } {
+    let exposed = places(table, shown)?
+    for target in places(table, path)? {
+        for place in exposed {
+            if place.device == target.device && (below(target.root, place.root) || below(place.root, target.root)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn lies_within(table: Vec<Mount>, path: str, tree: str) -> bool fails { Problem } {
+    let outer = located(table, tree)?
+    for place in places(table, path)? {
+        if place.device == outer.device && below(place.root, outer.root) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn real_location(path: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !path.starts_with("/") {
+        fail problem("sandbox_layout", "expected an absolute path: $path")
+    }
+    let current = path.clone()
+    let rest = ""
+    while !std.sys.Fs.exists(current)? {
+        rest = "/${std.path.file_name(current) ?? ""}$rest"
+        current = std.path.parent(current) ?? "/"
+    }
+    std.path.normalize("${std.sys.Fs.resolve(current)?}$rest")
+}
+
+priv fn require_hidden(path: str, policy: ExecPolicy) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let place = real_location(path)?
+    let table = mount_table()?
+    for root in sandbox_visible(policy.sandbox == "network") {
+        if std.sys.Fs.exists(root)? && shows(table, std.sys.Fs.resolve(root)?, place)? {
+            fail problem("sandbox_layout", "$path or a part of it is reachable below $root, which the sandbox shows to commands")
+        }
+    }
+}
+
+priv fn require_layout(home: str, policy: ExecPolicy) needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    require_grants(home, policy)?
+    require_hidden(home, policy)?
+    let table = mount_table()?
+    if !visible_below(table, home)?.is_empty() {
+        fail problem("sandbox_layout", "a file system is mounted inside the state directory: $home")
+    }
+    if std.sys.Env.var("HOME") is .Some(real) && !real.is_empty() {
+        require_hidden(real, policy)?
+        if lies_within(table, real_location(real)?, home)? {
+            fail problem("sandbox_layout", "HOME lies inside the state directory: $real")
+        }
+    }
+}
+
+priv fn require_grants(home: str, policy: ExecPolicy) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let table = mount_table()?
+    for path in policy.allow_read {
+        if !std.sys.Fs.exists(path)? || !std.sys.Fs.exists(std.sys.Fs.resolve(path)?)? {
+            fail problem("missing_path", "--allow-read $path does not exist")
+        }
+        let target = std.sys.Fs.resolve(path)?
+        if shows(table, home, target)? || shows(table, "/proc", target)? || shows(table, "/dev", target)? {
+            fail problem("sandbox_layout", "--allow-read cannot overlap the state directory, /proc or /dev: $path")
+        }
+    }
+}
+
+priv fn seal_descriptors() -> bool needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list("/proc/self/fd")? {
+        let number = std.num.parse_u64(entry.name) ?? 0
+        if number < 3 {
+            continue
+        }
+        try {
+            std.sys.close_on_exec(number.to_i32())?
+        } catch {
+            std.os.Errno { code } => if code != std.os.EBADF {
+                return false
+            },
+        }
+    }
+    true
+}
+
+priv fn find_bwrap(home: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let .Some(found) = std.sys.which("bwrap", .AllowScripts) else {
+        fail problem("missing_tool", "cannot find bwrap on PATH; install bubblewrap")
+    }
+    if !found.starts_with("/") {
+        fail problem("missing_tool", "bwrap is only reachable through a relative PATH entry")
+    }
+    let bwrap = std.sys.Fs.resolve(found)?
+    if shows(mount_table()?, home, bwrap)? {
+        fail problem("missing_tool", "refusing bwrap from the state directory: $bwrap")
+    }
+    bwrap
+}
+
+priv fn sandbox_words(home: str, data: str, workspace: str, policy: ExecPolicy) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    require_layout(home, policy)?
+    let words: Vec<str> = [find_bwrap(home)?, "--die-with-parent", "--new-session", "--unshare-user", "--unshare-all"]
+    if policy.sandbox == "network" {
+        words.push("--share-net")
+    }
+    for path in sandbox_visible(policy.sandbox == "network") {
+        words.push("--ro-bind-try")
+        words.push(path.clone())
+        words.push(path.clone())
+    }
+    for word in ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"] {
+        words.push(word.clone())
+    }
+    for path in policy.allow_read {
+        let target = std.sys.Fs.resolve(path)?
+        words.push("--ro-bind")
+        words.push(target.clone())
+        words.push(target)
+    }
+    for word in ["--bind", data.clone(), data.clone(), "--chdir", workspace.clone(), "--"] {
+        words.push(word.clone())
+    }
+    words
+}
+
+priv fn probe_sandbox(words: Vec<str>) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let cmd = std.sys.command(words[0])
+    cmd.args = words.slice(1, words.len())
+    cmd.env = .Some(["LC_ALL=C"])
+    for word in ["/bin/sh", "-c", ":"] {
+        cmd.args.push(word.clone())
+    }
+    let output = std.sys.Process.run_status(cmd)?
+    if status(output.status) != 0 {
+        fail problem("sandbox_unavailable", "bubblewrap cannot start: ${output.stderr.trim()}")
+    }
+}

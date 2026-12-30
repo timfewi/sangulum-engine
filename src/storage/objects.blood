@@ -218,6 +218,18 @@ priv fn operate(home: str, req: Request) -> Report
     operate_locked(home, req)?
 }
 
+priv fn require_policy_layout(home: str, req: Request)
+    needs { std.sys.Env, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let policy = if req.operation == "replay" { load_capture(home, req.base)?.run.policy.clone() } else { req.policy.clone() }
+    if policy.sandbox.is_empty() {
+        return
+    }
+    require_layout(home, policy)?
+    if req.operation == "prepare" {
+        require_hidden(std.sys.Fs.resolve(req.source)?, policy)?
+    }
+}
+
 priv fn operate_locked(home: str, req: Request) -> Report
     needs { Kvm, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { std.sys.IoError, Problem } {
@@ -261,7 +273,7 @@ priv fn operate_locked(home: str, req: Request) -> Report
     if req.slot.is_some() { plan_snapshot(home, req, report)? }
     if vm_backend(report.backend) {
         if restricted(req.policy) {
-            fail problem("unsupported", "--clean-env and --timeout require the directory backend")
+            fail problem("unsupported", "command restrictions require the directory backend")
         }
         vm_run(home, req, mut report)?
         save(home, report)?

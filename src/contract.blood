@@ -37,6 +37,10 @@ priv struct ExecPolicy {
     clean_env: bool = false,
     pass_env: Vec<str> = [],
     timeout_s: u64 = 0,
+    @std.Json(omit_empty)
+    sandbox: str = "",
+    @std.Json(omit_empty)
+    allow_read: Vec<str> = [],
 }
 
 priv fn restricted(policy: ExecPolicy) -> bool { policy.clean_env || policy.timeout_s != 0 }
@@ -107,6 +111,7 @@ priv struct Request {
     base: str = "",
     source: str = "",
     rev: str = "",
+    working_tree: bool = false,
     copy: str = "",
     output: str = "",
     collect: bool = false,
@@ -118,6 +123,14 @@ priv struct Request {
     reuse: str = "",
     policy: ExecPolicy = ExecPolicy {},
     argv: Vec<str>,
+}
+
+priv fn source_limits(mode: str) -> Vec<str> {
+    if mode == "git_working_tree" {
+        ["ignored files excluded", "no submodule contents"]
+    } else {
+        ["export-ignore", "export-subst", "no submodule contents"]
+    }
 }
 
 priv fn reserved_variable(name: str) -> bool {
@@ -200,6 +213,10 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
         }
         return req
     }
+    let clean = false
+    let sandbox = false
+    let network = false
+    let runs = op == "exec" || op == "prepare"
     let i: u64 = 1
     if op != "prepare" && op != "capabilities" {
         let name = options.get_cloned(i) ?? ""
@@ -222,8 +239,23 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
     }
     while i < options.len() {
         let flag = options[i]
-        if flag == "--clean-env" && !req.policy.clean_env && (op == "exec" || op == "prepare") {
-            req.policy.clean_env = true
+        if op == "prepare" && flag == "--working-tree" && !req.working_tree {
+            req.working_tree = true
+            i += 1
+            continue
+        }
+        if runs && flag == "--clean-env" && !clean {
+            clean = true
+            i += 1
+            continue
+        }
+        if runs && flag == "--sandbox" && !sandbox {
+            sandbox = true
+            i += 1
+            continue
+        }
+        if runs && flag == "--allow-net" && !network {
+            network = true
             i += 1
             continue
         }
@@ -258,10 +290,13 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
             req.jobs = "$count"
         } else if op == "fork" && flag == "--copy" && req.copy.is_empty() && (value == "auto" || value == "full") {
             req.copy = value
-        } else if (op == "exec" || op == "prepare") && flag == "--pass-env" && valid_variable(value)
+        } else if runs && flag == "--allow-read" && value.starts_with("/") && value != "/"
+            && std.path.normalize(value) == value && !req.policy.allow_read.contains(value) {
+            req.policy.allow_read.push(value)
+        } else if runs && flag == "--pass-env" && valid_variable(value)
             && !reserved_variable(value) && !req.policy.pass_env.contains(value) {
             req.policy.pass_env.push(value)
-        } else if (op == "exec" || op == "prepare") && flag == "--timeout" && req.policy.timeout_s == 0 {
+        } else if runs && flag == "--timeout" && req.policy.timeout_s == 0 {
             let seconds = std.num.parse_u64(value) ?? 0
             if seconds == 0 || seconds > 604800 || value != "$seconds" {
                 fail problem("usage", "--timeout requires whole seconds from 1 to 604800")
@@ -278,20 +313,32 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
     if !valid_name(req.name) || req.name == req.base {
         fail problem("usage", "invalid or missing destination name")
     }
-    if op == "prepare" && (req.source.is_empty() || req.rev.is_empty()) {
-        fail problem("usage", "prepare requires --source DIR --rev REV --name BASE")
+    if op == "prepare" && (req.source.is_empty() || req.rev.is_empty() != req.working_tree) {
+        fail problem("usage", "prepare requires --source DIR, --rev REV or --working-tree, and --name BASE")
     }
     if op == "export" && req.output.is_empty() {
         fail problem("usage", "export requires --output FILE")
     }
+    if (network || !req.policy.allow_read.is_empty()) && !sandbox {
+        fail problem("usage", "--allow-net and --allow-read require --sandbox")
+    }
+    req.policy.clean_env = clean || sandbox
+    if sandbox {
+        req.policy.sandbox = if network { "network" } else { "offline" }
+    }
+    for name in req.policy.pass_env {
+        if sandbox && name.starts_with("LD_") {
+            fail problem("usage", "--sandbox does not take --pass-env $name, which would also load into bubblewrap")
+        }
+    }
     if !req.policy.pass_env.is_empty() && !req.policy.clean_env {
-        fail problem("usage", "--pass-env requires --clean-env")
+        fail problem("usage", "--pass-env requires --clean-env or --sandbox")
     }
     if restricted(req.policy) && op == "prepare" && !separated {
-        fail problem("usage", "--clean-env and --timeout require a setup command")
+        fail problem("usage", "command restrictions require a setup command")
     }
     if vm_backend(req.backend) && restricted(req.policy) {
-        fail problem("unsupported", "--clean-env and --timeout require the directory backend")
+        fail problem("unsupported", "command restrictions require the directory backend")
     }
     if vm_backend(req.backend) && (!req.recipe.is_empty() || !req.reuse.is_empty()) {
         fail problem("unsupported", "build policies require the directory backend")

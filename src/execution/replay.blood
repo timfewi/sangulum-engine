@@ -8,6 +8,7 @@ priv struct Capture {
     revision: str,
     archive_sha256: str,
     data: str,
+    source_mode: str = "git_archive",
 }
 
 priv fn capture(home: str, report: Report, run: Run) -> Capture {
@@ -15,6 +16,7 @@ priv fn capture(home: str, report: Report, run: Run) -> Capture {
         run: run.clone(), source_id: report.id.clone(), parent_id: report.parent_id.clone(),
         revision: report.revision.clone(), archive_sha256: report.archive_sha256.clone(),
         data: "${object_path(home, report.name, report.id)}/data",
+        source_mode: report.source_mode.clone(),
     }
 }
 
@@ -30,6 +32,9 @@ priv fn completion_key(record: Capture) -> Option<str> {
         record.archive_sha256.clone(), record.data.clone(), record.run.run_id.clone(),
         std.json.encode(record.run.argv), record.run.result.clone(), "$code",
     ]
+    if record.source_mode != "git_archive" {
+        fields.push(record.source_mode.clone())
+    }
     if restricted(record.run.policy) {
         fields.push(std.json.encode(record.run.policy))
     }
@@ -105,20 +110,25 @@ priv fn relocate(arg: str, original: str, fresh: str) -> str {
     arg.clone()
 }
 
+priv fn load_capture(home: str, id: str) -> Capture needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = "$home/inputs/$id/record"
+    if !valid_id(id) || !std.sys.Fs.exists(path)? {
+        fail problem("input_unavailable", "no complete input for run $id; check the ID and retention")
+    }
+    require_dir("$home/inputs/$id")?
+    require_dir("$home/inputs/$id/data")?
+    let text = read_text(path)?
+    std.json.decode<Capture>(text) catch {
+        std.json.Bad { .. } => fail problem("invalid_state", "unreadable recipe for run $id"),
+    }
+}
+
 priv fn replay(home: str, req: Request, data: str, mut report: Report)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { Problem, std.sys.IoError } {
     let id = req.base
     let input = "$home/inputs/$id"
-    if !std.sys.Fs.exists("$input/record")? {
-        fail problem("input_unavailable", "no complete input for run $id; check the ID and retention")
-    }
-    require_dir(input)?
-    require_dir("$input/data")?
-    let text = read_text("$input/record")?
-    let record = std.json.decode<Capture>(text) catch {
-        std.json.Bad { .. } => fail problem("invalid_state", "unreadable recipe for run $id"),
-    }
+    let record = load_capture(home, id)?
     if record.run.run_id != id || record.run.input_id != id
         || !valid_id(record.parent_id) || !valid_id(record.source_id) {
         fail problem("invalid_state", "inconsistent recipe for run $id")
@@ -133,6 +143,8 @@ priv fn replay(home: str, req: Request, data: str, mut report: Report)
     report.replay_of = id.clone()
     report.revision = record.revision.clone()
     report.archive_sha256 = record.archive_sha256.clone()
+    report.source_mode = record.source_mode.clone()
+    report.source_limits = source_limits(record.source_mode)
     if req.slot.is_some() {
         let size = allocation("$input/data")?
         plan_writes(home, req, size.saturating_add(size).saturating_add(METADATA_BYTES), .Command)?

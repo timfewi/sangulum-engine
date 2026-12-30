@@ -64,6 +64,7 @@
             packages = [
               blood
               pkgs.bashInteractive
+              pkgs.bubblewrap
               pkgs.clang
               pkgs.coreutils
               pkgs.deadnix

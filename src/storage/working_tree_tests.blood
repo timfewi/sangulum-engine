@@ -1,0 +1,98 @@
+namespace sangulum
+
+priv layer GrowingFile: std.sys.Fs needs { std.sys.Fs } {
+    fn read_some(_fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let more = Vec.filled<u8>(5, 1)
+        into.push_bytes(more.view_of())
+        5
+    }
+    ..
+}
+
+priv layer VanishingDirectory: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        fail std.sys.IoError { path: path.clone(), kind: .NotFound }
+    }
+    ..
+}
+
+test "a link is read only if it is still the inventoried one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let directory = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move directory)?
+        let root = std.sys.Fs.resolve(directory.path())?
+        std.sys.Fs.make_dir_all("$root/folder")?
+        std.sys.Fs.make_dir_all("$root/other")?
+        std.sys.Fs.symlink("first", "$root/folder/link")?
+        std.sys.Fs.symlink("second", "$root/other/link")?
+        let info = std.sys.Fs.lstat("$root/folder/link")?
+        assert read_pinned_link("$root/folder/link", info)? == "first"
+        std.sys.Fs.rename("$root/folder", "$root/kept")?
+        std.sys.Fs.rename("$root/other", "$root/folder")?
+        let changed = try { read_pinned_link("$root/folder/link", info)? } catch { Problem { code, .. } => code, std.sys.IoError { .. } => "io" }
+        assert changed == "source_changed"
+    }
+}
+
+test "a file that vanished before copying counts as a source change" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let directory = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move directory)?
+        let root = std.sys.Fs.resolve(directory.path())?
+        std.sys.Fs.make_dir_all("$root/source/folder")?
+        std.sys.Fs.write_atomic("$root/source/folder/file", "content")?
+        std.sys.Fs.symlink("file", "$root/source/folder/link")?
+        for name in ["folder/file", "folder/link"] {
+            let files: Vec<WorkingFile> = [WorkingFile { path: name.clone(), info: std.sys.Fs.lstat("$root/source/$name")? }]
+            std.sys.Fs.rename("$root/source/folder", "$root/away")?
+            let code = try { copy_inventory("$root/source", "$root/copy", files)? } catch {
+                Problem { code, .. } => code,
+                std.sys.IoError { .. } => "io",
+            }
+            std.sys.Fs.rename("$root/away", "$root/source/folder")?
+            assert code == "source_changed"
+        }
+    }
+}
+
+test "a directory that vanishes while it is examined counts as a source change" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let directory = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move directory)?
+        let root = std.sys.Fs.resolve(directory.path())?
+        std.sys.Fs.make_dir_all("$root/folder")?
+        let code = provide { VanishingDirectory } {
+            try {
+                let _ = behind_link(root, "folder/file")?
+                "accepted"
+            } catch {
+                Problem { code, .. } => code,
+                std.sys.IoError { .. } => "io",
+            }
+        }
+        assert code == "source_changed"
+    }
+}
+
+test "a file that grows while it is copied is cut off at its inventoried length" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let directory = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move directory)?
+        let root = std.sys.Fs.resolve(directory.path())?
+        std.sys.Fs.write_atomic("$root/file", "short")?
+        let info = std.sys.Fs.lstat("$root/file")?
+        let hash = std.crypto.Sha256.new()
+        let buffer = std.bytes.Bytes.with_capacity(65536)
+        let code = provide { GrowingFile } {
+            try {
+                copy_file("$root/file", "$root/copy", info, mut hash, mut buffer)?
+                "accepted"
+            } catch {
+                Problem { code, .. } => code,
+                std.sys.IoError { .. } => "io",
+            }
+        }
+        assert code == "source_changed"
+        assert std.sys.Fs.lstat("$root/copy")?.len == 5
+    }
+}
