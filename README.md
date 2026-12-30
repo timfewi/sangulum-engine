@@ -139,10 +139,8 @@ sangulum fork hello --name example --json
 sangulum exec example --json -- sh -ec '"$SANGULUM_OUTPUT_DIR/program"'
 ```
 
-Blood 0.0.25 also searches `/usr/bin` for `ld.lld-23` down to `ld.lld-16` and
-then `ld.lld`, and looks in LLVM install directories such as
-`/usr/lib/llvm-18/bin`. It passes what it finds, such as `-fuse-ld=lld-18`, to
-Clang.
+Blood 0.0.26 can select a system linker from `/usr/bin` or an LLVM install
+directory and pass a flag such as `-fuse-ld=lld-18` to Clang.
 The recipe runs with an isolated `PATH`, so the pinned Clang cannot find that
 linker and the build fails with `invalid linker name`. Remove the distribution's
 LLD to use this recipe there. NixOS has none in `/usr/bin`.
@@ -155,7 +153,7 @@ across invocations. Check `work.status` and `work.reason`. Run tests separately.
 
 On Linux (x86-64-v3 or Arm64 with dot product support), install Nix with
 flakes enabled and Git. From the repository root, enter the development
-shell. It provides [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25),
+shell. It provides [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26),
 its precompiled standard library, Clang and the project tools. The directory
 backend and unit tests need no KVM access.
 
@@ -187,15 +185,17 @@ and the tests. Use `just check` when not committing, or `just verify` for the
 same checks plus a native build, parallel client tests and `nix flake check`.
 
 To upgrade Blood, change the version and both archive hashes in the
-[flake](flake.nix). Use the same version in the [engine](package.blood) and
+[flake](flake.nix) and [release workflow](.github/workflows/release.yml).
+Use the same version in the [engine](package.blood) and
 [fixture](fixtures/hello/package.blood) manifests, the
 [build recipe](src/builds/recipe.blood), its [tests](src/builds/recipe_tests.blood)
-and this README. Run `blood pkg lock` after dependency changes.
+and this README. Refresh the vendored Blood skill and license together.
+Run `blood pkg lock` after dependency changes.
 
 ## License
 
 Sangulum Engine is licensed under the [Apache License, Version 2.0](LICENSE).
 
 The [Blood skill](.agents/skills/blood/SKILL.md), examples, and references are
-vendored from [anomalyco/blood at 2b99255](https://github.com/anomalyco/blood/tree/2b99255f1be4559374d97afedc34193628bab921/skills/blood)
+vendored from [anomalyco/blood v0.0.26](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f948a10ad29dc8060682bf0233d/skills/blood)
 under the [upstream MIT license](.agents/skills/BLOOD-LICENSE.txt).

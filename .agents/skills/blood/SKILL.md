@@ -13,7 +13,7 @@ Store-backed `.blood` language (store in the user cache; `--db DIR` / `$BLOOD_DB
 
 > **Pre-alpha:** No back-compat before 1.0. Crypto (`std.crypto`, `std.hash` BLAKE3, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`) and TLS (`pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited — **not for production**.
 
-The `v0.0.25` snapshot matches the syntax below.
+The `v0.0.26` snapshot matches the syntax below.
 
 ## Write this
 
@@ -98,7 +98,7 @@ tests: std.r#test.TempDir.with_prefix(str)->TempDir needs { std.sys.Env, std.sys
 
 ## Already Exists
 
-Do not hand-roll these, even small helpers: `blood pkg add <name>` (if prompted, re-run with the printed `--caps`/`--allow-ffi`; add `Grant`s then `blood pkg lock`). Open [packages.md](references/packages.md) only for nested pkgs/caps (`blood guide packages`).
+Do not hand-roll, even small helpers: `blood pkg add <name>` (if prompted, add printed `Grant`s first, then re-run with printed flags; `objc`/`jni`: workspace-only `Dep`). Open [packages.md](references/packages.md) only for nested pkgs/caps (`blood guide packages`).
 
 - **Common:** retry/backoff/jitter/cron: `schedule` | LRU/TTL/single-flight: `cache` | dotenv+TOML: `config` | rate limit/GCRA: `ratelimit` | pool: `pool` | HTTP/router/OpenAPI/SSE/WS: `http` | SQL: `sql` (`sql.sqlite`/`sql.pg`), `bsqlite`, `pg` | logs/metrics/traces: `log` (`std.Log` sinks), `metrics`, `otel`
 - **In `std`:** `std.Redacted`, `std.sync.SingleFlight`, `std.tasks`, `std.{tasks,sim}.SimClock`, `std.sys.Clock.{Test,Fixed}`, `std.sys.MemFs`, `cli`, `std.compress` (gzip/deflate/zstd)
@@ -112,7 +112,7 @@ Needs **Clang 16+** (`$BLOOD_CC`); **macOS 15+** arm64, **Linux x86-64-v3**, or 
 
 ## Ownership
 
-- **Zero-RC 24B buffers:** `buf<T>` (`{ ptr, len, cap }`) and `str` (<=23B inline); `Vec`/`Box<T>` wrap one buffer; recursive enum cells are uniquely owned (stackless `.clone()`). No hidden refcounts/CoW.
+- **Zero-RC 24B buffers:** `buf<T>` (`{ ptr, len, cap }`) and `str` (<=23B inline); `Vec` wraps one buffer; `Box<T>` is an 8B pointer on 64-bit native (4B on 32-bit); recursive enum cells are uniquely owned (stackless `.clone()`). No hidden refcounts/CoW.
 - **Sharing:** `Shared<T>`, `Channel<T>`/`Sink<T>`, `std.sys.Waker` use atomic RC. `Shared<T>` is `linear` (`release*`, `try_unwrap_mutex`); call `x.share()` inside `fork { ... }`. Linear `Vec`: `Vec.new_linear<T>()`, `push_linear`/`pop_linear`, `drain_with`.
 - **Modes:** bare borrows; `mut` exclusive; `move` takes ownership. Views do not keep buffers alive.
 
@@ -155,7 +155,7 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 ```sh
 (
   set -eu
-  ver=0.0.25
+  ver=0.0.26
   platform=$(uname -sm) || exit 1
   case "$platform" in
     "Darwin arm64") host=macos-arm64 ;;

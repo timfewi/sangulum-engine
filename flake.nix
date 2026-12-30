@@ -20,17 +20,17 @@
           releases = {
             x86_64-linux = {
               host = "linux-x86_64";
-              hash = "sha256-DF6Qh37aKhdFANvgLzezWwxedxp+YJGbPrQstRf9foQ=";
+              hash = "sha256-SNhVlUCDERKuNdVpnbmQ7sUXZWbu6OOsKVBf005iweY=";
             };
             aarch64-linux = {
               host = "linux-arm64";
-              hash = "sha256-aKDdCfQ4buijnEEghX4BX8lK+hgwypg0G7eg+ylLIkk=";
+              hash = "sha256-Xft1E8lRuAaqMsr2wr/t79B+UJVxY0Yk9fJwYq0hmHA=";
             };
           };
           release = releases.${system} or (throw "Blood is not packaged for ${system}");
           blood = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
             pname = "blood";
-            version = "0.0.25";
+            version = "0.0.26";
             src = pkgs.fetchurl {
               url = "https://github.com/anomalyco/blood/releases/download/v${finalAttrs.version}/blood-${finalAttrs.version}-${release.host}.tar.gz";
               inherit (release) hash;

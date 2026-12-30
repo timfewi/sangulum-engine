@@ -162,7 +162,7 @@ priv fn reusable_manifest(manifest: str) -> bool {
         if !numeric_version(tokens[5]) { return false }
         version = " version: ${tokens[5]}"
     }
-    let expected = "Package { name: \"$name\"$version toolchain: \"0.0.25\" src: \"src\" entry: \"$name.main\" caps: [.Stdio] }"
+    let expected = "Package { name: \"$name\"$version toolchain: \"0.0.26\" src: \"src\" entry: \"$name.main\" caps: [.Stdio] }"
     std.text.join(tokens, " ") == expected
 }
 
