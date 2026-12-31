@@ -9,7 +9,7 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / "build/sangulum"
+CLI = ROOT / "build/sangulum-engine"
 
 
 def measure(home, policies, parallel):

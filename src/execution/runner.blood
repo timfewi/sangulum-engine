@@ -100,7 +100,7 @@ priv fn supervise(home: str, args: Vec<str>) -> u8
     }) catch {
         error => {
             let reason = std.text.show(error.kind)
-            std.sys.Stdio.eprintln("sangulum: ${error.path}: $reason")
+            std.sys.Stdio.eprintln("$PROGRAM: ${error.path}: $reason")
             let failed = if expired(limit_ns, started) { timeout_exit() } else { CommandExit { code: 127, launch_error: reason } }
             std.sys.Fs.write_atomic(receipt, std.json.encode(failed))?
             return 0

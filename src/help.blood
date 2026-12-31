@@ -1,0 +1,168 @@
+/// The commands of the program and how each is used, in the words that a reader types.
+namespace sangulum
+
+pub const PROGRAM: str = "sangulum-engine"
+pub const VERSION: str = "0.1.1"
+
+priv struct Command {
+    name: str,
+    summary: str,
+    usage: str,
+    /// Pairs of an option and what it does.
+    options: Vec<(str, str)> = [],
+    example: str = "",
+}
+
+priv fn restrictions() -> Vec<(str, str)> {
+    [
+        ("--clean-env", "Drop the environment of the caller"),
+        ("--pass-env NAME", "Keep one variable of a closed environment, repeatable"),
+        ("--sandbox", "Hide the home, the checkout and the network"),
+        ("--allow-net", "Give a sandboxed command the network"),
+        ("--allow-read PATH", "Show a sandboxed command one more path, repeatable"),
+        ("--timeout SECONDS", "Stop the command after this time"),
+    ]
+}
+
+priv const BACKEND: (str, str) = ("--backend TYPE", "directory, firecracker or kvm")
+
+priv fn with(first: [(str, str)], move rest: Vec<(str, str)>) -> Vec<(str, str)> {
+    let all = first.to_vec()
+    all.append_move(rest)
+    all
+}
+
+/// All commands in groups, in the order of a normal session.
+priv fn commands() -> Vec<(str, Vec<Command>)> {
+    [
+        ("Work in a fork", [
+            Command {
+                name: "prepare", summary: "Import a Git project as a read-only base", usage: "--source DIR (--rev REV | --working-tree) --name BASE [OPTIONS] [-- SETUP...]",
+                options: with([
+                    ("--source DIR", "Directory of the Git project"),
+                    ("--rev REV", "Import this commit"),
+                    ("--working-tree", "Import the files as they are now, without ignored ones"),
+                    ("--name BASE", "Name of the new base"),
+                    BACKEND,
+                    ("--recipe blood-v1", "Build with the shared recipe instead of a setup command"),
+                    ("--package DIR", "Package for the recipe"),
+                    ("--profile MODE", "dev or release for the recipe"),
+                    ("--jobs N", "Compiler threads of the recipe"),
+                    ("--reuse MODE", "observe, coalesce, artifact or verify"),
+                ], restrictions()),
+                example: "prepare --source . --rev HEAD --name dev --json",
+            },
+            Command {
+                name: "fork", summary: "Copy a base into a writable branch", usage: "BASE --name BRANCH [OPTIONS]",
+                options: [("--name BRANCH", "Name of the new branch"), ("--copy MODE", "auto shares storage if it can, full never does"), BACKEND],
+                example: "fork dev --name trial --json",
+            },
+            Command {
+                name: "exec", summary: "Run a command in a branch and record it", usage: "BRANCH [OPTIONS] -- COMMAND [ARG...]",
+                options: with([BACKEND, ("--reuse observe", "Measure work that was done before")], restrictions()),
+                example: "exec trial --json --clean-env --timeout 60 -- pwd",
+            },
+            Command {
+                name: "checkpoint", summary: "Seal the state of a branch as a new base", usage: "BRANCH --name BASE [--backend TYPE]",
+                options: [("--name BASE", "Name of the new base"), BACKEND], example: "checkpoint trial --name saved --json",
+            },
+            Command {
+                name: "replay", summary: "Repeat a recorded run from its input", usage: "RUN_ID --name BRANCH",
+                options: [("--name BRANCH", "Name of the branch for the new run")], example: "replay RUN_ID --name again --json",
+            },
+        ]),
+        ("Look and compare", [
+            Command { name: "list", summary: "List bases and branches", usage: "", example: "list --json" },
+            Command { name: "inspect", summary: "Show a base or branch with its runs", usage: "NAME [--backend TYPE]", options: [BACKEND], example: "inspect trial --json" },
+            Command { name: "diff", summary: "List the files that differ", usage: "[LEFT] RIGHT", example: "diff dev saved --json" },
+            Command {
+                name: "export", summary: "Write the difference as a patch", usage: "[LEFT] RIGHT --output FILE",
+                options: [("--output FILE", "New file for the patch, outside of SANGULUM_HOME")], example: "export dev saved --output change.patch --json",
+            },
+        ]),
+        ("Manage storage", [
+            Command { name: "drop", summary: "Remove an inactive branch", usage: "BRANCH [--backend TYPE]", options: [BACKEND], example: "drop trial --json" },
+            Command {
+                name: "gc", summary: "Reclaim what no name needs any more", usage: "(--dry-run | --collect) [--expire BASE]",
+                options: [("--dry-run", "Only show what would go"), ("--collect", "Remove it"), ("--expire BASE", "Also give up this base")], example: "gc --dry-run --json",
+            },
+            Command {
+                name: "limits", summary: "Show or set the budget for commands that run at once",
+                usage: "[--clear | --set --workers N --cpu N --memory-mib N --disk-mib N --job-memory-mib N --job-disk-mib N [--job-cpu N]]",
+                options: [
+                    ("--set", "Replace the budget"), ("--clear", "Remove it"), ("--workers N", "Commands at once"), ("--cpu N", "CPUs of all commands"),
+                    ("--memory-mib N", "Memory of all commands"), ("--disk-mib N", "Storage of the project"), ("--job-cpu N", "CPUs of one command"),
+                    ("--job-memory-mib N", "Memory of one command"), ("--job-disk-mib N", "Storage of one command"),
+                ],
+                example: "limits --json",
+            },
+        ]),
+        ("Check the host", [
+            Command { name: "capabilities", summary: "Show whether a backend can run here", usage: "[--backend TYPE]", options: [BACKEND], example: "capabilities --json" },
+            Command {
+                name: "kvm-selftest", summary: "Run and restore a tiny guest, experimental", usage: "[--hold-ms N]",
+                options: [("--hold-ms N", "Keep the guest for 0 to 1000 ms")], example: "kvm-selftest --json",
+            },
+            Command { name: "kvm-boot", summary: "Boot and stop Linux, experimental", usage: "", example: "kvm-boot --json" },
+            Command { name: "kvm-disk", summary: "Check private guest disks, experimental", usage: "", example: "kvm-disk --json" },
+            Command { name: "kvm-restore", summary: "Check guest checkpoints and forks, experimental", usage: "", example: "kvm-restore --json" },
+        ]),
+    ]
+}
+
+priv fn find_command(name: str) -> Option<Command> {
+    for (_, group) in commands() {
+        for command in group { if command.name == name { return .Some(command.clone()) } }
+    }
+    .None
+}
+
+/// Bold headings for people. A pipe, a dumb terminal and `NO_COLOR` with any value get plain text.
+priv fn is_styled() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty() && (std.sys.Env.var("TERM") ?? "dumb") != "dumb"
+}
+
+priv fn heading(text: str, styled: bool) -> str { if styled { "\u{1b}[1m$text\u{1b}[0m\n" } else { "$text\n" } }
+
+/// Two columns, of which the second starts at the same place in every row.
+priv fn columns(rows: Vec<(str, str)>, styled: bool) -> str {
+    let width: u64 = 0
+    for (left, _) in rows { if left.len() > width { width = left.len() } }
+    let text = ""
+    for (left, right) in rows {
+        let gap = " ".repeat(width - left.len() + 3)
+        text.push(if styled { "  \u{1b}[36m$left\u{1b}[0m$gap$right\n" } else { "  $left$gap$right\n" })
+    }
+    text
+}
+
+priv fn overview(styled: bool) -> str {
+    let text = heading("Sangulum Engine $VERSION", styled)
+    text.push("Forkable local workspaces for coding agents.\n\n${heading("Usage", styled)}  $PROGRAM COMMAND [OPTIONS]\n")
+    let width: u64 = 0
+    for (_, group) in commands() { for command in group { if command.name.len() > width { width = command.name.len() } } }
+    for (title, group) in commands() {
+        text.push("\n${heading(title, styled)}")
+        text.push(columns(group.map { command => ("${command.name}${" ".repeat(width - command.name.len())}", command.summary.clone()) }, styled))
+    }
+    text.push("\n${heading("Options", styled)}")
+    text.push(columns([
+        ("--json", "Print one JSON object, before any `--`"),
+        ("-h, --help", "Show this help, or that of a command"),
+        ("-V, --version", "Show the version"),
+    ], styled))
+    text.push("\nSet SANGULUM_HOME to a private absolute directory outside of the project.\n")
+    text.push("`$PROGRAM COMMAND --help` explains one command. `sangulum engine COMMAND`\nof Sangulum Build 0.0.11 and later starts this program as well.\n")
+    text
+}
+
+priv fn explain(command: Command, styled: bool) -> str {
+    let usage = if command.usage.is_empty() { "" } else { " ${command.usage}" }
+    let text = heading("$PROGRAM ${command.name}", styled)
+    text.push("${command.summary}.\n\n${heading("Usage", styled)}  $PROGRAM ${command.name}$usage\n\n${heading("Options", styled)}")
+    let rows = command.options.clone()
+    rows.push(("--json", "Print one JSON object"))
+    text.push(columns(rows, styled))
+    text.push("\n${heading("Example", styled)}  $PROGRAM ${command.example}\n")
+    text
+}

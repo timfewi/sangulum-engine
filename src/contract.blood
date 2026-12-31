@@ -174,7 +174,11 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
     let op = options.get_cloned(0) ?? ""
     let verbs: Vec<str> = ["prepare", "fork", "exec", "inspect", "drop", "checkpoint", "list", "replay", "gc", "diff", "export", "capabilities", "kvm-selftest", "kvm-boot", "kvm-disk", "kvm-restore"]
     if !verbs.contains(op) {
-        fail problem("usage", "unknown operation '$op'; see sangulum --help")
+        if op.is_empty() { fail problem("usage", "missing command, see `$PROGRAM --help`") }
+        if op is "affected" | "explain" | "plan" | "verify" {
+            fail problem("usage", "`$op` is a command of Sangulum Build, use `sangulum $op`")
+        }
+        fail problem("usage", "unknown command `$op`, see `$PROGRAM --help`")
     }
     if separated && (argv.is_empty() || (op != "exec" && op != "prepare")) {
         fail problem("usage", "unexpected or empty command")

@@ -1,4 +1,7 @@
-# Sangulum CLI v1
+# Sangulum Engine CLI v1
+
+The program is `sangulum-engine`. From version 0.0.11 of Sangulum Build, `sangulum engine` passes all
+arguments to it, so both forms have the same options, JSON and exit status.
 
 Local Linux directories by default, trusted workloads only. The opt-in
 VM backends are [Firecracker](firecracker.md) and
@@ -13,13 +16,13 @@ needs Linux `/proc` and a filesystem with advisory
 locking and atomic renames. Source paths and arguments must be UTF-8.
 
 ```sh
-sangulum prepare --source . --rev HEAD --name dev --json -- blood build --dev
-sangulum fork dev --name trial-a --json
-sangulum fork dev --name trial-b --json
-sangulum exec trial-a --json -- env BLOOD_JOBS=2 blood build --dev
-sangulum exec trial-b --json -- env BLOOD_JOBS=4 blood build --dev
-sangulum inspect trial-a --json
-sangulum drop trial-b --json
+sangulum-engine prepare --source . --rev HEAD --name dev --json -- blood build --dev
+sangulum-engine fork dev --name trial-a --json
+sangulum-engine fork dev --name trial-b --json
+sangulum-engine exec trial-a --json -- env BLOOD_JOBS=2 blood build --dev
+sangulum-engine exec trial-b --json -- env BLOOD_JOBS=4 blood build --dev
+sangulum-engine inspect trial-a --json
+sangulum-engine drop trial-b --json
 ```
 
 `--json` may also precede the operation. Only tokens **before** the first
@@ -72,7 +75,7 @@ whole host and run without a time limit. All three can be restricted, on the
 directory backend only:
 
 ```sh
-sangulum exec trial-a --json --clean-env --pass-env BLOOD_CC --timeout 600 -- blood build
+sangulum-engine exec trial-a --json --clean-env --pass-env BLOOD_CC --timeout 600 -- blood build
 ```
 
 - `--clean-env` starts the command with the caller's `PATH`, a private `HOME`
@@ -100,7 +103,7 @@ passed variables from its own caller.
 ### Sandbox
 
 ```sh
-sangulum exec trial-a --json --sandbox --pass-env BLOOD_CC --timeout 600 -- blood build
+sangulum-engine exec trial-a --json --sandbox --pass-env BLOOD_CC --timeout 600 -- blood build
 ```
 
 `--sandbox` runs the command through
@@ -160,10 +163,10 @@ Use the same admission-aware binary for every client. Budgets do not span
 different roots. Example configuration for two single-CPU slots:
 
 ```sh
-sangulum limits --json
-sangulum limits --set --workers 2 --cpu 2 --memory-mib 1024 --disk-mib 2048 \
+sangulum-engine limits --json
+sangulum-engine limits --set --workers 2 --cpu 2 --memory-mib 1024 --disk-mib 2048 \
   --job-memory-mib 384 --job-disk-mib 256 --json
-sangulum limits --clear --json
+sangulum-engine limits --clear --json
 ```
 
 `--set` replaces the whole policy. All six values are required; optional
@@ -362,16 +365,16 @@ on the local state filesystem for branch execution. The device and bundle
 probe does not test that filesystem.
 
 ```sh
-sangulum capabilities --backend kvm --json
-sangulum prepare --backend kvm --source . --rev HEAD --name boot --json \
+sangulum-engine capabilities --backend kvm --json
+sangulum-engine prepare --backend kvm --source . --rev HEAD --name boot --json \
   -- sh -ec 'echo inherited >/tmp/token'
-sangulum fork boot --name a --json
-sangulum exec a --backend kvm --json -- cat /tmp/token
-sangulum checkpoint a --name saved --json
-sangulum inspect saved --json
-sangulum drop a --json
-sangulum gc --collect --expire saved --json
-sangulum gc --collect --expire boot --json
+sangulum-engine fork boot --name a --json
+sangulum-engine exec a --backend kvm --json -- cat /tmp/token
+sangulum-engine checkpoint a --name saved --json
+sangulum-engine inspect saved --json
+sangulum-engine drop a --json
+sangulum-engine gc --collect --expire saved --json
+sangulum-engine gc --collect --expire boot --json
 ```
 
 The capability response adds `experimental: true` and
@@ -432,7 +435,7 @@ nonzero, a completed exchange commits its partial writes on a branch.
 
 ## Experimental direct KVM self-test
 
-`sangulum kvm-selftest --json` runs a fixed real-mode guest directly on
+`sangulum-engine kvm-selftest --json` runs a fixed real-mode guest directly on
 Linux x86-64. It accepts no commands, images, checkpoint files or backend
 options. It needs no state home, external monitor or boot bundle. Build
 with x86 KVM headers and run with read/write access to `/dev/kvm`, API 12,
@@ -479,7 +482,7 @@ or disk. It does not support Linux boot, migration or workload isolation.
 
 ## Experimental direct Linux boot
 
-Run `sangulum kvm-boot --json` with `SANGULUM_VM_DIR` set to the canonical
+Run `sangulum-engine kvm-boot --json` with `SANGULUM_VM_DIR` set to the canonical
 absolute path of a private [boot bundle](firecracker.md#local-setup).
 The monitor reads only `kernel` and `initrd`, checks the length and SHA-256
 of the bytes it loads and accepts only the pinned Linux 5.10.271-no-acpi
@@ -534,7 +537,7 @@ image overrides are usage errors (exit 2).
 
 ## Experimental direct disk witness
 
-`sangulum kvm-disk --json` uses the [direct Linux boot](#experimental-direct-linux-boot)
+`sangulum-engine kvm-disk --json` uses the [direct Linux boot](#experimental-direct-linux-boot)
 prerequisites and the pinned `mkfs` executable in `SANGULUM_VM_DIR`. It needs
 Linux `memfd_create` and permission to execute the verified formatter and
 access anonymous files through `/proc/PID/fd`. It takes no operands, disk
@@ -608,7 +611,7 @@ or `kvm_io` (exit 1). The client never retries through another backend.
 
 ## Experimental direct Linux restore
 
-`sangulum kvm-restore --json` uses the [disk witness](#experimental-direct-disk-witness)
+`sangulum-engine kvm-restore --json` uses the [disk witness](#experimental-direct-disk-witness)
 bundle, host prerequisites, boot arguments and single-vCPU configuration.
 It accepts no operands, commands, snapshot paths or image overrides.
 It runs locally without `SANGULUM_HOME`. This diagnostic does not register
@@ -692,14 +695,14 @@ The disk witness errors also apply. Invalid arguments return exit 2.
 ## Checkpoints and replay (additive v1 operations)
 
 ```sh
-sangulum checkpoint trial-a --name tuned --json
-sangulum fork tuned --name another --json
-sangulum list --json
-sangulum diff dev another --json
-sangulum export dev another --output change.patch --json
-sangulum replay RUN_ID --name investigation --json
-sangulum gc --dry-run --json
-sangulum gc --collect --json
+sangulum-engine checkpoint trial-a --name tuned --json
+sangulum-engine fork tuned --name another --json
+sangulum-engine list --json
+sangulum-engine diff dev another --json
+sangulum-engine export dev another --output change.patch --json
+sangulum-engine replay RUN_ID --name investigation --json
+sangulum-engine gc --dry-run --json
+sangulum-engine gc --collect --json
 ```
 
 These commands use the same `SANGULUM_HOME`, `--json`, numeric schema version
@@ -872,11 +875,11 @@ state directory, so check that no secrets are among them.
 ## Optional shared builds
 
 ```sh
-sangulum prepare --source . --rev HEAD --name first --recipe blood-v1 --package fixtures/hello --reuse observe --json
-sangulum prepare --source . --rev HEAD --name second --recipe blood-v1 --package fixtures/hello --reuse coalesce --json
-sangulum prepare --source . --rev HEAD --name warm --recipe blood-v1 --package fixtures/hello --reuse artifact --json
-sangulum fork warm --name trial --json
-sangulum exec trial --reuse observe --json -- blood --version
+sangulum-engine prepare --source . --rev HEAD --name first --recipe blood-v1 --package fixtures/hello --reuse observe --json
+sangulum-engine prepare --source . --rev HEAD --name second --recipe blood-v1 --package fixtures/hello --reuse coalesce --json
+sangulum-engine prepare --source . --rev HEAD --name warm --recipe blood-v1 --package fixtures/hello --reuse artifact --json
+sangulum-engine fork warm --name trial --json
+sangulum-engine exec trial --reuse observe --json -- blood --version
 ```
 
 For the tuner: ordinary `prepare`, `exec` and `replay` keep executing their

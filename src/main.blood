@@ -2,8 +2,9 @@ namespace sangulum
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
-    if args.is_empty() || (args[0].starts_with("-") && !args.contains("--json")) {
-        return help()
+    if answer_help(args) is .Some(text) {
+        std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => return 1 }
+        return 0
     }
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.os.Libc, std.sys.ProcSys, Kvm } {
         if args.len() == 4 && args[0] == "__firecracker" && valid_id(args[2]) && valid_id(args[3]) {
@@ -51,45 +52,54 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                     return 1
                 },
                 std.sys.IoError { path, kind } => {
-                    std.sys.Stdio.eprintln("sangulum: $path: ${std.text.show(kind)}")
+                    std.sys.Stdio.eprintln("$PROGRAM: $path: ${std.text.show(kind)}")
                     return 127
                 },
             }
         }
-        dispatch(args)
+        dispatch(command_line(args))
     }
 }
 
-priv fn help() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let spec = cli.root("sangulum", "Sangulum Engine: local execution environments for coding agents.")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "capabilities", "[--backend directory|firecracker|kvm]")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "kvm-selftest", "Experimental x86-64 serial diagnostic [--hold-ms 0..1000]")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "kvm-boot", "Experimental x86-64 Linux boot and shutdown diagnostic")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "kvm-disk", "Experimental x86-64 Linux private disk and command diagnostic")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "kvm-restore", "Experimental x86-64 Linux full checkpoint and fork diagnostic")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "prepare", "--source DIR (--rev REV | --working-tree) --name BASE [--backend directory|firecracker|kvm] [--recipe blood-v1 --package DIR --reuse MODE | RESTRICTIONS -- SETUP...]")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "fork", "BASE --name BRANCH [--copy auto|full] [--backend TYPE]")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "exec", "BRANCH [--backend directory|firecracker|kvm] [RESTRICTIONS] -- COMMAND [ARG...]")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "inspect", "NAME [--backend TYPE]")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "drop", "BRANCH [--backend TYPE]")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "checkpoint", "BRANCH --name BASE [--backend TYPE]")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "list", "List named bases and branches")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "limits", "Show admission, --clear or --set --workers W --cpu C --memory-mib M --disk-mib D [--job-cpu N] --job-memory-mib R --job-disk-mib S")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "diff", "[LEFT] RIGHT")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "export", "[LEFT] RIGHT --output FILE")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "replay", "RUN_ID --name BRANCH")
-    let _ = cli.sub(mut spec, cli.ROOT_CMD, "gc", "--dry-run|--collect [--expire BASE]")
-    spec = cli.with_after_help(move spec, "Restrictions: [--clean-env | --sandbox [--allow-net] [--allow-read PATH]...] [--pass-env NAME]... [--timeout SEC]. Set SANGULUM_HOME to a private absolute directory. Use --json before -- for JSON v1. The kvm backend is experimental.")
-    let versioned = cli.with_version(move spec, "sangulum 0.1.0")
-    if !std.os.args().is_empty() {
-        let _ = cli.match_env_bytes(versioned.clone()) catch {
-            usage => return cli.report(usage),
-        }
+/// What a command line asks to explain.
+@derive(Eq)
+priv enum Topic {
+    Nothing
+    AllCommands
+    /// A command by its name, which can be wrong.
+    One(str)
+}
+
+/// The answer to a call for the version or for help. `.None` if `args` ask for neither or for help about a
+/// command that does not exist.
+priv fn answer_help(args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Stdio } {
+    if args.len() == 1 && args[0] is "-V" | "--version" { return .Some("$PROGRAM $VERSION\n") }
+    match help_topic(args) {
+        .Nothing => .None,
+        .AllCommands => .Some(overview(is_styled())),
+        .One(name) => if find_command(name) is .Some(command) { .Some(explain(command, is_styled())) } else { .None },
     }
-    std.sys.Stdio.write_out(cli.help(versioned, cli.ROOT_CMD, .Long)) catch {
-        std.sys.IoError { .. } => return 1,
+}
+
+/// `help COMMAND`, `--help COMMAND` and `COMMAND --help` ask about one command. Further back `-h` could be the
+/// value of an option.
+priv fn help_topic(args: Vec<str>) -> Topic {
+    if args.is_empty() { return .AllCommands }
+    let words = if args[0] == "--json" { args.slice(1, args.len()) } else { args.clone() }
+    let first = words.get_cloned(0) ?? return .Nothing
+    if first is "help" | "-h" | "--help" { return if words.len() == 1 { .AllCommands } else { .One(words[1].clone()) } }
+    if words.len() > 1 && words[1] is "-h" | "--help" { .One(first) } else { .Nothing }
+}
+
+/// What `dispatch` gets. A call for help never starts anything, so of one that `answer_help` left over only the
+/// unknown command remains, which is then reported.
+priv fn command_line(args: Vec<str>) -> Vec<str> {
+    let .One(name) = help_topic(args) else { return args.clone() }
+    for arg in args {
+        if arg == "--" { break }
+        if arg == "--json" { return ["--json", name.clone()] }
     }
-    0
+    [name.clone()]
 }
 
 priv fn dispatch(args: Vec<str>) -> u8
@@ -219,7 +229,7 @@ priv fn reject(op: str, json: bool, error: Problem) -> u8 needs { std.sys.Stdio 
         let text = std.json.encode(Failure { operation: op.clone(), error: error.clone() })
         std.sys.Stdio.write_out("$text\n") catch { std.sys.IoError { .. } => return 1 }
     } else {
-        std.sys.Stdio.eprintln("sangulum: ${error.message}")
+        std.sys.Stdio.eprintln("$PROGRAM: ${error.message}")
     }
     if error.code == "usage" { 2 } else { 1 }
 }
