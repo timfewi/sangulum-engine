@@ -112,8 +112,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          awk -v title="## ${GITHUB_REF_NAME#v}" '
-            $0 == title { found = 1; next }
+          awk -v title="## [${GITHUB_REF_NAME#v}] - " '
+            index($0, title) == 1 { found = 1; next }
             /^## / { found = 0 }
             found' CHANGELOG.md > notes.md
           test -s notes.md
