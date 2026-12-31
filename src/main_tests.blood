@@ -1,36 +1,114 @@
 namespace sangulum
 
+/// The answer to a call for help, as a pipe gets it.
+priv fn shown(args: Vec<str>) -> str {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } { answer_help(args) ?? "" }
+}
+
+/// A terminal on every stream.
+layer Terminal: std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Stdio.read_in(mut into)? }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_out(bytes)? }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_err_bytes(bytes)? }
+    fn eprintln(s: str) { std.sys.Stdio.eprintln(s) }
+    fn is_tty(_fd: i32) -> bool { true }
+}
+
 test "version prints the program name and version" {
     provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         std.sys.Env.Test.push_arg("--version")
         assert main() == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "sangulum 0.1.0\n"
-        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stdout_text()? == "sangulum-engine 0.1.1\n" && std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+    assert shown(["-V"]) == shown(["--version"])
+}
+
+test "help shows every command that the parser knows, in groups and without colors in a pipe" {
+    let help = shown(["--help"])
+    assert shown([]) == help && shown(["-h"]) == help && shown(["help"]) == help
+    assert help.contains("Usage\n  sangulum-engine COMMAND [OPTIONS]\n") && help.contains("\nWork in a fork\n") && !help.contains("\u{1b}")
+    for name in ["prepare", "fork", "exec", "inspect", "drop", "checkpoint", "list", "limits", "replay", "gc", "diff", "export",
+        "capabilities", "kvm-selftest", "kvm-boot", "kvm-disk", "kvm-restore"] {
+        assert help.contains("\n  $name ") && find_command(name).is_some()
+        assert shown(["help", name.clone()]) == shown([name.clone(), "--help"])
+    }
+    for line in help.lines() { assert line.len() <= 80 }
+}
+
+test "help of a command shows its usage, options and an example" {
+    let help = shown(["fork", "--help"])
+    assert help.starts_with("sangulum-engine fork\nCopy a base into a writable branch.\n\nUsage\n  sangulum-engine fork BASE --name BRANCH [OPTIONS]\n")
+    assert help.contains("--copy MODE") && help.contains("directory, firecracker or kvm") && help.contains("\nExample\n  sangulum-engine fork dev --name trial --json\n")
+    let options = ["--clean-env", "--pass-env NAME", "--sandbox", "--allow-net", "--allow-read PATH", "--timeout SECONDS", "--backend TYPE", "--reuse", "--json"]
+    for option in options { assert shown(["exec", "--help"]).contains("\n  $option ") && shown(["prepare", "--help"]).contains("\n  $option ") }
+    for option in ["--source DIR", "--rev REV", "--working-tree", "--name BASE", "--recipe blood-v1", "--package DIR", "--profile MODE", "--jobs N"] {
+        assert shown(["prepare", "--help"]).contains("\n  $option ")
     }
 }
 
-test "help lists the available options" {
-    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
-        std.sys.Env.Test.push_arg("--help")
-        assert main() == 0
-        let help = std.sys.Stdio.Capture.stdout_text()?
-        assert help.contains("Usage: sangulum")
-        assert help.contains("kvm-selftest")
-        assert help.contains("kvm-boot")
-        assert help.contains("kvm-disk")
-        assert help.contains("kvm-restore")
-        assert help.contains("directory|firecracker|kvm")
-        assert help.contains("--help")
-        assert help.contains("--version")
-        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+test "only a terminal that shows colors gets them" {
+    for (term, no_color, styled) in [("xterm", "", true), ("xterm", "1", false), ("dumb", "", false), ("", "", false)] {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            if !term.is_empty() { std.sys.Env.Test.set("TERM", term) }
+            std.sys.Env.Test.set("NO_COLOR", no_color)
+            assert !is_styled()
+            provide { Terminal } {
+                assert is_styled() == styled
+                assert (answer_help(["list", "--help"]) ?? "").contains("\u{1b}[1mUsage\u{1b}[0m\n") == styled
+            }
+        }
     }
 }
 
-test "no arguments shows usage" {
-    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
-        assert main() == 0
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage: sangulum")
+test "only the place behind the command asks for help" {
+    assert shown(["exec", "-h"]) == shown(["help", "exec"]) && shown(["--json", "exec", "-h"]) == shown(["help", "exec"])
+    let calls: Vec<Vec<str>> = [["export", "dev", "saved", "--output", "-h"], ["export", "dev", "saved", "--output", "-V"], ["exec", "--json", "-h"]]
+    for args in calls { assert shown(args).is_empty() && command_line(args) == args }
+}
+
+test "a call for help never starts a command" {
+    assert shown(["help", "export", "dev", "saved", "--output", "-V"]) == shown(["help", "export"])
+    assert shown(["export", "--help", "dev", "saved", "--output", "patch"]) == shown(["help", "export"])
+    assert command_line(["help", "foo", "dev", "--name", "trial"]) == ["foo"]
+    let calls: Vec<Vec<str>> = [["--json", "foo", "--help", "--", "true"], ["foo", "--help", "--json"]]
+    for args in calls { assert std.text.join(command_line(args), " ") == "--json foo" }
+    assert command_line(["foo", "--help", "--", "--json"]) == ["foo"]
+    // An empty name is a wrong command and not a call for the overview.
+    assert shown(["", "--help"]).is_empty() && command_line(["", "--help"]) == [""]
+    assert shown(["--json", "help", ""]).is_empty() && command_line(["--json", "help", ""]) == ["--json", ""]
+}
+
+test "options behind the separator belong to the command" {
+    assert shown(["exec", "trial", "--", "ls", "--help"]).is_empty() && shown(["exec", "trial", "--", "ls", "--version"]).is_empty()
+}
+
+test "a wrong command names the right program" {
+    assert shown(["foo", "--help"]).is_empty()
+    for (args, message) in [
+        (["verify", "app"], "`verify` is a command of Sangulum Build, use `sangulum verify`"),
+        (["help", "verify"], "`verify` is a command of Sangulum Build, use `sangulum verify`"),
+        (["help", "plan"], "`plan` is a command of Sangulum Build, use `sangulum plan`"),
+        (["affected", "--help"], "`affected` is a command of Sangulum Build, use `sangulum affected`"),
+        (["explain", "app"], "`explain` is a command of Sangulum Build, use `sangulum explain`"),
+        (["foo", "--help"], "unknown command `foo`, see `sangulum-engine --help`"),
+        (["help", "foo"], "unknown command `foo`, see `sangulum-engine --help`"),
+    ] {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            for arg in args { std.sys.Env.Test.push_arg(arg) }
+            assert main() == 2
+            assert std.sys.Stdio.Capture.stderr_text()? == "sangulum-engine: $message\n" && std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        }
     }
+}
+
+test "help about a missing command stays machine-readable" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        for arg in ["--json", "help", "verify"] { std.sys.Env.Test.push_arg(arg) }
+        assert main() == 2
+        let answer = std.sys.Stdio.Capture.stdout_text()?
+        assert answer.contains("\"usage\"") && answer.contains("use `sangulum verify`")
+    }
+    assert shown(["--json", "help", "fork"]) == shown(["fork", "--help"])
 }
 
 test "unknown options fail on stderr" {

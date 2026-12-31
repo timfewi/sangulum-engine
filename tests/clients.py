@@ -19,7 +19,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / "build/sangulum"
+CLI = ROOT / "build/sangulum-engine"
 FIXTURE = ROOT / "fixtures/hello"
 SETUP = """
 cp -R "$1" sample

@@ -9,10 +9,22 @@ and do not isolate processes or access to the host. On Linux x86-64,
 Firecracker and the experimental direct KVM backend restore full guest
 checkpoints. Use trusted workloads only.
 
-When upgrading from a pre-rename build, use a fresh `SANGULUM_HOME` and
+When upgrading from a build that was not yet called Sangulum, use a fresh `SANGULUM_HOME` and
 rebuild the guest bundle with this checkout's `guest/setup.py`. The guest
 environment and tree digest prefix have changed. Keep older state with
 the binary and boot bundle that created it.
+
+## Command
+
+The program is `sangulum-engine`. `sangulum-engine --help` lists its commands and
+`sangulum-engine COMMAND --help` explains one. [Sangulum Build](https://github.com/timfewi/sangulum.build)
+provides the command `sangulum` for both projects. From its version 0.0.11, `sangulum engine COMMAND`
+starts this program with the same arguments, output and exit status.
+
+In 0.1.0 this program was called `sangulum` as well. Replace that name in scripts by
+`sangulum-engine`. JSON v1 and the state of 0.1.0 in `SANGULUM_HOME` stay as they are. In a checkout
+that built 0.1.0, delete the old program `build/sangulum`, because the development shell has `build`
+on its `PATH`.
 
 ## Local forks
 
@@ -21,14 +33,14 @@ absolute path outside the source checkout. From a Git project:
 
 ```sh
 export SANGULUM_HOME="$(mktemp -d)"
-sangulum prepare --source . --rev HEAD --name dev --json
-sangulum fork dev --name trial --json
-sangulum exec trial --json -- pwd
-sangulum inspect trial --json
-sangulum checkpoint trial --name saved --json
-sangulum list --json
-sangulum drop trial --json
-sangulum gc --dry-run --json
+sangulum-engine prepare --source . --rev HEAD --name dev --json
+sangulum-engine fork dev --name trial --json
+sangulum-engine exec trial --json -- pwd
+sangulum-engine inspect trial --json
+sangulum-engine checkpoint trial --name saved --json
+sangulum-engine list --json
+sangulum-engine drop trial --json
+sangulum-engine gc --dry-run --json
 ```
 
 Edit the branch's `workspace_path` directly. Append `-- COMMAND ...` to
@@ -36,8 +48,8 @@ Edit the branch's `workspace_path` directly. Append `-- COMMAND ...` to
 Git archive attributes, including `export-ignore` and `export-subst`. Use
 `--working-tree` instead to import the files as they are now, with uncommitted
 edits and without ignored files. Submodule contents are excluded either way.
-Use `sangulum replay RUN_ID --name fresh --json` to repeat an `exec` from
-its input. `sangulum diff dev saved --json` compares the two workspaces.
+Use `sangulum-engine replay RUN_ID --name fresh --json` to repeat an `exec` from
+its input. `sangulum-engine diff dev saved --json` compares the two workspaces.
 Only `export` writes a patch, and applying it is up to the caller.
 
 A command inherits your environment, including any tokens in it, and can reach
@@ -50,7 +62,7 @@ Each execution stores a copy of the workspace and private roots. Use
 bases require explicit expiry. See [CLI v1](docs/cli-v1.md) for replay
 comparisons, retention, private paths, logs and exit codes.
 
-`sangulum limits --json` reports project storage and optional local capacity
+`sangulum-engine limits --json` reports project storage and optional local capacity
 limits. [Project admission](docs/cli-v1.md#project-admission) is off by default.
 Set budgets while idle to bound simultaneous clients sharing one state root.
 
@@ -61,7 +73,7 @@ the public CLI to compare compiler settings on fresh workspace forks.
 
 Follow the [offline Firecracker setup](docs/firecracker.md) to assemble
 the pinned guest outside the checkout. With `SANGULUM_VM_DIR` set, check
-`sangulum capabilities --backend firecracker --json` and run
+`sangulum-engine capabilities --backend firecracker --json` and run
 `just test-firecracker` after building. These tests require real KVM.
 Use `prepare --backend firecracker` to opt in and `exec BRANCH --backend
 firecracker -- COMMAND ...` to require guest execution. VM workspace paths
@@ -76,12 +88,12 @@ absolute path outside the checkout and engine state for this packer command:
 ```sh
 python3 guest/setup.py --backend kvm --out "$SANGULUM_VM_DIR" \
   --kernel "$KERNEL" --busybox "$BUSYBOX" --tcc "$TCC" --mkfs "$MKFS"
-sangulum capabilities --backend kvm --json
+sangulum-engine capabilities --backend kvm --json
 just test-kvm-backend --shared
 just test-kvm-backend --specific
-sangulum prepare --backend kvm --source . --rev HEAD --name boot --json
-sangulum fork boot --name trial --json
-sangulum exec trial --backend kvm --json -- pwd
+sangulum-engine prepare --backend kvm --source . --rev HEAD --name boot --json
+sangulum-engine fork boot --name trial --json
+sangulum-engine exec trial --backend kvm --json -- pwd
 ```
 
 Run both test commands for full coverage in two shorter sessions. `--shared`
@@ -97,7 +109,7 @@ for a TinyCC example and how to choose where to checkpoint.
 
 ## Experimental direct KVM diagnostics
 
-After `just build`, run `sangulum kvm-selftest --json` on Linux x86-64
+After `just build`, run `sangulum-engine kvm-selftest --json` on Linux x86-64
 with read/write access to `/dev/kvm`. Run `just test-kvm` for the opt-in
 hardware tests. Neither needs a boot bundle or `SANGULUM_HOME`.
 The [self-test](docs/cli-v1.md#experimental-direct-kvm-self-test) runs
@@ -106,17 +118,17 @@ It does not boot Linux.
 
 For the [Linux boot check](docs/cli-v1.md#experimental-direct-linux-boot),
 set `SANGULUM_VM_DIR` to the private [local bundle](docs/firecracker.md#local-setup).
-Only `kernel` and `initrd` are read. Run `sangulum kvm-boot --json` or
+Only `kernel` and `initrd` are read. Run `sangulum-engine kvm-boot --json` or
 `just test-kvm-boot` to boot the pinned guest directly, wait for its serial
 handshake and shut it down.
 
 The [private disk check](docs/cli-v1.md#experimental-direct-disk-witness)
 also needs the bundle's `mkfs`, Linux `memfd_create` and access to `/proc`
-file descriptors. Run `sangulum kvm-disk --json` or `just test-kvm-disk`.
+file descriptors. Run `sangulum-engine kvm-disk --json` or `just test-kvm-disk`.
 The guest builds and runs a fixed TinyCC program on two independent disks
 and runs it again after cold boots. All disks are temporary.
 
-With the same bundle, run `sangulum kvm-restore --json` or
+With the same bundle, run `sangulum-engine kvm-restore --json` or
 `just test-kvm-restore` for the [full Linux checkpoint check](docs/cli-v1.md#experimental-direct-linux-restore).
 It needs a readable host boot ID, stable guest TSC frequency and KVM
 state support including SREGS2 and XSAVE2. One boot produces two writable
@@ -134,9 +146,9 @@ while still running it. For the [standalone Blood recipe](docs/cli-v1.md#optiona
 run in the pinned shell with a private `SANGULUM_HOME`:
 
 ```sh
-sangulum prepare --source . --rev HEAD --name hello --recipe blood-v1 --package fixtures/hello --reuse artifact --json
-sangulum fork hello --name example --json
-sangulum exec example --json -- sh -ec '"$SANGULUM_OUTPUT_DIR/program"'
+sangulum-engine prepare --source . --rev HEAD --name hello --recipe blood-v1 --package fixtures/hello --reuse artifact --json
+sangulum-engine fork hello --name example --json
+sangulum-engine exec example --json -- sh -ec '"$SANGULUM_OUTPUT_DIR/program"'
 ```
 
 Blood 0.0.26 can select a system linker from `/usr/bin` or an LLVM install
@@ -163,11 +175,11 @@ just hooks                 # once per clone
 just doctor
 just start --help          # run from source
 just test                  # use --list to inspect discovery
-just build                 # writes build/sangulum
+just build                 # writes build/sangulum-engine
 just test-clients          # exercise the compiled CLI
 just measure               # compare two builds, forks and program checks per mode
-sangulum --version
-sangulum --help
+sangulum-engine --version
+sangulum-engine --help
 ```
 
 The [flake](flake.nix) provides the Linux toolchain and adds `build/` to

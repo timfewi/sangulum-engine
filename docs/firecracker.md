@@ -46,7 +46,7 @@ SETPRIV=$(pin util-linux.bin)/bin/setpriv
 python3 guest/setup.py --out "$SANGULUM_VM_DIR" --firecracker "$FC" \
   --kernel "$KERNEL" --busybox "$BUSYBOX" --tcc "$TCC" \
   --mkfs "$MKFS" --setpriv "$SETPRIV"
-sangulum capabilities --backend firecracker --json
+sangulum-engine capabilities --backend firecracker --json
 just test-firecracker
 ```
 
@@ -65,13 +65,13 @@ for a real boot and restore test.
 
 ```sh
 build_script=$(cat fixtures/tiny/build.sh)
-sangulum prepare --backend firecracker --source . --rev HEAD --name boot --json \
+sangulum-engine prepare --backend firecracker --source . --rev HEAD --name boot --json \
   -- sh -ec "$build_script" build 41
-sangulum fork boot --name trial --json
-sangulum exec trial --backend firecracker --json -- sh -ec "$build_script" build 42
-sangulum checkpoint trial --name saved --json
-sangulum inspect saved --json
-sangulum drop trial --json
+sangulum-engine fork boot --name trial --json
+sangulum-engine exec trial --backend firecracker --json -- sh -ec "$build_script" build 42
+sangulum-engine checkpoint trial --name saved --json
+sangulum-engine inspect saved --json
+sangulum-engine drop trial --json
 ```
 
 Use the same literal argv on a directory branch with `PATH="$SANGULUM_VM_DIR:$PATH"`
@@ -125,10 +125,10 @@ Pass only the expected values, never arbitrary or model-generated commands.
 
 ```sh
 backend=firecracker
-sangulum prepare --backend "$backend" --source . --rev HEAD --name seed --json \
+sangulum-engine prepare --backend "$backend" --source . --rev HEAD --name seed --json \
   -- sh -ec 'sh fixtures/tiny/build.sh 41; echo 41 >/tmp/ram; echo 41 >disk'
-sangulum fork seed --name edits --json
-sangulum exec edits --backend "$backend" --json -- sh -ec '
+sangulum-engine fork seed --name edits --json
+sangulum-engine exec edits --backend "$backend" --json -- sh -ec '
   for expected in "$@"; do
     previous=0
     ./tiny || previous=$?
@@ -226,13 +226,13 @@ For either Firecracker or direct KVM, let controllers exit and stop other
 clients. Keep the same `SANGULUM_HOME` and limits. For a branch named `trial`:
 
 ```sh
-sangulum inspect trial --json
-sangulum limits --json
-sangulum gc --dry-run --json
+sangulum-engine inspect trial --json
+sangulum-engine limits --json
+sangulum-engine gc --dry-run --json
 # Review all candidate IDs before collecting project-wide garbage.
-sangulum gc --collect --json
-sangulum limits --json
-sangulum inspect trial --json
+sangulum-engine gc --collect --json
+sangulum-engine limits --json
+sangulum-engine inspect trial --json
 ```
 
 Both GC modes require an idle catalog and can return `busy` while writers
