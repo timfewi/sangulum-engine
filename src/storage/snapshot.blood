@@ -206,14 +206,29 @@ priv fn import_commit(home: str, req: Request, root: str, mut report: Report)
 
 priv fn copy_tree(from: str, to: str, force_full: bool) -> str
     needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if force_full { return copy_fully(from, to)? }
+    let clone = start_clone(from, to)?
+    finish_clone(move clone, from, to)?
+}
+
+/// Starts to clone a tree, so that the caller can do something else in the meantime.
+priv fn start_clone(from: str, to: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("cp")
-    if !force_full {
-        cmd.args = ["-a", "--no-preserve=links", "--reflink=always", "--", from.clone(), to.clone()]
-        if status(std.sys.Process.run_status(cmd)?.status) == 0 {
-            return "reflink"
-        }
-        remove_object(to)?
-    }
+    cmd.args = ["-a", "--no-preserve=links", "--reflink=always", "--", from.clone(), to.clone()]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true,
+    })?
+}
+
+priv fn finish_clone(move clone: std.sys.IoChild, from: str, to: str) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if status(std.sys.IoChild.wait(move clone)?) == 0 { return "reflink" }
+    remove_object(to)?
+    copy_fully(from, to)?
+}
+
+priv fn copy_fully(from: str, to: str) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let cmd = std.sys.command("cp")
     cmd.args = ["-a", "--no-preserve=links", "--reflink=never", "--", from.clone(), to.clone()]
     let _ = tool(cmd)?
     "full"

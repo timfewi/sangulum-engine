@@ -156,11 +156,41 @@ priv fn survey_for(input: str, data: str, mut seen: Map<str, std.sys.Stat>)
     survey_tree(data, .Some(entry), mut seen)?
 }
 
+const READ_AHEAD_BYTES: u64 = 256 * 1048576
+
+/// Asks the kernel to load the files that a run hashes at its end. The files of a new fork are not in memory,
+/// even if those of its base are, and reading them one after the other takes several times as long. This is only
+/// a hint, so a file that cannot be opened or changed since the survey is left to the hash. The check is the one
+/// of `hash_file`, so a surveyed file can still be announced after its directory moved elsewhere. Returns the
+/// announced bytes, at most `limit`.
+priv fn announce_reads(data: str, seen: Map<str, std.sys.Stat>, limit: u64) -> u64 needs { std.sys.Fs } {
+    let left = limit
+    seen.for_each { path, info =>
+        let hashed = path.starts_with("$data/workspace/") || path.starts_with("$data/output/")
+        if hashed && info.kind is .File && info.len > 0 && info.len <= left && announced(path, info) {
+            left -= info.len
+        }
+    }
+    limit - left
+}
+
+priv fn announced(path: str, info: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if std.sys.Fs.stat_fd(fd)? != info { return false }
+        std.sys.advise_file(fd.borrow(), 0, info.len, .WillNeed)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 /// Copies `data` into the new directory `input` and returns the files that a later change cannot leave
 /// looking the same. This needs a clone, which writes back what is still in memory, so that the next write
 /// through an existing memory mapping sets a new time. After a full copy it might not. A kernel write
 /// into a mapping, such as direct I/O, that has already pinned its pages when the clone starts escapes this.
-priv fn capture_input(data: str, input: str) -> Map<str, std.sys.Stat>
+priv fn capture_input(data: str, input: str, cold: bool) -> Map<str, std.sys.Stat>
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Problem } {
     std.sys.Fs.create_dir_mode(input, 448)?
     let seen: Map<str, std.sys.Stat> = Map.new()
@@ -170,8 +200,10 @@ priv fn capture_input(data: str, input: str) -> Map<str, std.sys.Stat>
             fail error
         },
     }
+    let clone = start_clone(data, "$input/data")?
+    if cold { let _ = announce_reads(data, seen, READ_AHEAD_BYTES) }
     let settled: Map<str, std.sys.Stat> = Map.new()
-    if copy_tree(data, "$input/data", false)? == "reflink" {
+    if finish_clone(move clone, data, "$input/data")? == "reflink" {
         keep_settled(data, seen, mut settled)?
     }
     settled
@@ -204,7 +236,7 @@ priv fn execute(home: str, mut report: Report, argv: Vec<str>, policy: ExecPolic
     if policy.clean_env {
         ensure_dir("$root/data/home")?
     }
-    let settled = if report.kind == "branch" { capture_input("$root/data", input)? } else { Map.new() }
+    let settled = if report.kind == "branch" { capture_input("$root/data", input, report.runs.is_empty())? } else { Map.new() }
     let run = Run {
         run_id: id.clone(), argv: argv.clone(), started_at_ns: std.time.wall_ns(),
         stdout_path: "$logs/$id.out", stderr_path: "$logs/$id.err",
