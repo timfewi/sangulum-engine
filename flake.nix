@@ -64,6 +64,9 @@
                 blood
                 clang
                 pkgs.coreutils
+                pkgs.findutils
+                pkgs.git
+                pkgs.gnutar
                 pkgs.bashInteractive
               ];
             };

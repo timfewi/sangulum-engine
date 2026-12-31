@@ -60,6 +60,22 @@ and evaluates the flake for both Linux systems, as CI does.
 
 Include the checks you ran and any missing prerequisites in the pull request.
 
+### Sangulum Build
+
+`BUILD.sangulum` describes the program for [Sangulum Build](https://github.com/timfewi/sangulum.build),
+which builds it and runs the unit tests in private workspaces that hold only the declared files.
+This is optional and replaces neither `just check` nor the client and VM tests, which it cannot
+run. Run it inside `nix develop`. The command names the revision that the manifest was checked with:
+
+```sh
+nix run github:timfewi/sangulum.build/eb153a7c1d1a56ee31319c2f4da2b26d2f4a6820 -- verify sangulum-engine
+```
+
+`src/engine.files` names every source below `src/`, with `test` before files that contain tests.
+After you add, move or remove a source, run the command with `plan` instead of `verify`. It fails
+if a source is missing from the list or a listed file does not exist, and says which. The flake has
+no input for Sangulum Build, because that project already pins the Engine.
+
 ## Virtual machines
 
 CI has no VM tests. Run them on Linux x86-64 with read and write access to `/dev/kvm`
