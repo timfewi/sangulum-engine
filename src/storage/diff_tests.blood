@@ -25,13 +25,13 @@ test "an input whose time cannot be read is removed again" {
         std.sys.Fs.make_dir_all("$root/data")?
         std.sys.Fs.write_atomic("$root/data/file", "content")?
         let failed = provide { LostInput } {
-            try { capture_input("$root/data", "$root/input")?.contains("unreachable") } catch {
+            try { capture_input("$root/data", "$root/input", true)?.contains("unreachable") } catch {
                 std.sys.IoError { kind, .. } => kind is .NotFound,
                 Problem { .. } => false,
             }
         }
         assert failed && std.sys.Fs.list(root)?.len() == 1
-        let _ = capture_input("$root/data", "$root/input")?
+        let _ = capture_input("$root/data", "$root/input", true)?
         assert std.sys.Fs.exists("$root/input/data/file")?
     }
 }

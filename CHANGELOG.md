@@ -5,6 +5,15 @@ User-visible changes appear here, newest first. For older entries, see
 
 ## Unreleased
 
+## [0.1.7] - 2026-12-31
+
+### Changed
+
+- The first `exec` in a new fork or replay is faster: the Engine asks the kernel to load the files while it
+  copies the input, instead of reading them one after the other at the end. With a short command, `fork` and
+  the first `exec` together took 10 to 17 % less time in projects with 20 and 104 files and 34 to 42 % less in
+  one with 1,533 files. A command that reads most files itself, such as a search, gains nothing. Later runs are the same.
+
 ## [0.1.6] - 2026-12-31
 
 ### Changed

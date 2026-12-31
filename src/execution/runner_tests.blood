@@ -1,0 +1,81 @@
+namespace sangulum
+
+priv fn announced_bytes(root: str, limit: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let seen: Map<str, std.sys.Stat> = Map.new()
+    for path in ["workspace", "workspace/large", "workspace/empty", "output/small", "home/private"] {
+        seen.insert("$root/$path", std.sys.Fs.lstat("$root/$path")?)
+    }
+    announce_reads(root, seen, limit)
+}
+
+test "only files that a run hashes are announced, within the limit and even if some are gone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let directory = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move directory)?
+        let root = std.sys.Fs.resolve(directory.path())?
+        let files: Vec<(str, u64)> = [("workspace/large", 5000), ("workspace/empty", 0), ("output/small", 70), ("home/private", 900)]
+        for (path, size) in files {
+            std.sys.Fs.make_dir_all(std.path.parent("$root/$path") ?? "")?
+            std.sys.Fs.write("$root/$path", Vec.filled<u8>(size, 97))?
+        }
+        assert announced_bytes(root, 1_000_000)? == 5070
+        assert announced_bytes(root, 5000)? <= 5000
+        assert announced_bytes(root, 4999)? == 70
+        assert announced_bytes(root, 0)? == 0
+        let info = std.sys.Fs.lstat("$root/output/small")?
+        assert announced("$root/output/small", info)
+        assert !announced("$root/output/gone", info) && !announced("$root/output/small/file", info)
+        assert !announced("$root/home/private", info)
+        std.sys.Fs.write("$root/output/small", Vec.filled<u8>(71, 97))?
+        assert !announced("$root/output/small", info)
+    }
+}
+
+test "a file is announced only if every part of its entry is still the same" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let directory = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move directory)?
+        let path = "${std.sys.Fs.resolve(directory.path())?}/file"
+        std.sys.Fs.write_atomic(path, "content")?
+        let info = std.sys.Fs.lstat(path)?
+        assert announced(path, info)
+        assert !announced(path, std.sys.Stat { dev: info.dev + 1, ..info })
+        assert !announced(path, std.sys.Stat { inode: info.inode + 1, ..info })
+        assert !announced(path, std.sys.Stat { len: info.len + 1, ..info })
+        assert !announced(path, std.sys.Stat { modified: std.time.Timestamp { ns: info.modified.ns + 1 }, ..info })
+        assert !announced(path, std.sys.Stat { changed: std.time.Timestamp { ns: info.changed.ns + 1 }, ..info })
+    }
+}
+
+test "replaced files, directories and pipes are not announced" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let directory = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move directory)?
+        let root = std.sys.Fs.resolve(directory.path())?
+        for path in ["workspace/sub", "home"] {
+            std.sys.Fs.make_dir_all("$root/$path")?
+            std.sys.Fs.write_atomic("$root/$path/file", "content")?
+        }
+        let path = "$root/workspace/sub/file"
+        let info = std.sys.Fs.lstat(path)?
+        std.sys.Fs.write_atomic("$root/other", "CONTENT")?
+        std.sys.Fs.set_times("$root/other", .Omit, .At { value: info.modified })?
+        std.sys.Fs.rename("$root/other", path)?
+        let replaced = std.sys.Fs.lstat(path)?
+        assert replaced.len == info.len && replaced.modified == info.modified
+        assert !announced(path, info) && announced(path, replaced)
+
+        std.sys.Fs.rename("$root/workspace/sub", "$root/moved")?
+        std.sys.Fs.symlink("../home", "$root/workspace/sub")?
+        assert std.sys.Fs.read_text(path)? == "content"
+        assert !announced(path, replaced)
+
+        std.sys.Fs.symlink("moved/file", "$root/link")?
+        assert !announced("$root/link", replaced)
+
+        let cmd = std.sys.command("mkfifo")
+        cmd.args = ["$root/pipe"]
+        assert status(std.sys.Process.run_status(cmd)?.status) == 0
+        assert !announced("$root/pipe", replaced)
+    }
+}
