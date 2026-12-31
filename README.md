@@ -149,7 +149,7 @@ sangulum-engine exec example --json -- sh -ec '"$SANGULUM_OUTPUT_DIR/program"'
 Blood 0.0.26 looks for the linker of LLVM and also finds the one of the host,
 such as `ld.lld-18` in `/usr/bin` on Ubuntu. Clang from Nix cannot use that one
 and fails with `invalid linker name`. The development shell therefore puts the
-matching linker, such as `ld.lld-21`, next to `blood`. If you use your own
+matching linker, such as `ld.lld-21`, next to `clang`. If you use your own
 toolchain with the recipe, do the same: it only searches the directories of
 `blood`, `clang`, `env` and `sh`.
 

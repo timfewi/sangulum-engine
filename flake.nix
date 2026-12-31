@@ -45,18 +45,24 @@
               tar -xzf "$src" -C "$out/libexec/blood"
               autoPatchelf "$out/libexec/blood/blood" "$out/libexec/blood/blood-dev"
               ln -s "$out/libexec/blood/blood" "$out/bin/blood"
-              ln -s "${pkgs.lld}/bin/ld.lld" "$out/bin/ld.lld-${pkgs.lib.versions.major pkgs.lld.version}"
             '';
           });
+          clang = pkgs.symlinkJoin {
+            name = "clang-with-lld-${pkgs.clang.version}";
+            paths = [ pkgs.clang ];
+            postBuild = ''
+              ln -s "${pkgs.lld}/bin/ld.lld" "$out/bin/ld.lld-${pkgs.lib.versions.major pkgs.lld.version}"
+            '';
+          };
         in
         {
           default = pkgs.mkShellNoCC {
             env = {
-              BLOOD_CC = "${pkgs.clang}/bin/clang";
+              BLOOD_CC = "${clang}/bin/clang";
               BLOOD_TOOLCHAIN_AUTO = "0";
               SANGULUM_BLOOD_V1_PATH = pkgs.lib.makeBinPath [
                 blood
-                pkgs.clang
+                clang
                 pkgs.coreutils
                 pkgs.bashInteractive
               ];
@@ -66,7 +72,7 @@
               blood
               pkgs.bashInteractive
               pkgs.bubblewrap
-              pkgs.clang
+              clang
               pkgs.coreutils
               pkgs.deadnix
               pkgs.editorconfig-checker
