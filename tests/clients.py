@@ -71,6 +71,7 @@ class ClientCase(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.home = self.root / "private state"
         self.env = dict(os.environ, SANGULUM_HOME=str(self.home))
+        self.env.pop("XDG_STATE_HOME", None)
         self.source = self.root / "source"
         subprocess.run(
             ["git", "clone", "--quiet", "--local", "--no-hardlinks", ROOT, self.source],
@@ -80,6 +81,11 @@ class ClientCase(unittest.TestCase):
             ["git", "-C", self.source, "rev-parse", "HEAD"], text=True
         ).strip()
         self.prepare = ["prepare", "--source", self.source, "--rev", "HEAD", "--name", "base"]
+
+    def use_default_state(self, **places):
+        for name in ("SANGULUM_HOME", "XDG_STATE_HOME", "HOME"):
+            self.env.pop(name, None)
+        self.env.update({name: str(path) for name, path in places.items()})
 
     def start(self, *args, barrier=None):
         argv = [CLI, *args]
@@ -367,10 +373,9 @@ class Clients(ClientCase):
         (Path(branch["workspace_path"]) / "out").symlink_to(target)
         self.call("drop", "a")
         self.assertEqual(target.read_text(), "untouched")
-        self.env.pop("SANGULUM_HOME")
-        self.call("inspect", "base", code=1)
-        self.env["SANGULUM_HOME"] = "relative"
-        self.call("inspect", "base", code=1)
+        for value in ("", "relative"):
+            self.env["SANGULUM_HOME"] = value
+            self.assertEqual(self.call("inspect", "base", code=1)["error"]["code"], "home")
         alias = self.root / "alias"
         alias.symlink_to(self.home)
         self.env["SANGULUM_HOME"] = str(alias)
@@ -378,6 +383,61 @@ class Clients(ClientCase):
         self.env["SANGULUM_HOME"] = str(self.source / "state")
         self.call(*self.prepare, code=1)
         self.assertFalse((self.source / "state").exists())
+
+    def test_the_default_state_lies_below_the_home_directory(self):
+        user, link = self.root / "user home", self.root / "link"
+        user.mkdir()
+        link.symlink_to(user)
+        self.use_default_state(HOME=link)
+        state = user / ".local/state/sangulum-engine"
+        self.call(*self.prepare)
+        self.assertEqual((state.stat().st_mode & 0o777, (state / "v1").stat().st_mode & 0o777), (0o700, 0o700))
+        workspace = Path(self.call("fork", "base", "--name", "work")["workspace_path"])
+        self.assertTrue(workspace.is_relative_to(state / "v1/objects"))
+        probe = "import os, sys; print(os.environ.get('SANGULUM_HOME'), os.environ['HOME'], os.path.exists(sys.argv[1]))"
+        private = workspace.parent / "home"
+        for flags, seen in (((), (link, True)), (("--clean-env",), (private, True)), (("--sandbox",), (private, False))):
+            with self.subTest(flags=flags):
+                run = self.call("exec", "work", *flags, "--", sys.executable, "-c", probe, state / "v1/names/work")["run"]
+                self.assertEqual(Path(run["stdout_path"]).read_text(), f"None {seen[0]} {seen[1]}\n")
+        self.assertEqual(self.call("replay", run["run_id"], "--name", "again")["kind"], "branch")
+        self.call("checkpoint", "work", "--name", "saved")
+        self.assertIsNone(self.call("limits")["policy"])
+        listed = self.call("list")["objects"]
+        self.assertEqual({item["name"] for item in listed}, {"base", "work", "again", "saved"})
+        self.env["SANGULUM_HOME"] = str(state)
+        self.assertEqual(self.call("list")["objects"], listed)
+
+    def test_xdg_state_home_comes_before_the_home_directory(self):
+        user, xdg = self.root / "user", self.root / "xdg"
+        user.mkdir()
+        self.use_default_state(HOME=user, XDG_STATE_HOME=xdg)
+        self.call(*self.prepare)
+        self.assertTrue((xdg / "sangulum-engine/v1/names/base").is_file())
+        self.assertEqual(list(user.iterdir()), [])
+
+    def test_a_default_that_depends_on_the_process_stays_the_same(self):
+        self.use_default_state(XDG_STATE_HOME="/proc/self/cwd")
+        self.call(*self.prepare, "--", "touch", "prepared")
+        workspace = Path(self.call("fork", "base", "--name", "work")["workspace_path"])
+        self.assertTrue(workspace.is_relative_to(self.root / "sangulum-engine/v1/objects"))
+        for flags in ((), ("--clean-env",)):
+            with self.subTest(flags=flags):
+                self.call("exec", "work", *flags, "--", "touch", "ran")
+        self.assertTrue((workspace / "prepared").exists())
+        self.assertFalse((workspace / "sangulum-engine").exists())
+
+    def test_a_default_state_that_cannot_be_used_is_reported(self):
+        self.use_default_state()
+        error = self.call("list", code=1)["error"]
+        self.assertEqual(error, {"code": "home", "message": "set SANGULUM_HOME to a dedicated absolute path, because "
+                                                            "neither XDG_STATE_HOME nor HOME is one"})
+        self.use_default_state(HOME=self.source)
+        error = self.call(*self.prepare, code=1)["error"]
+        self.assertEqual(error["code"], "home")
+        self.assertIn(f"{self.source}/.local/state/sangulum-engine", error["message"])
+        self.assertIn("set SANGULUM_HOME to another directory", error["message"])
+        self.assertFalse((self.source / ".local").exists())
 
     def test_cancellation_and_recovery(self):
         for op, sig in [(self.prepare, signal.SIGKILL), (["exec", "a"], signal.SIGTERM)]:
@@ -1349,6 +1409,7 @@ class Restrictions(ClientCase):
         dump = [sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"]
         inherited = json.loads(self.output(self.call("exec", "work", "--", *dump)))
         self.assertEqual(inherited["CALLER_SECRET"], "secret")
+        self.assertEqual(inherited["SANGULUM_HOME"], str(self.home))
         result = self.call("exec", "work", "--clean-env", "--pass-env", "CALLER_ALLOWED", "--", *dump)
         seen = json.loads(self.output(result))
         seen.pop("LC_CTYPE", None)
@@ -2565,6 +2626,26 @@ class Sharing(ClientCase):
     def recipe(self, name, policy="artifact", *options):
         return [*self.prepare[:-1], name, "--recipe", "blood-v1", "--package", "fixtures/hello",
                 "--reuse", policy, *options]
+
+    def test_builds_are_shared_in_the_default_state(self):
+        user = self.root / "user"
+        user.mkdir()
+        self.use_default_state(HOME=user)
+        works = [self.call(*self.recipe(name))["work"] for name in ("first", "second")]
+        self.assertEqual([work["status"] for work in works], ["built", "hit"])
+        self.assertTrue((user / ".local/state/sangulum-engine/v1/work/cache" / works[0]["key"]).is_dir())
+
+    def test_a_build_worker_uses_the_state_of_its_client(self):
+        state = self.root / "state"
+        state.mkdir()
+        self.use_default_state(XDG_STATE_HOME="/proc/self/fd/0")
+        directory = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, directory)
+        for name, status in (("first", "built"), ("second", "hit")):
+            process = subprocess.run([CLI, "--json", *self.recipe(name)], stdin=directory, env=self.env, cwd=self.root,
+                                     text=True, capture_output=True, timeout=30)
+            self.assertEqual(json.loads(process.stdout)["work"]["status"], status, process.stderr)
+        self.assertTrue((state / "sangulum-engine/v1/names/second").is_file())
 
     def subscription(self, process):
         deadline = time.monotonic() + 5

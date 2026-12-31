@@ -29,6 +29,6 @@ Only run workloads you trust. No backend is a boundary against hostile code.
 
 Please report a command that reaches something its mode is documented to hide.
 
-Use a dedicated private `SANGULUM_HOME` outside all checkouts. It holds copies of
+Keep the [state directory](docs/cli-v1.md#state-directory) private and outside all checkouts. It holds copies of
 workspaces, logs and guest memory. Do not pass secrets in arguments, because
 the engine records them.

@@ -218,13 +218,12 @@ priv fn execute(home: str, mut report: Report, argv: Vec<str>, policy: ExecPolic
     let input = "$home/inputs/$id"
     let cwd = report.workspace_path.clone()
     let vars = if policy.clean_env {
-        let user_home = "$root/data/home"
-        let vars = closed_environment(report.env, cwd, user_home, policy.pass_env)?
-        vars.push("SANGULUM_HOME=${std.sys.Env.var("SANGULUM_HOME") ?? ""}")
-        vars
+        closed_environment(report.env, cwd, "$root/data/home", policy.pass_env)?
     } else {
         environment(report.env, cwd)
     }
+    let inherits = !policy.clean_env && std.sys.Env.var("SANGULUM_HOME").is_some()
+    if !inherits { vars.push("SANGULUM_HOME=${std.path.parent(home) ?? ""}") }
     let sandboxed = !policy.sandbox.is_empty()
     let wrapper: Vec<str> = if sandboxed {
         let words = sandbox_words(home, "$root/data", cwd, policy)?
@@ -252,7 +251,7 @@ priv fn execute(home: str, mut report: Report, argv: Vec<str>, policy: ExecPolic
         save(home, report)?
     }
     let cmd = std.sys.command("/proc/self/exe")
-    cmd.args = ["__supervise", report.name.clone(), report.id.clone(), id.clone(), "${policy.timeout_s}", if sandboxed { "sandbox" } else if policy.clean_env { "clean" } else { "inherit" }]
+    cmd.args = ["__supervise", report.name.clone(), report.id.clone(), id.clone(), "${policy.timeout_s}", if sandboxed { "sandbox" } else if inherits { "inherit" } else { "clean" }]
     for arg in wrapper {
         cmd.args.push(arg.clone())
     }

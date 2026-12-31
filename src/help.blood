@@ -2,7 +2,7 @@
 namespace sangulum
 
 pub const PROGRAM: str = "sangulum-engine"
-pub const VERSION: str = "0.1.10"
+pub const VERSION: str = "0.1.11"
 
 priv struct Command {
     name: str,
@@ -151,7 +151,7 @@ priv fn overview(styled: bool) -> str {
         ("-h, --help", "Show this help, or that of a command"),
         ("-V, --version", "Show the version"),
     ], styled))
-    text.push("\nSet SANGULUM_HOME to a private absolute directory outside of the project.\n")
+    text.push("\nThe state goes to SANGULUM_HOME, a private absolute directory outside of the\nproject, else to sangulum-engine in XDG_STATE_HOME or ~/.local/state.\n")
     text.push("`$PROGRAM COMMAND --help` explains one command. `sangulum engine COMMAND`\nof Sangulum Build 0.0.11 and later starts this program as well.\n")
     text
 }

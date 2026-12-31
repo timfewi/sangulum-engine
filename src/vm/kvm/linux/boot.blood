@@ -320,13 +320,13 @@ priv fn linux_worker(parent: str, op: str, input: str = "") -> u8
     0
 }
 
-priv fn direct_exchange(report: Report, generation: str, nonce: str, sequence: u64, argv: Vec<str>) -> VmExchange
-    needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn direct_exchange(home: str, report: Report, generation: str, nonce: str, sequence: u64, argv: Vec<str>) -> VmExchange
+    needs { std.sys.Env, std.sys.Process } fails { Problem, std.sys.IoError } {
     let request = DirectRequest {
         name: report.name.clone(), id: report.id.clone(), generation: generation.clone(), nonce: nonce.clone(),
         source: report.vm.clone(), argv: argv.clone(),
     }
-    let output = linux_operation("kvm-run", std.json.encode(request))?
+    let output = linux_operation("kvm-run", std.json.encode(request), .Some(worker_environment(home)))?
     direct_result(output, request, sequence)?
 }
 
@@ -342,7 +342,7 @@ priv fn direct_result(output: str, request: DirectRequest, sequence: u64) -> VmE
     result.exchange
 }
 
-priv fn linux_operation(op: str, input: str = "") -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn linux_operation(op: str, input: str = "", env: Option<Vec<str>> = .None) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
     let cmd = std.sys.command("/proc/self/exe")
     let worker = match op {
         "kvm-boot" => "__kvm_boot",
@@ -354,6 +354,7 @@ priv fn linux_operation(op: str, input: str = "") -> str needs { std.sys.Process
     }
     cmd.args = [worker, "${std.os.current_pid()}"]
     if op == "kvm-run" { cmd.args.push(input.clone()) }
+    cmd.env = env.clone()
     cmd.timeout_ns = if op == "kvm-disk" || op == "kvm-restore" { 32_000_000_000 } else { 12_000_000_000 }
     let result = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { kind: .TimedOut, .. } => fail problem("kvm_timeout", "Linux boot worker timed out"),

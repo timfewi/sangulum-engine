@@ -1,0 +1,85 @@
+namespace sangulum
+
+priv fn chosen_root() -> str needs { std.sys.Fs, std.sys.Env } {
+    try { state_root()? } catch {
+        Problem { code, message } => "$code: $message",
+        std.sys.IoError { path, .. } => "io: $path",
+    }
+}
+
+test "the state goes to SANGULUM_HOME, else to the home directory of the user" {
+    let wrong = "home: set SANGULUM_HOME to a dedicated absolute path without symlinks or traversal"
+    let missing = "home: set SANGULUM_HOME to a dedicated absolute path, because neither XDG_STATE_HOME nor HOME is one"
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let directory = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move directory)?
+        let root = std.sys.Fs.resolve(directory.path())?
+        let user = "$root/user"
+        std.sys.Fs.make_dir_all(user)?
+        std.sys.Fs.symlink(user, "$root/link")?
+        std.sys.Fs.make_dir_all("$root/linked")?
+        std.sys.Fs.symlink(user, "$root/linked/sangulum-engine")?
+        std.sys.Fs.make_dir_all("$root/top")?
+        std.sys.Fs.symlink("/", "$root/top/sangulum-engine")?
+        std.sys.Fs.symlink("loop", "$root/loop")?
+        let into_home = "home: set SANGULUM_HOME to a dedicated absolute path, because the default leads to $user"
+        let cases: Vec<(Option<str>, Option<str>, Option<str>, str)> = [
+            (.Some("$root/state"), .Some("$root/xdg"), .Some(user.clone()), "$root/state"),
+            (.Some("$root/state"), .None, .None, "$root/state"),
+            (.Some(""), .Some("$root/xdg"), .Some(user.clone()), wrong.clone()),
+            (.Some("relative"), .Some("$root/xdg"), .Some(user.clone()), wrong.clone()),
+            (.Some("/"), .None, .Some(user.clone()), wrong.clone()),
+            (.Some(user.clone()), .None, .Some(user.clone()), wrong.clone()),
+            (.Some("$root/link/state"), .None, .Some(user.clone()), wrong.clone()),
+            (.Some("$root/user/../state"), .None, .Some(user.clone()), wrong),
+            (.None, .Some("$root/linked"), .Some(user.clone()), into_home.clone()),
+            (.None, .Some("$root/linked"), .Some("$user/"), into_home.clone()),
+            (.None, .Some("$root/linked"), .Some("$root/link"), into_home),
+            (.None, .Some("$root/linked"), .Some("$root/other"), user.clone()),
+            (.None, .Some("$root/top"), .Some(user.clone()), "home: set SANGULUM_HOME to a dedicated absolute path, because the default leads to /"),
+            (.None, .Some("$root/xdg"), .Some("$root/loop"), "$root/xdg/sangulum-engine"),
+            (.Some("$root/loop"), .Some("$root/xdg"), .Some(user.clone()), "io: $root/loop"),
+            (.None, .Some("$root/xdg"), .Some(user.clone()), "$root/xdg/sangulum-engine"),
+            (.None, .None, .Some(user.clone()), "$user/.local/state/sangulum-engine"),
+            (.None, .Some(""), .Some(user.clone()), "$user/.local/state/sangulum-engine"),
+            (.None, .Some("relative"), .Some("$user/"), "$user/.local/state/sangulum-engine"),
+            (.None, .None, .Some("$root/link"), "$user/.local/state/sangulum-engine"),
+            (.None, .None, .Some("/"), "/.local/state/sangulum-engine"),
+            (.None, .None, .Some("relative"), missing.clone()),
+            (.None, .Some(""), .Some(""), missing.clone()),
+            (.None, .None, .None, missing),
+        ]
+        for (own, xdg, home, expected) in cases {
+            provide { std.sys.Env.Test } {
+                for (name, value) in [("SANGULUM_HOME", own.clone()), ("XDG_STATE_HOME", xdg.clone()), ("HOME", home.clone())] {
+                    if value is .Some(text) { std.sys.Env.Test.set(name, text) }
+                }
+                assert chosen_root() == expected
+            }
+        }
+        for name in ["SANGULUM_HOME", "XDG_STATE_HOME", "HOME"] {
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set_bytes(name, [47, 255])?
+                assert chosen_root() == "home: $name is not valid UTF-8"
+                if name != "SANGULUM_HOME" {
+                    std.sys.Env.Test.set("SANGULUM_HOME", "$root/state")
+                    assert chosen_root() == "$root/state"
+                }
+            }
+        }
+        let mixed: Vec<(str, str, str, Vec<u8>, str)> = [
+            ("HOME", user.clone(), "XDG_STATE_HOME", [120, 255], "$user/.local/state/sangulum-engine"),
+            ("HOME", user.clone(), "XDG_STATE_HOME", [47, 255], "home: XDG_STATE_HOME is not valid UTF-8"),
+            ("XDG_STATE_HOME", "$root/xdg", "HOME", [120, 255], "$root/xdg/sangulum-engine"),
+            ("XDG_STATE_HOME", "$root/xdg", "HOME", [47, 255], "home: HOME is not valid UTF-8"),
+        ]
+        for (name, value, other, bytes, expected) in mixed {
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set(name, value)
+                std.sys.Env.Test.set_bytes(other, bytes)?
+                assert chosen_root() == expected
+            }
+        }
+        assert !std.sys.Fs.exists("$user/.local")? && !std.sys.Fs.exists("$root/xdg")? && !std.sys.Fs.exists("$root/state")?
+    }
+}

@@ -232,7 +232,7 @@ priv fn store_artifact(home: str, program: str, limit: u64, mut work: Work)
 }
 
 priv fn begin_build(home: str, req: Request, spec: Build, report: Report, limit: u64, mut work: Work) -> Option<std.sys.Fs.Lock>
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } fails { Problem, std.sys.IoError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc } fails { Problem, std.sys.IoError } {
     let gate = std.sys.Fs.lock_path("$home/work/gate")?
     defer std.sys.Fs.Lock.release(move gate)
     if !spec.eligible {

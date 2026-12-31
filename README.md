@@ -23,11 +23,9 @@ on its `PATH`.
 
 ## Local forks
 
-After `just build` in the [development shell](#development), set `SANGULUM_HOME` to a fresh
-absolute path outside the source checkout. From a Git project:
+After `just build` in the [development shell](#development), from a Git project:
 
 ```sh
-export SANGULUM_HOME="$(mktemp -d)"
 sangulum-engine prepare --source . --rev HEAD --name dev --json
 sangulum-engine fork dev --name trial --json
 sangulum-engine exec trial --json -- pwd
@@ -37,6 +35,10 @@ sangulum-engine list --json
 sangulum-engine drop trial --json
 sangulum-engine gc --dry-run --json
 ```
+
+The state goes to `SANGULUM_HOME` if you set it, else to `sangulum-engine` in `XDG_STATE_HOME` or
+`~/.local/state`. Projects that use the same [state directory](docs/cli-v1.md#state-directory) share names,
+limits and `gc`.
 
 Edit the branch's `workspace_path` directly. Append `-- COMMAND ...` to
 `prepare` for a one-time setup. `--rev` imports a commit and respects
@@ -141,7 +143,7 @@ Directory builds and tests require neither KVM headers nor a KVM device.
 
 Use `--reuse observe` on `prepare` or `exec` to measure duplicate work
 while still running it. For the [standalone Blood recipe](docs/cli-v1.md#optional-shared-builds),
-run in the pinned shell with a private `SANGULUM_HOME`:
+run in the pinned shell:
 
 ```sh
 sangulum-engine prepare --source . --rev HEAD --name hello --recipe blood-v1 --package fixtures/hello --reuse artifact --json

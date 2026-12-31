@@ -70,9 +70,10 @@ priv fn spawn_compiler(job: str, cmd: std.sys.Command) -> std.sys.IoChild
     })?
 }
 
-priv fn launch_worker(id: str, job: str) needs { std.sys.Process } fails { std.sys.IoError } {
+priv fn launch_worker(home: str, id: str, job: str) needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("/proc/self/exe")
     cmd.args = ["__build", id.clone()]
+    cmd.env = .Some(worker_environment(home))
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Null, stderr: .File { path: "$job/worker-error" },
         own_group: true, detached: true, reset_sigpipe: true,
@@ -88,7 +89,7 @@ priv fn launch_worker(id: str, job: str) needs { std.sys.Process } fails { std.s
 }
 
 priv fn subscribe(home: str, spec: Build, workspace: str, mut work: Work) -> std.sys.Fs.Lock
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError } {
     let active = "$home/work/active/${work.key}"
     let reserve = work.status == "built"
     if reserve && std.sys.Fs.exists(active)? {
@@ -127,7 +128,7 @@ priv fn subscribe(home: str, spec: Build, workspace: str, mut work: Work) -> std
         if work.policy == "verify" { std.sys.Fs.write_atomic("$job/verify", id)? }
         std.sys.Fs.write_atomic(active, id)?
     }
-    launch_worker(id, job)?
+    launch_worker(home, id, job)?
     work.job_id = id
     move lease
 }

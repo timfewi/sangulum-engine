@@ -24,16 +24,56 @@ priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError, Prob
     }
 }
 
-priv fn state_home(source: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Problem } {
-    let root = std.sys.Env.var("SANGULUM_HOME") ?? ""
+priv fn path_variable(name: str) -> Option<str> needs { std.sys.Env } fails { Problem } {
+    std.sys.Env.var_strict(name) catch {
+        std.Malformed { .. } => fail problem("home", "$name is not valid UTF-8"),
+    }
+}
+
+/// The value of a variable if it is an absolute path. A relative one does not count, as the XDG specification says,
+/// whatever its bytes are.
+priv fn absolute_variable(name: str) -> Option<str> needs { std.sys.Env } fails { Problem } {
+    let value = std.sys.Env.var_bytes(name) ?? return .None
+    if value.is_empty() || value.view_of()[0] != 47 { return .None }
+    path_variable(name)?
+}
+
+/// The place for the state of a program in the home directory of the user, with its symlinks resolved.
+priv fn default_root() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Problem } {
+    let user_home = absolute_variable("HOME")? ?? ""
+    let chosen = if absolute_variable("XDG_STATE_HOME")? is .Some(state) {
+        std.path.join(state, "sangulum-engine")
+    } else if !user_home.is_empty() {
+        std.path.join(user_home, ".local/state/sangulum-engine")
+    } else {
+        fail problem("home", "set SANGULUM_HOME to a dedicated absolute path, because neither XDG_STATE_HOME nor HOME is one")
+    }
+    let root = std.sys.Fs.resolve(chosen)?
+    if !user_home.is_empty() {
+        user_home = std.sys.Fs.resolve(user_home) catch { std.sys.IoError { .. } => user_home }
+    }
+    if root == "/" || root == user_home {
+        fail problem("home", "set SANGULUM_HOME to a dedicated absolute path, because the default leads to $root")
+    }
+    root
+}
+
+/// `SANGULUM_HOME` whenever it is set, so that an empty or wrong value is reported instead of replaced.
+priv fn state_root() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Problem } {
+    let root = path_variable("SANGULUM_HOME")? ?? return default_root()?
     if !root.starts_with("/") || root == "/" || root == (std.sys.Env.var("HOME") ?? "")
         || std.sys.Fs.resolve(root)? != root {
         fail problem("home", "set SANGULUM_HOME to a dedicated absolute path without symlinks or traversal")
     }
+    root
+}
+
+priv fn state_home(source: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Problem } {
+    let root = state_root()?
     if !source.is_empty() {
         let checkout = std.sys.Fs.resolve(source)?
         if checkout == "/" || root == checkout || root.starts_with("$checkout/") || checkout.starts_with("$root/") {
-            fail problem("home", "source and SANGULUM_HOME must be separate directories")
+            fail problem("home", "source $checkout and state directory $root must be separate, set SANGULUM_HOME to another directory")
         }
     }
     let parent = std.path.parent(root) ?? "/"
@@ -52,6 +92,17 @@ priv fn state_home(source: str) -> str needs { std.sys.Fs, std.sys.Env } fails {
         ensure_dir("$home/work/$dir")?
     }
     home
+}
+
+/// The environment for a process of the Engine that works in `home`. It must not choose the state directory again,
+/// because a path like `/proc/self/cwd` leads elsewhere from another process.
+priv fn worker_environment(home: str) -> Vec<str> needs { std.sys.Env } {
+    let vars: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if key != "SANGULUM_HOME" { vars.push("$key=$value") }
+    }
+    vars.push("SANGULUM_HOME=${std.path.parent(home) ?? ""}")
+    vars
 }
 
 priv fn object_path(home: str, name: str, id: str) -> str {
