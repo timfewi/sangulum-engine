@@ -177,11 +177,7 @@ priv fn dispatch(args: Vec<str>) -> u8
             std.sys.Stdio.write_out("$text\n")?
             return 0
         }
-        if op == "prepare" || op == "exec" || op == "replay" {
-            if std.sys.which("git", .AllowScripts).is_none() {
-                fail problem("missing_tool", "cannot find git on PATH; enter the development shell")
-            }
-        }
+        require_tools(req)?
         let home = state_home(req.source)?
         require_policy_layout(home, req)?
         let mode: std.sys.Fs.Lock.Kind = if op == "gc" { .Exclusive } else { .Shared }
