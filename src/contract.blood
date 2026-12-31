@@ -248,7 +248,7 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
             fail problem("usage", "invalid or missing name")
         }
         if op == "replay" && !valid_id(name) {
-            fail problem("usage", "replay requires a run UUID")
+            fail problem("usage", "replay requires a run UUID, which `exec` returns as `run_id`")
         }
         if op == "fork" || op == "checkpoint" || op == "replay" {
             req.base = name
