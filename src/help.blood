@@ -2,7 +2,7 @@
 namespace sangulum
 
 pub const PROGRAM: str = "sangulum-engine"
-pub const VERSION: str = "0.1.8"
+pub const VERSION: str = "0.1.9"
 
 priv struct Command {
     name: str,
@@ -162,6 +162,7 @@ priv fn explain(command: Command, styled: bool) -> str {
     text.push("${command.summary}.\n\n${heading("Usage", styled)}  $PROGRAM ${command.name}$usage\n\n${heading("Options", styled)}")
     let rows = command.options.clone()
     rows.push(("--json", "Print one JSON object"))
+    if describes_object(command.name) { rows.push(("--brief", "Leave earlier runs and private paths out of the JSON object")) }
     text.push(columns(rows, styled))
     text.push("\n${heading("Example", styled)}  $PROGRAM ${command.example}\n")
     text

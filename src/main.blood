@@ -123,6 +123,7 @@ priv fn dispatch(args: Vec<str>) -> u8
         }
     }
     let op = options.get_cloned(0) ?? ""
+    let brief = false
     let report = try {
         if op == "limits" {
             if separated || repeated_json { fail problem("usage", "unexpected command or repeated --json") }
@@ -131,6 +132,8 @@ priv fn dispatch(args: Vec<str>) -> u8
             return 0
         }
         let req = parse(options, separated, move argv)?
+        if req.brief && !json { fail problem("usage", "--brief requires --json") }
+        brief = req.brief
         if op == "kvm-restore" {
             let result = linux_operation(op)?
             let proof = std.json.decode<RestoreProof>(result) catch {
@@ -208,7 +211,9 @@ priv fn dispatch(args: Vec<str>) -> u8
         std.sys.Stdio.eprintln("$PROGRAM: preparation failed, its logs are removed\n${report.failure_output[0..report.failure_output.len() - 1]}")
         report.failure_output = ""
     }
-    let text = if json {
+    let text = if brief {
+        encode_brief(report) catch { std.json.Bad { .. } => std.json.encode(report) }
+    } else if json {
         std.json.encode(report)
     } else {
         render(report)

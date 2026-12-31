@@ -5,6 +5,14 @@ User-visible changes appear here, newest first. For older entries, see
 
 ## Unreleased
 
+## [0.1.9] - 2026-12-31
+
+### Added
+
+- `--brief` with `--json` leaves `env`, `run_ids` and `runs` out of the response of `prepare`, `fork`, `exec`,
+  `checkpoint`, `replay` and `inspect`. Without it, each response repeats all runs of the branch: after 30 short
+  runs that was 41 KB for one `exec`, and with it 2 KB. Responses without the option are unchanged.
+
 ## [0.1.8] - 2026-12-31
 
 ### Changed
