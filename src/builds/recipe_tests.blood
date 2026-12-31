@@ -25,3 +25,14 @@ test "a version cannot relax the standalone manifest shape" {
     assert !reusable_manifest(manifest.replace("hello.main", "other.main"))
     assert !reusable_manifest(manifest.replace("0.0.26", "0.0.25"))
 }
+
+test "pinned tool directories may come in any order and with others, but none may be missing" {
+    let tools: Vec<str> = ["/nix/store/a/bin", "/nix/store/b/bin", "/nix/store/a/bin"]
+    assert all_pinned(tools, "/nix/store/a/bin:/nix/store/b/bin")
+    assert all_pinned(tools, "/nix/store/c/bin:/nix/store/b/bin:/nix/store/a/bin")
+    for pinned in ["", ":", "/nix/store/a/bin", "/nix/store/a/bin:/nix/store/b", "/nix/store/a/bin:/nix/store/b/bin/",
+        "/nix/store/a/bin /nix/store/b/bin", "/nix/store:/nix/store/a/bin"] {
+        assert !all_pinned(tools, pinned)
+    }
+    assert !all_pinned([""], "")
+}

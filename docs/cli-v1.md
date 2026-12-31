@@ -961,9 +961,10 @@ The key is SHA-256 of a versioned, ordered JSON build description:
   (kernel, release and machine), immutable resolved tool identities and
   `dependencies_sha256` (bundled std identity plus lock digest or absence).
   `toolchain_sha256` fingerprints resolved Blood, Clang, env and sh paths.
-  Their immutable Nix store identities include the toolchain closure. The
-  selected directories must match `SANGULUM_BLOOD_V1_PATH` supplied by the
-  engine's pinned shell. Use that environment for clients too.
+  Their immutable Nix store identities include the toolchain closure.
+  `SANGULUM_BLOOD_V1_PATH`, which the engine's pinned shell sets, must list
+  the directory of each of the four tools. The order and further directories
+  do not matter: the build gets only the directories of the tools as `PATH`.
 - `environment_sha256` fingerprints the closed environment and private
   directory roles. `BLOOD_CC` and `PATH` select the tools above;
   `BLOOD_CPU=generic`, `BLOOD_TOOLCHAIN_AUTO=0`, `BLOOD_OFFLINE=1`,

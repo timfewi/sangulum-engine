@@ -5,6 +5,13 @@ User-visible changes appear here, newest first. For older entries, see
 
 ## Unreleased
 
+## [0.1.6] - 2026-12-31
+
+### Changed
+
+- The recipe `blood-v1` also shares builds if `SANGULUM_BLOOD_V1_PATH` lists the directories of its tools in
+  another order or with further ones. Before, clients with their own list always got `unverified_toolchain`.
+
 ## [0.1.5] - 2026-12-31
 
 ### Added
