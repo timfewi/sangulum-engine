@@ -1,0 +1,14 @@
+namespace sangulum
+
+test "a digest covers the whole file, also an empty one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let directory = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move directory)?
+        let path = "${directory.path()}/log"
+        std.sys.Fs.write(path, [])?
+        assert digest(path)? == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        std.sys.Fs.write(path, Vec.filled<u8>(1_000_000, 97))?
+        assert digest(path)? == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        assert digest(path)? == file_digest(path)?
+    }
+}

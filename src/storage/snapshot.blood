@@ -101,16 +101,6 @@ priv fn survey_tree(root: str, now: Option<std.sys.Stat>, mut settled: Map<str, 
     }
 }
 
-priv fn digest(path: str) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
-    let cmd = std.sys.command("sha256sum")
-    cmd.args = ["--zero", "--", path.clone()]
-    let line = tool(cmd)?
-    if line.len() < 64 {
-        fail problem("tool", "sha256sum returned no digest for $path")
-    }
-    line[0..64].clone()
-}
-
 priv fn git_command(cwd: str) -> std.sys.Command needs { std.sys.Env } {
     let git = std.sys.command("git")
     git.cwd = cwd.clone()

@@ -5,6 +5,14 @@ User-visible changes appear here, newest first. For older entries, see
 
 ## Unreleased
 
+## [0.1.3] - 2026-12-31
+
+### Changed
+
+- The Engine hashes logs and Git archives itself and no longer needs `sha256sum` on `PATH`. In a small
+  project `exec` takes about 9 % less time. After a command with 256 MB of output, the work that
+  follows takes about a fifth of the time.
+
 ## [0.1.2] - 2026-12-31
 
 ### Changed

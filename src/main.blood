@@ -178,10 +178,8 @@ priv fn dispatch(args: Vec<str>) -> u8
             return 0
         }
         if op == "prepare" || op == "exec" || op == "replay" {
-            for program in ["git", "sha256sum"] {
-                if std.sys.which(program, .AllowScripts).is_none() {
-                    fail problem("missing_tool", "cannot find $program on PATH; enter the development shell")
-                }
+            if std.sys.which("git", .AllowScripts).is_none() {
+                fail problem("missing_tool", "cannot find git on PATH; enter the development shell")
             }
         }
         let home = state_home(req.source)?

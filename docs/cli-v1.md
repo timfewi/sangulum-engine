@@ -9,8 +9,8 @@ VM backends are [Firecracker](firecracker.md) and
 Set `SANGULUM_HOME` to an absolute, canonical, dedicated private directory
 outside the source checkout.
 Use the same root for all clients. Use a fresh name for each preparation.
-Run inside `nix develop` or supply Git, GNU tar, GNU coreutils (`cp`,
-`chmod`, `sha256sum`) and GNU findutils (`find`) on `PATH`, plus `bwrap` for
+Run inside `nix develop` or supply Git, GNU tar, GNU coreutils (`cp` and
+`chmod`) and GNU findutils (`find`) on `PATH`, plus `bwrap` for
 [`--sandbox`](#sandbox). The runner
 needs Linux `/proc` and a filesystem with advisory
 locking and atomic renames. Source paths and arguments must be UTF-8.
