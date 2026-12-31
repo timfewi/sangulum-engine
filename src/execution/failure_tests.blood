@@ -1,0 +1,49 @@
+namespace sangulum
+
+priv fn tail_of(directory: str, bytes: Vec<u8>) -> str needs { std.sys.Fs, std.os.Libc } fails { Problem, std.sys.IoError, std.os.Errno } {
+    std.sys.Fs.write("$directory/log", bytes)?
+    log_tail("$directory/log", "stderr")?
+}
+
+test "control characters of a command never reach the terminal" {
+    assert printable(std.bytes.of_str("a\tb\r\nc\rd\n\re\r\r\n")) == "a\tb\nc\nd\n\ne\n\n"
+    assert printable([27, 91, 51, 49, 109, 114, 7, 127]) == "?[31mr??"
+    assert printable([194, 155, 195, 164, 194, 169]) == "?\u{e4}\u{a9}"
+    assert printable([97, 255, 98, 27]) == "a?b?"
+    assert printable([]) == ""
+}
+
+test "a log tail starts at a line and stays within its limit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        let directory = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move directory)?
+        let root = directory.path()
+        assert tail_of(root, [])? == ""
+        assert tail_of(root, std.bytes.of_str("one\ntwo"))? == "stderr:\none\ntwo\n"
+        let lines = ""
+        for i in 0..1000 { lines.push("line $i\n") }
+        let tail = tail_of(root, std.bytes.of_str(lines))?
+        assert tail.starts_with("stderr, last 40") && tail.contains(" of 8890 bytes:\nline ") && tail.ends_with("\nline 999\n")
+        let exact = "x\nerror\n"
+        for _ in 0..4089 { exact.push("a") }
+        exact.push("\n")
+        let whole = tail_of(root, std.bytes.of_str(exact))?
+        assert whole.starts_with("stderr, last 4096 of 4098 bytes:\nerror\naaa") && whole.ends_with("a\n")
+        assert tail_of(root, std.bytes.of_str(" \t\n\n"))? == "stderr:\n \t\n\n"
+        for end in ["\r", "\r\n", "\n"] {
+            let progress = ""
+            for _ in 0..5000 { progress.push("x") }
+            assert tail_of(root, std.bytes.of_str("$progress${end}fatal"))? == "stderr, last 5 of ${5005 + end.len()} bytes:\nfatal\n"
+        }
+        let endless = tail_of(root, Vec.filled<u8>(5000, 97))?
+        assert endless.starts_with("stderr, last 4096 of 5000 bytes:\naaa") && endless.ends_with("a\n")
+        let binary = tail_of(root, Vec.filled<u8>(4097, 128))?
+        assert binary.starts_with("stderr, last 4093 of 4097 bytes:\n???") && binary.ends_with("?\n")
+        let wide = ""
+        for _ in 0..3000 { wide.push("\u{e4}") }
+        wide.push("x")
+        let cut = tail_of(root, std.bytes.of_str(wide))?
+        assert cut.starts_with("stderr, last 4095 of 6001 bytes:\n\u{e4}") && !cut.contains("?")
+        assert failure_output("$root/none", "$root/log").starts_with("stdout: cannot be read\nstderr, last")
+    }
+}

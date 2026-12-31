@@ -204,6 +204,10 @@ priv fn dispatch(args: Vec<str>) -> u8
         std.sys.IoError { path, kind } => return reject(op, json, problem("io", "$path: ${std.text.show(kind)}")),
     }
     report.duration_ns = std.sys.Clock.now() - start
+    if !report.failure_output.is_empty() {
+        std.sys.Stdio.eprintln("$PROGRAM: preparation failed, its logs are removed\n${report.failure_output[0..report.failure_output.len() - 1]}")
+        report.failure_output = ""
+    }
     let text = if json {
         std.json.encode(report)
     } else {

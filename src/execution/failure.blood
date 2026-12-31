@@ -1,0 +1,71 @@
+namespace sangulum
+
+const TAIL_BYTES: u64 = 4096
+
+/// Makes command output safe to show in a terminal: only tabs and line breaks remain of the control characters.
+/// A carriage return ends a line, alone or before a line feed.
+/// Output that is not UTF-8 keeps its ASCII part.
+priv fn printable(bytes: [u8]) -> str {
+    let shown: Vec<u8> = []
+    let ascii: Vec<u8> = []
+    let previous: u8 = 0
+    for byte in bytes {
+        let before = previous
+        previous = byte
+        if before == 13 && byte == 10 { continue }
+        if before == 194 && byte >= 128 && byte < 160 {
+            shown[shown.len() - 1] = 63
+            continue
+        }
+        let clean: u8 = if byte == 13 { 10 } else if (byte < 32 && byte != 9 && byte != 10) || byte == 127 { 63 } else { byte }
+        shown.push(clean)
+        ascii.push(if clean < 128 { clean } else { 63 })
+    }
+    std.text.from_utf8(shown) catch {
+        std.Malformed { .. } => std.text.from_utf8(ascii) catch { std.Malformed { .. } => "(not text)" },
+    }
+}
+
+/// Returns the end of a log from the start of a line, or of a character if the line is too long.
+priv fn log_tail(path: str, label: str) -> str needs { std.sys.Fs, std.os.Libc } fails { Problem, std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.stat_fd(fd)?.len
+    if size == 0 { return "" }
+    let cut = size > TAIL_BYTES
+    let wanted = if cut { TAIL_BYTES + 1 } else { size }
+    let bytes = Vec.zeroed_u8(wanted)
+    let count: u64 = 0
+    while count < wanted {
+        let read = fd.pread(mut bytes.items.slice_mut(count, wanted), size - wanted + count)?
+        if read == 0 { fail problem("evidence", "log ended early: $path") }
+        count += read
+    }
+    let start: u64 = 0
+    if cut {
+        while start < count && bytes[start] != 10 && bytes[start] != 13 { start += 1 }
+        if start + 1 < count && bytes[start] == 13 && bytes[start + 1] == 10 { start += 1 }
+        start += 1
+        if start >= count {
+            start = 1
+            while start < 4 && bytes[start] >= 128 && bytes[start] < 192 { start += 1 }
+        }
+    }
+    let text = printable(bytes[start..count])
+    let end = if text.ends_with("\n") { "" } else { "\n" }
+    let part = if cut { ", last ${count - start} of $size bytes" } else { "" }
+    "$label$part:\n$text$end"
+}
+
+/// A preparation that fails removes its logs. This keeps their end for the person or agent who has to fix it.
+/// Logs that cannot be read must not hide the failure itself.
+priv fn failure_output(out: str, err: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let text = ""
+    for (path, label) in [(out.clone(), "stdout"), (err.clone(), "stderr")] {
+        let tail = log_tail(path, label) catch {
+            Problem { .. } | std.sys.IoError { .. } | std.os.Errno { .. } => "$label: cannot be read\n",
+        }
+        text.push(tail)
+    }
+    text
+}

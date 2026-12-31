@@ -5,6 +5,13 @@ User-visible changes appear here, newest first. For older entries, see
 
 ## Unreleased
 
+## [0.1.5] - 2026-12-31
+
+### Added
+
+- If a setup command or recipe fails, `prepare` writes the end of each log, at most 4,096 bytes, to stderr.
+  The logs themselves are removed with the unpublished workspace, so before, nobody could read why it failed.
+
 ## [0.1.4] - 2026-12-31
 
 ### Changed

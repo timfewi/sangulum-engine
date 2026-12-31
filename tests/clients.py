@@ -7,6 +7,7 @@ import hashlib
 import json
 import mmap
 import os
+import re
 from pathlib import Path
 import select
 import shlex
@@ -111,18 +112,21 @@ class ClientCase(unittest.TestCase):
         if not process.stdout.closed:
             process.communicate(timeout=3)
 
-    def result(self, process, code=0):
+    def result(self, process, code=0, stderr=""):
         out, err = process.communicate(timeout=25)
         self.assertEqual(process.returncode, code, (out[:1200], err[:1200]))
-        self.assertEqual(err, "")
+        if isinstance(stderr, re.Pattern):
+            self.assertRegex(err, stderr)
+        else:
+            self.assertEqual(err, stderr)
         data = json.loads(out)
         self.assertIs(type(data["schema_version"]), int)
         self.assertEqual(data["schema_version"], 1)
         self.assertIs(data["ok"], code == 0)
         return data
 
-    def call(self, *args, code=0):
-        return self.result(self.start("--json", *args), code)
+    def call(self, *args, code=0, stderr=""):
+        return self.result(self.start("--json", *args), code, stderr)
 
     def limit_args(self, workers=4, cpu=8, memory=4096, disk=2048, job_cpu=None, job_memory=128, job_disk=32):
         args = ["limits", "--set", "--workers", str(workers), "--cpu", str(cpu),
@@ -303,6 +307,9 @@ class Clients(ClientCase):
         self.assertEqual(self.call("inspect", "base")["id"], base["id"])
 
     def test_failed_setup_and_exit_status(self):
+        failed = self.call(*self.prepare, "--", "sh", "-c", "printf ' \\t\\n\\n'; exit 17", code=17,
+                           stderr="sangulum-engine: preparation failed, its logs are removed\nstdout:\n \t\n\n")
+        self.assertEqual(failed["run"]["exit_code"], 17)
         failed = self.call(*self.prepare, "--", "sh", "-c", "exit 17", code=17)
         self.assertEqual(failed["run"]["exit_code"], 17)
         self.assertFalse(Path(failed["workspace_path"]).exists())
@@ -324,6 +331,24 @@ class Clients(ClientCase):
         self.assertEqual(again["runs"][0], run)
         self.call("drop", "a")
         self.call("drop", "a", code=1)
+
+    def test_a_failed_setup_shows_the_end_of_its_logs(self):
+        script = r"echo out; seq 5000 >&2; printf 'bad \033[31m\007\r\377 end' >&2; exit 4"
+        proc = self.start("--json", *self.prepare, "--", "sh", "-c", script)
+        out, err = proc.communicate(timeout=25)
+        self.assertEqual(proc.returncode, 4)
+        head, _, tail = err.partition("stderr, last ")
+        self.assertEqual(head, "sangulum-engine: preparation failed, its logs are removed\nstdout:\nout\n")
+        self.assertRegex(tail, r"\A40\d\d of 239\d\d bytes:\n4\d\d\d\n")
+        self.assertTrue(tail.endswith("\n4999\n5000\nbad ?[31m?\n? end\n"), tail[-60:])
+        self.assertLess(len(err), 4300)
+        failed = json.loads(out)
+        self.assertNotIn("failure_output", failed)
+        self.assertNotIn(r"4999\n5000", out)
+        self.assertFalse(Path(failed["run"]["stderr_path"]).exists())
+        self.call(*self.prepare)
+        self.call("fork", "base", "--name", "work")
+        self.assertNotIn("failure_output", self.call("exec", "work", "--", "sh", "-c", "echo kept >&2; exit 4", code=4))
 
     def test_unsafe_paths(self):
         target = self.root / "keep"
@@ -2457,6 +2482,8 @@ class Admission(ClientCase):
 
 
 class Sharing(ClientCase):
+    FAILED_BUILD = re.compile(r"\Asangulum-engine: preparation failed, its logs are removed\n(.*\n)*.*(error|rejected).*\n")
+
     def recipe(self, name, policy="artifact", *options):
         return [*self.prepare[:-1], name, "--recipe", "blood-v1", "--package", "fixtures/hello",
                 "--reuse", policy, *options]
@@ -2571,6 +2598,21 @@ class Sharing(ClientCase):
         self.call(*self.recipe("bad", "artifact", "--profile", "unknown"), code=2)
         self.call(*self.prepare, "--recipe", "blood-v1", "--package", "../outside", code=2)
 
+    def test_every_client_of_a_shared_build_sees_why_it_failed(self):
+        source = self.source / "fixtures/hello/src/main.blood"
+        source.write_text(source.read_text() + "\nfn broken( {\n")
+        subprocess.run(["git", "-C", self.source, "-c", "user.name=t", "-c", "user.email=t@example.com",
+                        "commit", "-qam", "break the build"], check=True)
+        first = self.start("--json", *self.recipe("first", "coalesce"))
+        job, _, compiler = self.active_compiler(first)
+        signal.pidfd_send_signal(compiler, signal.SIGSTOP)
+        second = self.start("--json", *self.recipe("second", "coalesce"))
+        self.assertEqual(self.subscription(second), job)
+        signal.pidfd_send_signal(compiler, signal.SIGCONT)
+        reports = [self.result(client, 1, self.FAILED_BUILD) for client in (first, second)]
+        self.assertEqual(sorted(report["work"]["reason"] for report in reports), ["build_failed", "shared_build_failed"])
+        self.assertEqual(sorted(report["run"] is None for report in reports), [False, True])
+
     def test_shared_setup_survives_first_subscriber(self):
         first = self.start("--json", *self.recipe("first", "coalesce"))
         job = self.subscription(first)
@@ -2665,7 +2707,7 @@ class Sharing(ClientCase):
         self.assertFalse(list((job.parent.parent / "active").iterdir()))
         attrs = self.source / ".git/info/attributes"
         attrs.write_text("fixtures/hello/src/main.blood export-ignore\n")
-        failed = self.call(*self.recipe("retry"), code=1)
+        failed = self.call(*self.recipe("retry"), code=1, stderr=self.FAILED_BUILD)
         self.assertEqual(failed["work"]["reason"], "build_failed")
         self.assertFalse(list((self.home / "v1/work/cache").iterdir()))
         self.call("inspect", "retry", code=1)
@@ -2679,7 +2721,7 @@ class Sharing(ClientCase):
         record["key"] = failed["work"]["key"]
         (previous / "record").write_text(json.dumps(record))
         attrs.write_text("fixtures/hello/src/main.blood export-ignore\n")
-        check = self.call(*self.recipe("check", "verify"), code=1)
+        check = self.call(*self.recipe("check", "verify"), code=1, stderr=self.FAILED_BUILD)
         self.assertEqual(check["work"]["reason"], "sample_failed")
         self.assertFalse(list(cache.iterdir()))
 

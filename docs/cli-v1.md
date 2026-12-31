@@ -325,8 +325,18 @@ Each run has `run_id`, `argv` (array of strings), `result` (`success`,
 `stdout_path` and `stderr_path` (absolute log paths). Timings are integer
 nanoseconds. `env` applies to ordinary commands on that object. Named builds
 use a separate private job described below. An executed setup is a base
-run. Failed preparation has no usable workspace or retained logs.
-Read logs before dropping the branch. Command output never enters JSON stdout.
+run. Read logs before dropping the branch. Command output never enters JSON stdout.
+
+A failed preparation has no usable workspace, and its logs are removed. The
+engine keeps the end of each log, at most 4,096 bytes and from the start of a
+line if possible, and writes it to its own stderr after the cleanup, below the line
+`sangulum-engine: preparation failed, its logs are removed`. If both logs are
+empty, it writes nothing. This also happens with `--json`, so read stdout alone
+when you parse the response. Every client of a failed shared build gets this
+output, also those without a `run`. Tabs and line breaks stay, a carriage return
+becomes a line break and every other control character `?`. The format is meant
+for people and agents to read and can change.
+
 When the CLI is killed, there may be no response. If the directory supervisor
 dies before confirming completion, a surviving CLI returns `runner_lost`
 (exit 1). The branch retains an `interrupted` run with `exit_code: null`,
