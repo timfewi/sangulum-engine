@@ -105,6 +105,22 @@ priv struct Report {
     failure_output: str = "",
 }
 
+/// Whether the response to `op` describes a base or a branch with its runs.
+priv fn describes_object(op: str) -> bool { op is "prepare" | "fork" | "exec" | "checkpoint" | "replay" | "inspect" }
+
+/// The fields that `--brief` leaves out: they grow with every run or repeat the same paths.
+priv const LEFT_OUT: Vec<str> = ["env", "run_ids", "runs"]
+
+/// Encodes a response without the fields in `LEFT_OUT`. Everything else stays as it is, in the same order.
+priv fn encode_brief(report: Report) -> str fails { std.json.Bad } {
+    let .Object { keys, values } = std.json.decode<std.json.Value>(std.json.encode(report))? else { return std.json.encode(report) }
+    let kept: Vec<str> = []
+    for i in 0..keys.len() {
+        if !LEFT_OUT.contains(keys[i]) { kept.push("${std.json.encode(keys[i])}:${std.json.encode(values[i])}") }
+    }
+    "{${std.text.join(kept, ",")}}"
+}
+
 priv struct Request {
     operation: str,
     slot: Option<u64> = .None,
@@ -118,6 +134,7 @@ priv struct Request {
     copy: str = "",
     output: str = "",
     collect: bool = false,
+    brief: bool = false,
     expire: str = "",
     recipe: str = "",
     package_dir: str = "",
@@ -248,6 +265,11 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
         let flag = options[i]
         if op == "prepare" && flag == "--working-tree" && !req.working_tree {
             req.working_tree = true
+            i += 1
+            continue
+        }
+        if flag == "--brief" && !req.brief && describes_object(op) {
+            req.brief = true
             i += 1
             continue
         }

@@ -579,6 +579,45 @@ class Clients(ClientCase):
         again = self.call("replay", replay["run"]["run_id"], "--name", "retry", code=137)
         self.assertEqual(again["replay_status"], "reproduced_failure")
 
+    def test_brief_responses_leave_out_only_what_repeats(self):
+        left_out = {"env", "run_ids", "runs"}
+        self.assertFalse(left_out & self.call(*self.prepare, "--brief").keys())
+        full = self.call("fork", "base", "--name", "full")
+        brief = self.call("fork", "base", "--name", "trial", "--brief")
+        self.assertEqual([key for key in full if key not in left_out], list(brief))
+        sizes = []
+        for _ in range(3):
+            done = self.start("--json", "exec", "trial", "--brief", "--", "sh", "-c", "echo output; exit 3")
+            text, _ = done.communicate(timeout=30)
+            self.assertEqual((done.returncode, text.count("\n")), (3, 1))
+            answer = json.loads(text)
+            sizes.append(len(text))
+        self.assertLess(max(sizes) - min(sizes), 40)
+        self.assertEqual((answer["ok"], answer["run"]["exit_code"]), (False, 3))
+        stored = self.call("inspect", "trial")
+        self.assertEqual((len(stored["runs"]), len(stored["run_ids"])), (3, 3))
+        self.assertEqual(stored["runs"][-1], answer["run"])
+        self.assertEqual(self.call("inspect", "trial", "--brief") | {"duration_ns": 0},
+                         {key: value for key, value in stored.items() if key not in left_out} | {"duration_ns": 0})
+        for command in (("checkpoint", "trial", "--name", "saved"), ("replay", answer["run"]["run_id"], "--name", "again")):
+            reply = self.call(*command, "--brief", code=3 if command[0] == "replay" else 0)
+            self.assertFalse(left_out & reply.keys())
+        self.assertEqual(reply["replay_status"], "reproduced_failure")
+        self.assertEqual(self.call("inspect", "missing", "--brief", code=1).keys(), {"schema_version", "operation", "ok", "error"})
+        behind = self.call("exec", "full", "--", "echo", "--brief")
+        self.assertEqual((behind["run"]["argv"], len(behind["runs"])), (["echo", "--brief"], 1))
+        text = [self.start("--json", "inspect", "full", *option).communicate(timeout=30)[0] for option in ([], ["--brief"])]
+        run = text[1][text[1].index('"run":{') + 6:text[1].index(',"duration_ns":', text[1].index('"timed_out":'))]
+        self.assertEqual(json.loads(run), behind["run"])
+        self.assertEqual(text[0].count(run), 2)
+
+    def test_other_commands_refuse_brief(self):
+        for command in (["limits"], ["limits", "--clear"], ["list"], ["gc", "--dry-run"], ["drop", "trial"], ["diff", "base", "saved"],
+                        ["export", "base", "saved", "--output", str(self.root / "change.patch")], ["capabilities"],
+                        ["kvm-selftest"], ["kvm-boot"], ["kvm-disk"], ["kvm-restore"]):
+            with self.subTest(command=command):
+                self.assertEqual(self.call(*command, "--brief", code=2)["error"]["code"], "usage")
+
     def test_partial_drop_keeps_completion_authority(self):
         self.call(*self.prepare)
         self.call("fork", "base", "--name", "trial")

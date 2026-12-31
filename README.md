@@ -47,6 +47,9 @@ Use `sangulum-engine replay RUN_ID --name fresh --json` to repeat an `exec` from
 its input. `sangulum-engine diff dev saved --json` compares the two workspaces.
 Only `export` writes a patch, and applying it is up to the caller.
 
+Every JSON response about a branch repeats all of its runs. Add `--brief` to
+`exec` or `inspect` to get only the latest one.
+
 A command inherits your environment, including any tokens in it, and can reach
 your files. Add `--sandbox` to hide the network, your home and all other files
 outside the fork and the system directories, or `--clean-env` to drop only the

@@ -18,7 +18,7 @@ test "version prints the program name and version" {
     provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         std.sys.Env.Test.push_arg("--version")
         assert main() == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "sangulum-engine 0.1.8\n" && std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stdout_text()? == "sangulum-engine 0.1.9\n" && std.sys.Stdio.Capture.stderr_text()?.is_empty()
     }
     assert shown(["-V"]) == shown(["--version"])
 }
@@ -76,6 +76,24 @@ test "a call for help never starts a command" {
     // An empty name is a wrong command and not a call for the overview.
     assert shown(["", "--help"]).is_empty() && command_line(["", "--help"]) == [""]
     assert shown(["--json", "help", ""]).is_empty() && command_line(["--json", "help", ""]) == ["--json", ""]
+}
+
+test "only commands that show a base or branch take --brief, and only with --json" {
+    for name in ["prepare", "fork", "exec", "checkpoint", "replay", "inspect"] { assert shown([name.clone(), "--help"]).contains("\n  --brief ") }
+    for name in ["drop", "list", "diff", "export", "gc", "limits", "capabilities"] { assert !shown([name.clone(), "--help"]).contains("--brief") }
+    let refused: Vec<(Vec<str>, str)> = [
+        (["inspect", "trial", "--brief"], "--brief requires --json"),
+        (["inspect", "trial", "--brief", "--brief"], "unexpected or incomplete option '--brief'"),
+        (["drop", "trial", "--brief"], "unexpected or incomplete option '--brief'"),
+        (["list", "--brief"], "list takes no operands"),
+    ]
+    for (args, message) in refused {
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            for arg in args { std.sys.Env.Test.push_arg(arg) }
+            assert main() == 2
+            assert std.sys.Stdio.Capture.stderr_text()? == "sangulum-engine: $message\n" && std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        }
+    }
 }
 
 test "options behind the separator belong to the command" {

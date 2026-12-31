@@ -319,6 +319,14 @@ For `prepare`, `fork`, `checkpoint`, `exec`, `replay` and `inspect`, use these t
 | `duration_ns`                       | Integer monotonic elapsed time of this operation                                                |
 | `capabilities`                      | Boolean flags: `filesystem_snapshot`, `memory_snapshot`, `process_resume`, `hardware_isolation` |
 
+With `--brief` next to `--json`, these six commands leave out `env`, `run_ids`
+and `runs`. This set is fixed in JSON v1. All other fields and the exit status
+stay the same, and `run` still holds the latest run. The other fields do not
+grow with the number of runs, so use it for a branch with many of them. Call
+`inspect` without `--brief` to get the rest. Without `--json`, `--brief` is
+refused with `usage`, not ignored. The other commands refuse it as well, and so
+do versions before 0.1.9.
+
 Each run has `run_id`, `argv` (array of strings), `result` (`success`,
 `failed` or `interrupted`), `exit_code` (integer, or `null` when unknown),
 `started_at_ns` and `finished_at_ns` (Unix time), `duration_ns` (monotonic),
