@@ -611,6 +611,43 @@ class Clients(ClientCase):
         self.assertEqual(json.loads(run), behind["run"])
         self.assertEqual(text[0].count(run), 2)
 
+    def test_errors_name_a_next_step_that_works(self):
+        def advice(*args, code):
+            error = self.call(*args, code=1)["error"]
+            self.assertEqual(error["code"], code)
+            found = re.search(r"`sangulum-engine ([^`]+)`", error["message"])
+            self.assertIsNotNone(found, error)
+            return found[1].split()
+
+        self.call(*self.prepare)
+        self.assertEqual(advice("inspect", "missing", code="not_found"), ["list"])
+        self.assertEqual({item["name"] for item in self.call("list")["objects"]}, {"base"})
+        step = advice("exec", "base", "--", "true", code="immutable")
+        self.assertEqual(self.call(*[word.replace("BRANCH", "trial") for word in step])["kind"], "branch")
+        step = advice("fork", "trial", "--name", "copy", code="not_base")
+        saved = self.call(*[word.replace("BASE", "saved") for word in step])
+        self.assertEqual(saved["kind"], "base")
+        step = advice("drop", "saved", code="immutable")
+        self.assertEqual(self.call(*step)["candidates"], [saved["id"]])
+        self.assertEqual(self.call("inspect", "saved")["id"], saved["id"])
+        self.call(*[word.replace("--dry-run", "--collect") for word in step])
+        self.assertEqual(self.call("inspect", "saved", code=1)["error"]["code"], "not_found")
+        self.assertEqual(self.call("fork", "base", "--name", "trial", code=1)["error"],
+                         {"code": "exists", "message": "name already published: trial, choose another one"})
+        self.assertIn("run_id", self.call("replay", "trial", "--name", "again", code=2)["error"]["message"])
+        run = self.call("exec", "trial", "--", "true")["run"]["run_id"]
+        self.assertEqual(self.call("replay", run, "--name", "again")["replay_status"], "reproduced_success")
+
+    def test_an_unknown_revision_is_named(self):
+        for rev in ("nosuchrev", "0" * 40, "HEAD:missing"):
+            error = self.call("prepare", "--source", self.source, "--rev", rev, "--name", "base", code=1)["error"]
+            self.assertEqual(error, {"code": "tool", "message": f"unknown revision: {rev}"})
+        bare = self.root / "no-repository"
+        bare.mkdir()
+        error = self.call("prepare", "--source", bare, "--rev", "HEAD", "--name", "base", code=1)["error"]
+        self.assertEqual(error["code"], "tool")
+        self.assertIn("not a git repository", error["message"])
+
     def test_other_commands_refuse_brief(self):
         for command in (["limits"], ["limits", "--clear"], ["list"], ["gc", "--dry-run"], ["drop", "trial"], ["diff", "base", "saved"],
                         ["export", "base", "saved", "--output", str(self.root / "change.patch")], ["capabilities"],

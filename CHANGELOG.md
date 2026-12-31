@@ -5,6 +5,14 @@ User-visible changes appear here, newest first. For older entries, see
 
 ## Unreleased
 
+## [0.1.10] - 2026-12-31
+
+### Changed
+
+- Errors after typical mistakes name the next step: `exec`, `drop` and `fork` on the wrong kind of object, an
+  unknown or taken name, and a wrong run ID for `replay`. `prepare --rev` names a revision that does not exist.
+  Error codes and exit statuses are unchanged.
+
 ## [0.1.9] - 2026-12-31
 
 ### Added

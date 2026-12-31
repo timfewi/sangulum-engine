@@ -80,7 +80,7 @@ priv fn save(home: str, report: Report) needs { std.sys.Fs } fails { std.sys.IoE
 priv fn load(home: str, name: str) -> Report needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
     let path = "$home/names/$name"
     if !std.sys.Fs.exists(path)? {
-        fail problem("not_found", "unknown name: $name")
+        fail problem("not_found", "unknown name: $name, see `$PROGRAM list`")
     }
     let text = read_text(path)?
     let report = std.json.decode<Report>(text) catch {
@@ -238,7 +238,7 @@ priv fn operate_locked(home: str, req: Request) -> Report
     finish_pending(home, name)?
     if req.operation == "prepare" || req.operation == "fork" || req.operation == "checkpoint" || req.operation == "replay" {
         if std.sys.Fs.exists("$home/names/$name")? {
-            fail problem("exists", "name already published: $name")
+            fail problem("exists", "name already published: $name, choose another one")
         }
         let id = fresh_id()?
         std.sys.Fs.write_atomic("$home/pending/$name", id)?
@@ -263,7 +263,8 @@ priv fn operate_locked(home: str, req: Request) -> Report
         return report
     }
     if report.kind != "branch" {
-        fail problem("immutable", "cannot ${req.operation} a prepared base")
+        let next = if req.operation == "drop" { "see `$PROGRAM gc --dry-run --expire $name`" } else { "use `$PROGRAM fork $name --name BRANCH`" }
+        fail problem("immutable", "cannot ${req.operation} a prepared base, $next")
     }
     if req.operation == "drop" {
         retire(home, report)?

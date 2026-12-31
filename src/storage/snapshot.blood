@@ -192,8 +192,11 @@ priv fn import_commit(home: str, req: Request, root: str, mut report: Report)
         return
     }
     let git = git_command(source)
-    git.args = ["rev-parse", "--verify", "--end-of-options", "${req.rev}^{commit}"]
-    report.revision = tool(git)?
+    git.args = ["rev-parse", "--verify", "--quiet", "--end-of-options", "${req.rev}^{commit}"]
+    report.revision = tool(git) catch {
+        Problem { code: "tool", message: "git: " } => fail problem("tool", "unknown revision: ${req.rev}"),
+        error => fail error,
+    }
     let estimate: u64 = 0
     if req.slot.is_some() {
         git.args = ["ls-tree", "-r", "-t", "--format=%(objectsize)", report.revision.clone()]
@@ -301,7 +304,7 @@ priv fn create(home: str, id: str, req: Request) -> Report
             return report
         }
         if parent.kind != "base" {
-            fail problem("not_base", "fork requires a prepared base")
+            fail problem("not_base", "fork requires a prepared base, make one with `$PROGRAM checkpoint ${parent.name} --name BASE`")
         }
         report.kind = "branch"
         report.parent_id = parent.id.clone()
