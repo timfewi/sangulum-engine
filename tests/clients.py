@@ -5,9 +5,11 @@ import ctypes
 import fcntl
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import select
+import shlex
 import signal
 import shutil
 import socket
@@ -1008,6 +1010,57 @@ os.execv({shutil.which(tool)!r}, sys.argv)
                   'os.utime("same-size", ns=(old.st_atime_ns, old.st_mtime_ns)); os.chmod("README.md", 0o755)')
         run = self.call("exec", "work", "--", sys.executable, "-c", script)["run"]
         self.assertEqual(run["changes"], [{"status": "M", "path": "README.md"}, {"status": "M", "path": "same-size"}])
+
+    def test_an_edit_directly_after_the_fork_is_reported(self):
+        self.call(*self.prepare)
+        for i in range(5):
+            work = Path(self.call("fork", "base", "--name", f"work{i}")["workspace_path"])
+            (work / "same-size").write_text("before")
+            script = ('import os; old = os.stat("same-size"); open("same-size", "r+").write("after!"); '
+                      'os.utime("same-size", ns=(old.st_atime_ns, old.st_mtime_ns))')
+            run = self.call("exec", f"work{i}", "--", sys.executable, "-c", script)["run"]
+            self.assertEqual(run["changes"], [{"status": "M", "path": "same-size"}])
+
+    def test_a_write_through_a_mapping_from_before_the_run_is_reported(self):
+        self.call(*self.prepare)
+        path = self.env["PATH"]
+        for name, refused in (("copied", "always"), ("cloned", "never")):
+            self.env["PATH"] = path
+            fork = self.call("fork", "base", "--name", name)
+            if name == "cloned" and fork["copy_mode"] != "reflink":
+                self.skipTest("the cloned input needs a file system with reflinks")
+            shim = self.root / name / "cp"
+            shim.parent.mkdir()
+            shim.write_text(f'#!/bin/sh\ncase " $* " in *" --reflink={refused} "*) exit 1;; esac\n'
+                            f'exec {shlex.quote(shutil.which("cp"))} "$@"\n')
+            shim.chmod(0o755)
+            self.env["PATH"] = f"{shim.parent}:{path}"
+            work = Path(fork["workspace_path"])
+            target, started, written = work / "mapped", self.root / f"{name}-started", self.root / f"{name}-written"
+            target.write_bytes(b"a" * mmap.PAGESIZE)
+            with target.open("r+b") as file, mmap.mmap(file.fileno(), 0) as mapping:
+                mapping[0:1] = b"b"
+                time.sleep(0.05)
+                script = f'touch "{started}"; until [ -e "{written}" ]; do sleep 0.01; done'
+                process = self.start("--json", "exec", name, "--", "sh", "-c", script)
+                self.wait_for(started, process)
+                mapping[1:2] = b"c"
+                written.touch()
+                run = self.result(process)["run"]
+            with self.subTest(name):
+                self.assertEqual(run["changes"], [{"status": "M", "path": "mapped"}])
+
+    def test_a_rejected_workspace_leaves_no_input_behind(self):
+        self.call(*self.prepare)
+        work = Path(self.call("fork", "base", "--name", "work")["workspace_path"])
+        self.call("exec", "work", "--", "true")
+        inputs = sorted((self.home / "v1/inputs").iterdir())
+        self.assertEqual(len(inputs), 1)
+        (work / "escape").symlink_to("/etc/hostname")
+        self.assertEqual(self.call("exec", "work", "--", "true", code=1)["error"]["code"], "unsafe_path")
+        self.assertEqual(sorted((self.home / "v1/inputs").iterdir()), inputs)
+        (work / "escape").unlink()
+        self.call("exec", "work", "--", "true")
 
     def test_directories_exchanged_around_the_input_copy_are_compared(self):
         self.call(*self.prepare)

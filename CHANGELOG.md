@@ -5,6 +5,19 @@ User-visible changes appear here, newest first. For older entries, see
 
 ## Unreleased
 
+## [0.1.2] - 2026-12-31
+
+### Changed
+
+- `exec` is faster directly after `fork`: it no longer reads files again only because they are younger
+  than a second. On two projects, `fork` with the first `exec` took 14 to 27 % less time and a second
+  `exec` 26 to 50 % less. After a full copy without reflinks it now compares every file and can take longer.
+
+### Fixed
+
+- `exec` reports a file that another process changed through an existing memory mapping during the run
+  also on file systems without reflinks.
+
 ## [0.1.1] - 2026-12-31
 
 ### Added

@@ -33,8 +33,12 @@ priv fn require_roots(root: str) needs { std.sys.Fs } fails { Problem, std.sys.I
     }
 }
 
-priv fn remember(path: str, info: std.sys.Stat, settled_before_ns: i64, mut settled: Map<str, std.sys.Stat>) {
-    if info.changed.ns > 0 && info.changed.ns < settled_before_ns {
+/// Keeps `info` if every later change must give the file another status-change time. `now` describes an
+/// entry that was just created on the same file system, so its time is the earliest that a later change can
+/// get, however coarse the clock is. A file with that same time could change again without a trace.
+priv fn remember(path: str, info: std.sys.Stat, now: Option<std.sys.Stat>, mut settled: Map<str, std.sys.Stat>) {
+    let .Some(entry) = now else { return }
+    if info.dev == entry.dev && info.changed.ns > 0 && info.changed.ns < entry.changed.ns {
         settled.insert(path.clone(), info)
     }
 }
@@ -61,15 +65,15 @@ priv fn keep_settled(dir: str, seen: Map<str, std.sys.Stat>, mut kept: Map<str, 
 
 priv fn validate_tree(root: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     let settled: Map<str, std.sys.Stat> = Map.new()
-    survey_tree(root, 0, mut settled)?
+    survey_tree(root, .None, mut settled)?
 }
 
-priv fn survey_tree(root: str, settled_before_ns: i64, mut settled: Map<str, std.sys.Stat>)
+priv fn survey_tree(root: str, now: Option<std.sys.Stat>, mut settled: Map<str, std.sys.Stat>)
     needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     let dirs: Vec<str> = [root.clone()]
     while !dirs.is_empty() {
         let dir = dirs.pop() ?? ""
-        remember(dir, std.sys.Fs.lstat(dir)?, settled_before_ns, mut settled)
+        remember(dir, std.sys.Fs.lstat(dir)?, now, mut settled)
         let listing = std.sys.Fs.list_lossless(dir)?
         if !listing.invalid.is_empty() {
             fail problem("unsafe_path", "non-UTF-8 filename in $dir")
@@ -83,7 +87,7 @@ priv fn survey_tree(root: str, settled_before_ns: i64, mut settled: Map<str, std
                     if info.nlink > 1 {
                         fail problem("unsafe_path", "hard-linked file in prepared state: $path")
                     }
-                    remember(path, info, settled_before_ns, mut settled)
+                    remember(path, info, now, mut settled)
                 },
                 .Symlink => {
                     let target = std.sys.Fs.read_link(path)?

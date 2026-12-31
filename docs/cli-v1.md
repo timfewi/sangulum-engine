@@ -736,10 +736,16 @@ and error envelope. All paths in file changes are workspace-relative.
   before treating an empty array as no changes. To list the changes, the
   comparison does not read a file again when its metadata, including the
   status-change time, matches what it was before the command, and the file and
-  every directory above it had then been unchanged for over a second and stayed
-  so while the input was copied. The evidence digests still read every
-  workspace and output file. A process that survived an earlier run can defeat
-  the shortcut by writing through a memory mapping it already held.
+  every directory above it stayed unchanged while the input was copied. They
+  only qualify if they are on the file system of the input directory and their
+  status-change time is older than that of this directory, which was created just
+  before. A later change must then give them another one. The shortcut also
+  needs a reflinked input. Cloning writes pending data back first, so that a
+  later write through an existing memory mapping is noticed too. After a full
+  copy, the comparison reads every file. One kind of change can still be missing
+  from the list: when another process has the kernel write into a shared mapping
+  of a workspace file, for example with direct I/O or `process_vm_writev`, and
+  this write starts before the input is cloned but ends later. The evidence digests always read every workspace and output file.
   `run.input_id` is the run UUID for a captured execution. The recipe is argv,
   workspace cwd, null stdin and the private-root policy. There is no inherited
   environment dump. Do not store credentials in captured files, arguments or
