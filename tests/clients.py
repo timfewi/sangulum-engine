@@ -2978,6 +2978,20 @@ class Sharing(ClientCase):
         self.assertEqual(disabled["reason"], "recipe_disabled")
         self.assertTrue(disabled["executed"])
 
+    def test_pinned_directories_in_another_order_share_the_same_builds(self):
+        pinned = self.env["SANGULUM_BLOOD_V1_PATH"].split(":")
+        built = self.call(*self.recipe("shell"))["work"]
+        self.assertEqual(built["status"], "built")
+        self.env["SANGULUM_BLOOD_V1_PATH"] = ":".join(["/nix/store/other/bin", *reversed(pinned)])
+        hit = self.call(*self.recipe("client"))["work"]
+        self.assertEqual((hit["status"], hit["key"]), ("hit", built["key"]))
+        for incomplete in (pinned[1:], pinned[:-1], []):
+            self.env["SANGULUM_BLOOD_V1_PATH"] = ":".join(incomplete)
+            fresh = self.call(*self.recipe(f"fresh{len(incomplete)}{pinned[0] in incomplete}"))["work"]
+            self.assertEqual((fresh["status"], fresh["reason"]), ("fresh", "unverified_toolchain"))
+            self.assertTrue(fresh["executed"])
+        self.assertEqual(len(list((self.home / "v1/work/cache").iterdir())), 1)
+
     def test_external_toolchain_is_never_reusable(self):
         tools = self.root / "tools"
         tools.mkdir()
