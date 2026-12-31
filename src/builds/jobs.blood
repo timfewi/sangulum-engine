@@ -152,7 +152,7 @@ priv fn completion(job: str) -> Completion needs { std.sys.Fs, std.sys.Clock }
 }
 
 priv fn deliver_result(root: str, job: str, spec: Build, result: Completion, mut work: Work, mut report: Report)
-    needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
+    needs { std.sys.Fs } fails { std.sys.IoError } {
     work.exit_code = result.exit_code
     report.ok = result.exit_code == 0
     if std.sys.Fs.exists("$job/charged")? {

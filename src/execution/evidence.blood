@@ -1,5 +1,30 @@
 namespace sangulum
 
+priv fn hash_rest(fd: std.os.Fd, mut hash: std.crypto.Sha256, mut buffer: std.bytes.Bytes) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total: u64 = 0
+    loop {
+        buffer.clear()
+        let count = std.sys.Fs.read_some(fd, mut buffer)?
+        if count == 0 { return total }
+        total += count
+        hash.update(buffer.view_of())
+    }
+}
+
+/// Hashes what a log or archive holds right now. Unlike `file_digest` it accepts a file that still grows,
+/// because a process that outlived its command must not turn a finished run into a failure.
+priv fn digest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hash = std.crypto.Sha256.new()
+    let buffer = std.bytes.Bytes.with_capacity(65536)
+    let _ = hash_rest(fd, mut hash, mut buffer)?
+    let result = ""
+    std.enc.push_hex(mut result, hash.finish(), 32)
+    result
+}
+
 priv fn hash_file(path: str, info: std.sys.Stat, mut hash: std.crypto.Sha256, mut buffer: std.bytes.Bytes)
     needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
@@ -7,16 +32,7 @@ priv fn hash_file(path: str, info: std.sys.Stat, mut hash: std.crypto.Sha256, mu
     if std.sys.Fs.stat_fd(fd)? != info {
         fail problem("evidence", "file changed before reading: $path")
     }
-    let total: u64 = 0
-    loop {
-        buffer.clear()
-        let count = std.sys.Fs.read_some(fd, mut buffer)?
-        if count == 0 {
-            break
-        }
-        total += count
-        hash.update(buffer.view_of())
-    }
+    let total = hash_rest(fd, mut hash, mut buffer)?
     if total != info.len || std.sys.Fs.stat_fd(fd)? != info {
         fail problem("evidence", "file changed while reading: $path")
     }

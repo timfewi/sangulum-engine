@@ -864,7 +864,7 @@ for root in [Path.cwd(), Path(os.environ["SANGULUM_OUTPUT_DIR"])]:
     def test_noninteractive_runtime_tools(self):
         tools = self.root / "tools"
         tools.mkdir()
-        for name in ["git", "tar", "cp", "chmod", "find", "sha256sum", "sh"]:
+        for name in ["git", "tar", "cp", "chmod", "find", "sh"]:
             (tools / name).symlink_to(shutil.which(name))
         self.env["PATH"] = str(tools)
         self.call(*self.prepare)
@@ -873,10 +873,10 @@ for root in [Path.cwd(), Path(os.environ["SANGULUM_OUTPUT_DIR"])]:
         p = subprocess.run(cmd, env=self.env, cwd=self.root, input="unexpected\n", capture_output=True,
                            text=True, timeout=5, check=True)
         self.assertEqual(json.loads(p.stdout)["run"]["exit_code"], 0)
-        (tools / "sha256sum").unlink()
+        (tools / "git").unlink()
         error = self.call("exec", "trial", "--", "sh", "-c", "echo accidental > ran", code=1)
         self.assertEqual(error["error"]["code"], "missing_tool")
-        self.assertIn("sha256sum", error["error"]["message"])
+        self.assertIn("git", error["error"]["message"])
         self.assertFalse((Path(self.call("inspect", "trial")["workspace_path"]) / "ran").exists())
         self.call("drop", "trial")
 
@@ -999,6 +999,18 @@ os.execv({shutil.which(tool)!r}, sys.argv)
         expected = git_changes()
         self.assertGreater(len(expected), 15)
         self.assertEqual(self.call("diff", "old", "new")["changes"], expected)
+
+    def test_a_log_that_still_grows_does_not_fail_a_finished_run(self):
+        self.call(*self.prepare)
+        self.call("fork", "base", "--name", "work")
+        writer = ('import os, sys, time\n'
+                  'if os.fork(): sys.exit(0)\n'
+                  'os.setsid(); os.closerange(3, 256); end = time.monotonic() + 2\n'
+                  'while time.monotonic() < end: os.write(1, b"x" * 65536); time.sleep(0.0005)\n')
+        run = self.call("exec", "work", "--", sys.executable, "-c", writer)["run"]
+        self.assertEqual(run["result"], "success")
+        self.assertRegex(run["stdout_sha256"], "^[0-9a-f]{64}$")
+        time.sleep(2)
 
     def test_settled_files_are_still_reported_when_their_content_changes(self):
         self.call(*self.prepare)
