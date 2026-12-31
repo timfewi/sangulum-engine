@@ -873,12 +873,83 @@ for root in [Path.cwd(), Path(os.environ["SANGULUM_OUTPUT_DIR"])]:
         p = subprocess.run(cmd, env=self.env, cwd=self.root, input="unexpected\n", capture_output=True,
                            text=True, timeout=5, check=True)
         self.assertEqual(json.loads(p.stdout)["run"]["exit_code"], 0)
-        (tools / "git").unlink()
-        error = self.call("exec", "trial", "--", "sh", "-c", "echo accidental > ran", code=1)
-        self.assertEqual(error["error"]["code"], "missing_tool")
-        self.assertIn("git", error["error"]["message"])
-        self.assertFalse((Path(self.call("inspect", "trial")["workspace_path"]) / "ran").exists())
         self.call("drop", "trial")
+
+    def test_missing_tools_are_named_together_before_anything_changes(self):
+        tools = self.root / "tools"
+        tools.mkdir()
+
+        def provide(*names):
+            for path in tools.iterdir():
+                path.unlink()
+            for name in names:
+                (tools / name).symlink_to(shutil.which(name))
+
+        def state():
+            return {path: (info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                    for path in self.home.rglob("*") for info in [path.lstat()]}
+
+        def missing(names, *args):
+            before = state()
+            error = self.call(*args, code=1)["error"]
+            self.assertEqual(error, {"code": "missing_tool", "message": f"cannot find {names} on PATH"})
+            self.assertEqual(state(), before)
+
+        self.env["PATH"] = str(tools)
+        missing("git, chmod, find, tar", *self.prepare)
+        provide("git", "chmod", "find")
+        missing("tar", *self.prepare)
+        self.call("prepare", "--source", self.source, "--working-tree", "--name", "copied")
+        missing("tar, cp, uname, blood, clang, env, sh", *self.prepare, "--recipe", "blood-v1")
+        provide("git", "tar", "chmod", "find")
+        self.call(*self.prepare)
+        missing("cp", "fork", "base", "--name", "trial")
+        provide("git", "chmod", "find", "sh")
+        self.call("prepare", "--source", self.source, "--working-tree", "--name", "setup", "--",
+                  "sh", "-c", "echo built > built")
+        provide("cp", "chmod", "find", "sh")
+        self.call("fork", "base", "--name", "trial")
+        run = self.call("exec", "trial", "--", "sh", "-c", "echo ran > ran")["run"]
+        self.assertEqual(run["changes"], [{"status": "A", "path": "ran"}])
+        self.call("replay", run["run_id"], "--name", "again")
+        missing("git", "export", "trial", "--output", self.root / "change.patch")
+        provide("sh")
+        missing("cp, chmod, find", "exec", "trial", "--", "sh", "-c", "echo accidental > accidental")
+        missing("cp, chmod, find", "replay", run["run_id"], "--name", "never")
+        missing("cp, chmod, find", "checkpoint", "trial", "--name", "never")
+        missing("chmod, find", "drop", "trial")
+        self.assertEqual({item["name"] for item in self.call("list")["objects"]}, {"base", "copied", "setup", "trial", "again"})
+        self.assertEqual(self.call("inspect", "trial")["state"], "ready")
+
+    def test_a_cleanup_names_the_tool_it_misses(self):
+        self.call("list")
+        leftover = "11111111-1111-4111-8111-111111111111"
+        marker = self.home / "v1/pending/stale"
+        abandoned = self.home / "v1/objects" / f"stale.{leftover}"
+        (abandoned / "data").mkdir(parents=True)
+        marker.write_text(leftover)
+        tools = self.root / "tools"
+        tools.mkdir()
+        path, self.env["PATH"] = self.env["PATH"], str(tools)
+        for present, absent in (("chmod", "find"), ("find", "chmod")):
+            (tools / present).symlink_to(shutil.which(present, path=path))
+            for command in (["list"], ["gc", "--collect"]):
+                error = self.call(*command, code=1)["error"]
+                self.assertEqual(error, {"code": "missing_tool", "message": f"cannot find {absent} on PATH"})
+                self.assertTrue(abandoned.is_dir() and marker.exists())
+            (tools / present).unlink()
+        broken = tools / "chmod"
+        broken.write_text(f"#!{shutil.which('sh', path=path)}\nexit 3\n")
+        broken.chmod(0o755)
+        self.assertEqual(self.call("list", code=1)["error"], {"code": "missing_tool", "message": "cannot find find on PATH"})
+        (tools / "find").symlink_to(shutil.which("find", path=path))
+        error = self.call("list", code=1)["error"]
+        self.assertEqual(error["code"], "tool")
+        self.assertTrue(error["message"].startswith("find:"), error)
+        self.call("gc", "--dry-run")
+        self.env["PATH"] = path
+        self.call("gc", "--collect")
+        self.assertFalse(abandoned.exists() or marker.exists())
 
     def interrupt_comparison(self, tool, flag, *args):
         tools = self.root / flag.lstrip("-")

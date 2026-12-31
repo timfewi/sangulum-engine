@@ -1,0 +1,30 @@
+namespace sangulum
+
+test "a program that is missing is named, a missing directory is not mistaken for one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let missing = std.sys.command("sangulum-no-such-program")
+        let named = try { tool(missing)? } catch { Problem { code, message } => "$code: $message", std.sys.IoError { .. } => "io" }
+        assert named == "missing_tool: cannot find sangulum-no-such-program on PATH"
+
+        let bundled = std.sys.command("/sangulum-no-such-directory/mkfs")
+        let absolute = try { tool(bundled)? } catch { Problem { code, .. } => code, std.sys.IoError { path, .. } => "io: $path" }
+        assert absolute == "io: /sangulum-no-such-directory/mkfs"
+
+        let elsewhere = std.sys.command("true")
+        elsewhere.cwd = "/sangulum-no-such-directory"
+        let other = try { tool(elsewhere)? } catch { Problem { code, .. } => code, std.sys.IoError { path, .. } => "io: $path" }
+        assert other != "missing_tool" && !other.is_empty()
+    }
+}
+
+test "only operations that start programs ask for them" {
+    let rev = Request { operation: "prepare", argv: [], rev: "HEAD" }
+    assert std.text.join(needed_tools(rev), " ") == "git chmod find tar"
+    assert std.text.join(needed_tools(Request { operation: "prepare", argv: [], working_tree: true }), " ") == "git chmod find"
+    assert std.text.join(needed_tools(Request { operation: "exec", argv: [] }), " ") == "cp chmod find"
+    let recipe = Request { operation: "prepare", argv: [], working_tree: true, recipe: "blood-v1" }
+    assert std.text.join(needed_tools(recipe), " ") == "git chmod find cp uname blood clang env sh"
+    for operation in ["list", "inspect", "diff", "gc", "limits"] {
+        assert needed_tools(Request { operation: operation.clone(), argv: [] }).is_empty()
+    }
+}

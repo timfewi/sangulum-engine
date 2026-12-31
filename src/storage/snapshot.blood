@@ -1,11 +1,47 @@
 namespace sangulum
 
 priv fn tool(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Problem, std.sys.IoError } {
-    let output = std.sys.Process.run_status(cmd)?
+    let output = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { path, kind: .NotFound } if path == cmd.program && !path.contains("/") => fail problem("missing_tool", "cannot find $path on PATH"),
+        error => fail error,
+    }
     if status(output.status) != 0 {
         fail problem("tool", "${cmd.program}: ${output.stderr.trim()}")
     }
     output.stdout.trim()
+}
+
+/// The programs that an operation needs from `PATH`, apart from `bwrap`, which the sandbox looks up itself.
+priv fn needed_tools(req: Request) -> Vec<str> {
+    let tools: Vec<str> = match req.operation {
+        "prepare" => ["git", "chmod", "find"],
+        "export" => ["git", "cp", "chmod", "find"],
+        "fork" | "exec" | "replay" | "checkpoint" => ["cp", "chmod", "find"],
+        "drop" => ["chmod", "find"],
+        _ => [],
+    }
+    if req.operation == "prepare" && !req.working_tree {
+        tools.push("tar")
+    }
+    if req.operation == "prepare" && !req.recipe.is_empty() {
+        for program in ["cp", "uname", "blood", "clang", "env", "sh"] {
+            tools.push(program.clone())
+        }
+    }
+    tools
+}
+
+/// Fails before the operation changes anything and names every missing program at once.
+priv fn require_tools(req: Request) needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let missing: Vec<str> = []
+    for program in needed_tools(req) {
+        if std.sys.which(program, .AllowScripts).is_none() {
+            missing.push(program.clone())
+        }
+    }
+    if !missing.is_empty() {
+        fail problem("missing_tool", "cannot find ${std.text.join(missing, ", ")} on PATH")
+    }
 }
 
 priv fn permissions(path: str, mode: str) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
@@ -14,12 +50,31 @@ priv fn permissions(path: str, mode: str) needs { std.sys.Process } fails { Prob
     let _ = tool(cmd)?
 }
 
+/// `find` starts `chmod` itself and reports a missing one only as its own failure. Starting it here names it.
+/// Every other error stays as it is.
+priv fn cleanup_error(root: str, error: Problem) -> Problem needs { std.sys.Process } {
+    if error.code != "tool" { return error.clone() }
+    let cmd = std.sys.command("chmod")
+    cmd.args = ["u+rwx", "--", root.clone()]
+    let missing = try {
+        let _ = tool(cmd)?
+        false
+    } catch {
+        Problem { code, .. } => code == "missing_tool",
+        std.sys.IoError { .. } => false,
+    }
+    if missing { problem("missing_tool", "cannot find chmod on PATH") } else { error.clone() }
+}
+
 priv fn remove_object(root: str) needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
     if std.sys.Fs.exists(root)? {
         require_dir(root)?
         let cmd = std.sys.command("find")
         cmd.args = ["-P", root.clone(), "-type", "d", "-exec", "chmod", "u+rwx", "--", "{}", "+"]
-        let _ = tool(cmd)?
+        let _ = tool(cmd) catch {
+            Problem { code, message } => fail cleanup_error(root, problem(code, message)),
+            error => fail error,
+        }
         std.sys.Fs.remove_tree(root)?
     }
 }

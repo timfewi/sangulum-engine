@@ -5,6 +5,16 @@ User-visible changes appear here, newest first. For older entries, see
 
 ## Unreleased
 
+## [0.1.4] - 2026-12-31
+
+### Changed
+
+- `prepare`, `fork`, `exec`, `replay`, `checkpoint`, `export` and `drop` look for the programs they need
+  before they change anything. The error `missing_tool` names all missing ones at once. Before, some were
+  only noticed halfway, with errors such as `find: No such file or directory`.
+- If `list` or `gc` has something to remove and cannot find `find` or `chmod`, the error is `missing_tool` too.
+- `exec` and `replay` no longer need Git.
+
 ## [0.1.3] - 2026-12-31
 
 ### Changed
