@@ -68,7 +68,7 @@ This is optional and replaces neither `just check` nor the client and VM tests, 
 run. Run it inside `nix develop`. The command names the revision that the manifest was checked with:
 
 ```sh
-nix run github:timfewi/sangulum.build/10498840105e938e0cfd146a377efc6df57b4a08 -- verify sangulum-engine
+nix run github:timfewi/sangulum.build/eb153a7c1d1a56ee31319c2f4da2b26d2f4a6820 -- verify sangulum-engine
 ```
 
 `src/engine.files` names every source below `src/`, with `test` before files that contain tests.
