@@ -882,7 +882,7 @@ sangulum-engine fork warm --name trial --json
 sangulum-engine exec trial --reuse observe --json -- blood --version
 ```
 
-For the tuner: ordinary `prepare`, `exec` and `replay` keep executing their
+Ordinary `prepare`, `exec` and `replay` always execute their
 commands. Add `--reuse observe` before `--` to count potential duplicates
 without skipping a command. Command observations are estimates, never keys
 for authorizing reuse. Only `prepare --recipe blood-v1` can share work.

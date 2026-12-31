@@ -9,11 +9,6 @@ and do not isolate processes or access to the host. On Linux x86-64,
 Firecracker and the experimental direct KVM backend restore full guest
 checkpoints. Use trusted workloads only.
 
-When upgrading from a build that was not yet called Sangulum, use a fresh `SANGULUM_HOME` and
-rebuild the guest bundle with this checkout's `guest/setup.py`. The guest
-environment and tree digest prefix have changed. Keep older state with
-the binary and boot bundle that created it.
-
 ## Command
 
 The program is `sangulum-engine`. `sangulum-engine --help` lists its commands and
@@ -53,9 +48,9 @@ its input. `sangulum-engine diff dev saved --json` compares the two workspaces.
 Only `export` writes a patch, and applying it is up to the caller.
 
 A command inherits your environment, including any tokens in it, and can reach
-your files. Add `--sandbox` to hide your home, the checkout and the network,
-or `--clean-env` to drop only the variables. `--timeout SECONDS` stops a command
-that hangs. See [restricting a command](docs/cli-v1.md#restricting-a-command).
+your files. Add `--sandbox` to hide the network, your home and all other files
+outside the fork and the system directories, or `--clean-env` to drop only the
+variables. `--timeout SECONDS` stops a command that hangs. See [restricting a command](docs/cli-v1.md#restricting-a-command).
 
 Each execution stores a copy of the workspace and private roots. Use
 `gc --collect` to reclaim unreferenced inputs after dropping trials. Named
@@ -66,8 +61,8 @@ comparisons, retention, private paths, logs and exit codes.
 limits. [Project admission](docs/cli-v1.md#project-admission) is off by default.
 Set budgets while idle to bound simultaneous clients sharing one state root.
 
-[Sangulum Build Tuner](https://github.com/timfewi/sangulum-build-tuner) uses
-the public CLI to compare compiler settings on fresh workspace forks.
+[Sangulum Build](https://github.com/timfewi/sangulum.build) runs builds and tests
+in forks made by this CLI.
 
 ## Local VM forks
 
@@ -164,45 +159,19 @@ across invocations. Check `work.status` and `work.reason`. Run tests separately.
 ## Development
 
 On Linux (x86-64-v3 or Arm64 with dot product support), install Nix with
-flakes enabled and Git. From the repository root, enter the development
-shell. It provides [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26),
-its precompiled standard library, Clang and the project tools. The directory
-backend and unit tests need no KVM access.
+flakes enabled and Git. The development shell provides
+[Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang and the project
+tools and adds `build/` to `PATH`. The directory backend needs no KVM access.
 
 ```sh
 nix develop
-just hooks                 # once per clone
-just doctor
-just start --help          # run from source
-just test                  # use --list to inspect discovery
-just build                 # writes build/sangulum-engine
-just test-clients          # exercise the compiled CLI
-just measure               # compare two builds, forks and program checks per mode
-sangulum-engine --version
+just build
 sangulum-engine --help
 ```
 
-The [flake](flake.nix) provides the Linux toolchain and adds `build/` to
-`PATH`. Personal devenv, SecretSpec and checkflow files stay local. When
-both `.githooks/checks/config.json` and `checkflow` are available,
-`just check` and `just verify` use the local fast and full profiles.
-Otherwise the [Justfile](Justfile) runs the checks directly.
-
-`just fmt` formats supported files. Blood has no native formatter yet, so
-EditorConfig fixes line endings and trailing whitespace and reports incorrect
-indentation. `just fmt-check` checks without writing.
-
-The pre-commit hook runs fast checks, including `blood check`, `blood lint`
-and the tests. Use `just check` when not committing, or `just verify` for the
-same checks plus a native build, parallel client tests and `nix flake check`.
-
-To upgrade Blood, change the version and both archive hashes in the
-[flake](flake.nix) and [release workflow](.github/workflows/release.yml).
-Use the same version in the [engine](package.blood) and
-[fixture](fixtures/hello/package.blood) manifests, the
-[build recipe](src/builds/recipe.blood), its [tests](src/builds/recipe_tests.blood)
-and this README. Refresh the vendored Blood skill and license together.
-Run `blood pkg lock` after dependency changes.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the source layout and the checks and
+[CHANGELOG.md](CHANGELOG.md) for user-visible changes. Report security problems as
+described in [SECURITY.md](SECURITY.md).
 
 ## License
 
