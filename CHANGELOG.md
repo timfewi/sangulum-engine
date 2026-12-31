@@ -5,6 +5,14 @@ User-visible changes appear here, newest first. For older entries, see
 
 ## Unreleased
 
+## [0.1.8] - 2026-12-31
+
+### Changed
+
+- `drop` of a workspace is faster, because the Engine starts `find` and `chmod` only if a write-protected
+  directory keeps it from removing something. In a project with 20 files it took half as long, with 104 files
+  38 % less and with 1,533 files 11 % less time. Other cleanup works the same way.
+
 ## [0.1.7] - 2026-12-31
 
 ### Changed

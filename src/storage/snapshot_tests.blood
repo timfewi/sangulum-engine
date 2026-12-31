@@ -1,5 +1,43 @@
 namespace sangulum
 
+priv layer NoPrograms: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.IoError { path: cmd.program.clone(), kind: .NotFound }
+    }
+    ..
+}
+
+priv fn removal(root: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    try {
+        remove_object(root)?
+        "removed"
+    } catch {
+        Problem { code, message } => "$code: $message",
+        std.sys.IoError { path, .. } => "io: $path",
+    }
+}
+
+test "other programs help only to remove a write-protected directory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+        let directory = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move directory)?
+        let root = std.sys.Fs.resolve(directory.path())?
+        for name in ["open", "locked"] {
+            std.sys.Fs.make_dir_all("$root/$name/data/sub")?
+            std.sys.Fs.write_atomic("$root/$name/data/sub/file", "content")?
+        }
+        permissions("$root/open/data/sub/file", "a-w")?
+        permissions("$root/locked", "a-w")?
+        provide { NoPrograms } {
+            assert removal("$root/open") == "removed"
+            assert removal("$root/locked") == "missing_tool: cannot find find on PATH"
+        }
+        assert !std.sys.Fs.exists("$root/open")? && std.sys.Fs.exists("$root/locked/data/sub/file")?
+        assert removal("$root/locked") == "removed" && removal("$root/locked") == "removed"
+        assert !std.sys.Fs.exists("$root/locked")?
+    }
+}
+
 test "a program that is missing is named, a missing directory is not mistaken for one" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
         let missing = std.sys.command("sangulum-no-such-program")

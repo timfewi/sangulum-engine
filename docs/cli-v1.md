@@ -20,9 +20,9 @@ change anything, they look for the programs they need. If some are missing,
 they fail with `missing_tool`, which names all of them. Only `prepare` and
 `export` need Git, and only `prepare --rev` needs tar. With `--recipe`,
 `prepare` also needs `blood`, `clang`, `env`, `sh`, `uname` and `cp`. `list`,
-`inspect`, `diff`, `limits` and `gc` need `find` and `chmod` only if there is
-something to remove. They do not look for them first, and `missing_tool` then
-names the first one that was missing.
+`inspect`, `diff`, `limits` and `gc` need `find` and `chmod` only to remove
+something with a write-protected directory in it, such as a base. They do not
+look for them first, and `missing_tool` then names the first one that was missing.
 
 ```sh
 sangulum-engine prepare --source . --rev HEAD --name dev --json -- blood build --dev

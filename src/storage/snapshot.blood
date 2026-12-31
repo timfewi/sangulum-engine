@@ -66,9 +66,22 @@ priv fn cleanup_error(root: str, error: Problem) -> Problem needs { std.sys.Proc
     if missing { problem("missing_tool", "cannot find chmod on PATH") } else { error.clone() }
 }
 
+/// Returns false if a write-protected directory kept some of the tree.
+priv fn removed(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.remove_tree(root)?
+        true
+    } catch {
+        std.sys.IoError { kind: .Denied, .. } => false,
+        error => fail error,
+    }
+}
+
+/// The directories of a workspace are usually writable, so that `find` and `chmod` run only for the others.
 priv fn remove_object(root: str) needs { std.sys.Fs, std.sys.Process } fails { Problem, std.sys.IoError } {
     if std.sys.Fs.exists(root)? {
         require_dir(root)?
+        if removed(root)? { return }
         let cmd = std.sys.command("find")
         cmd.args = ["-P", root.clone(), "-type", "d", "-exec", "chmod", "u+rwx", "--", "{}", "+"]
         let _ = tool(cmd) catch {
