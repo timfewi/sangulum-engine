@@ -100,6 +100,9 @@ priv struct Report {
     backend: str = "directory",
     vm: Option<VmSnapshot> = .None,
     unmanaged_paths: Vec<str> = ["HOME", "PATH", "undeclared host paths"],
+    /// The end of the logs of a failed preparation. `main` moves it to stderr, so it never enters JSON.
+    @std.Json(omit_empty)
+    failure_output: str = "",
 }
 
 priv struct Request {

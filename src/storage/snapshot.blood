@@ -219,6 +219,13 @@ priv fn copy_tree(from: str, to: str, force_full: bool) -> str
     "full"
 }
 
+priv fn fail_preparation(mut report: Report) needs { std.sys.Fs, std.os.Libc } {
+    report.state = "failed"
+    if report.failure_output.is_empty() && report.run is .Some(run) {
+        report.failure_output = failure_output(run.stdout_path, run.stderr_path)
+    }
+}
+
 priv fn create(home: str, id: str, req: Request) -> Report
     needs { Kvm, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { Problem, std.sys.IoError } {
@@ -293,7 +300,7 @@ priv fn create(home: str, id: str, req: Request) -> Report
         report.backend = req.backend.clone()
         configure_vm(mut report)
         vm_run(home, req, mut report)?
-        if !report.ok { report.state = "failed" }
+        if !report.ok { fail_preparation(mut report) }
         return report
     }
     if !req.recipe.is_empty() {
@@ -302,7 +309,7 @@ priv fn create(home: str, id: str, req: Request) -> Report
         run_request(home, req, mut report, import_ns)?
     }
     if !report.ok {
-        report.state = "failed"
+        fail_preparation(mut report)
         return report
     }
     require_roots(root)?
