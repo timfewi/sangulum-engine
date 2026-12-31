@@ -6,9 +6,8 @@ arguments to it, so both forms have the same options, JSON and exit status.
 Local Linux directories by default, trusted workloads only. The opt-in
 VM backends are [Firecracker](firecracker.md) and
 [experimental direct KVM](#experimental-kvm-backend).
-Set `SANGULUM_HOME` to an absolute, canonical, dedicated private directory
-outside the source checkout.
-Use the same root for all clients. Use a fresh name for each preparation.
+The state lies in one [private directory](#state-directory) outside the source checkout.
+Use the same one for all clients. Use a fresh name for each preparation.
 Run inside `nix develop` or supply Git, GNU tar, GNU coreutils (`cp` and
 `chmod`) and GNU findutils (`find`) on `PATH`, plus `bwrap` for
 [`--sandbox`](#sandbox). The runner
@@ -165,9 +164,31 @@ shares the host kernel, applies no seccomp filter or resource limit and is not
 a boundary against hostile code. Use a VM backend with trusted workloads as
 documented; neither mode is certified for untrusted ones.
 
+## State directory
+
+The first of these variables that applies chooses the directory:
+
+1. `SANGULUM_HOME`, if it is set. It must be an absolute path without symlinks or `..` and may be neither `/`
+   nor the value of `HOME`. Any other value, even an empty one, fails with the error code `home`, and one that
+   cannot be resolved, such as a loop of links, with `io`.
+2. `XDG_STATE_HOME`, if it is an absolute path: `sangulum-engine` in it.
+3. `HOME`, if it is an absolute path: `.local/state/sangulum-engine` in it.
+
+The Engine creates a missing directory with mode `0700`. It follows symlinks in the last two, so a link can move
+the state to another disk, but not to `/` or to the home directory itself. The state and the source must not
+contain each other, however the directory was chosen. Otherwise, or if no variable applies or an absolute path
+in them is not valid UTF-8, the operation fails with `home` and creates nothing. Up to 0.1.10, `SANGULUM_HOME`
+was required.
+
+Everything that uses the same directory shares names, limits, the build cache and `gc`. With the default that is
+every project of the user. Choose names that tell projects apart, or set `SANGULUM_HOME` per project.
+Copies, logs and saved inputs stay there until `drop` and `gc` remove them. A command with a private `HOME`, as
+with `--clean-env`, does not get the variable. If it starts the Engine itself, that one keeps its state in the
+private home.
+
 ## Project admission
 
-One private `SANGULUM_HOME/v1` is one project. Limits are **off by default**.
+One state directory is one project. Limits are **off by default**.
 Use the same admission-aware binary for every client. Budgets do not span
 different roots. Example configuration for two single-CPU slots:
 
@@ -1028,7 +1049,7 @@ cleanup and report `fresh` / `recipe_disabled` without sharing or caching.
 Previously delivered copies remain separate. Investigate before starting
 with a new state root.
 
-The cache is private to `SANGULUM_HOME`. `SANGULUM_CACHE_BYTES` sets the
+The cache is private to the state directory. `SANGULUM_CACHE_BYTES` sets the
 executable payload budget (default 64 MiB; use one value across clients).
 The limit applies during eligible `artifact` and `verify` operations.
 Oversized builds report `byte_limit`. `cache_bytes` and `evicted_bytes`

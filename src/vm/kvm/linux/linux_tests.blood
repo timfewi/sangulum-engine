@@ -241,3 +241,31 @@ test "direct restore accepts neither snapshot input nor a backend selection" {
     assert (try parse(["kvm-restore", "--backend", "kvm"], false, [])).is_err()
     assert parse(["capabilities", "--backend", "kvm"], false, [])?.backend == "kvm"
 }
+
+/// Starts nothing and reports the state directory that a program would get.
+priv layer StateWitness: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let seen = (cmd.env ?? []).filter { entry => entry.starts_with("SANGULUM_HOME=") }
+        fail std.sys.IoError { path: std.text.join(seen, " "), kind: .NotFound }
+    }
+    ..
+}
+
+test "a VM worker gets the state directory of its client" {
+    let report = Report {
+        operation: "exec", name: "trial", id: "", kind: "branch", revision: "", workspace_path: "/data/workspace",
+        copy_mode: "", env: Map.new(), backend: "kvm",
+    }
+    for own in ["", "/set/by/the/caller"] {
+        provide { std.sys.Env.Test, std.sys.SystemProcess } {
+            if !own.is_empty() { std.sys.Env.Test.set("SANGULUM_HOME", own) }
+            provide { StateWitness } {
+                let seen = try {
+                    let _ = direct_exchange("/chosen/v1", report, "", "", 1, ["true"])?
+                    "started"
+                } catch { std.sys.IoError { path, .. } => path, Problem { message, .. } => message }
+                assert seen == "SANGULUM_HOME=/chosen"
+            }
+        }
+    }
+}

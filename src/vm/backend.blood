@@ -618,7 +618,7 @@ priv fn vm_run(home: str, req: Request, mut report: Report)
         report.copy_mode = vm_disk(home, report.name, stage, direct)?
         if report.kind == "branch" { track_stage(stage.root, dir)? }
         let exchange = if direct {
-            direct_exchange(report, generation, nonce, sequence, req.argv)?
+            direct_exchange(home, report, generation, nonce, sequence, req.argv)?
         } else {
             let runner = inherited_lock("$home/runners", .ExclusiveNonBlocking, report.name)?
             defer std.sys.Fs.close_quiet(move runner)

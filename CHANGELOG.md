@@ -5,6 +5,14 @@ User-visible changes appear here, newest first. For older entries, see
 
 ## Unreleased
 
+## [0.1.11] - 2026-12-31
+
+### Changed
+
+- `SANGULUM_HOME` is optional. Without it, the state goes to `sangulum-engine` in `XDG_STATE_HOME`, else in
+  `~/.local/state`. All projects that use this default share names, limits and `gc`. A value that is set but
+  empty or wrong still fails with `home`.
+
 ## [0.1.10] - 2026-12-31
 
 ### Changed
