@@ -18,7 +18,7 @@ test "version prints the program name and version" {
     provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         std.sys.Env.Test.push_arg("--version")
         assert main() == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "sangulum-engine 0.1.7\n" && std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stdout_text()? == "sangulum-engine 0.1.8\n" && std.sys.Stdio.Capture.stderr_text()?.is_empty()
     }
     assert shown(["-V"]) == shown(["--version"])
 }

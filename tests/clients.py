@@ -952,6 +952,8 @@ for root in [Path.cwd(), Path(os.environ["SANGULUM_OUTPUT_DIR"])]:
         marker = self.home / "v1/pending/stale"
         abandoned = self.home / "v1/objects" / f"stale.{leftover}"
         (abandoned / "data").mkdir(parents=True)
+        (abandoned / "data/file").touch()
+        (abandoned / "data").chmod(0o500)
         marker.write_text(leftover)
         tools = self.root / "tools"
         tools.mkdir()
