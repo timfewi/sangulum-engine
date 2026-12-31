@@ -1,0 +1,9 @@
+target sangulum-engine {
+    rule "blood-program"
+    profile "release"
+    native ["c"]
+    entry "sangulum.main"
+    inputs ["native/kvm.c", "package.blood", "package.lock", list "src/engine.files"]
+    outputs ["build/sangulum-engine"]
+    needs []
+}
