@@ -45,6 +45,7 @@
               tar -xzf "$src" -C "$out/libexec/blood"
               autoPatchelf "$out/libexec/blood/blood" "$out/libexec/blood/blood-dev"
               ln -s "$out/libexec/blood/blood" "$out/bin/blood"
+              ln -s "${pkgs.lld}/bin/ld.lld" "$out/bin/ld.lld-${pkgs.lib.versions.major pkgs.lld.version}"
             '';
           });
         in
