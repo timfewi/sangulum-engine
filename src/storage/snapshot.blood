@@ -16,7 +16,7 @@ priv fn needed_tools(req: Request) -> Vec<str> {
     let tools: Vec<str> = match req.operation {
         "prepare" => ["git", "chmod", "find"],
         "export" => ["git", "cp", "chmod", "find"],
-        "fork" | "exec" | "replay" | "checkpoint" => ["cp", "chmod", "find"],
+        "fork" | "exec" | "retain" | "replay" | "checkpoint" => ["cp", "chmod", "find"],
         "drop" => ["chmod", "find"],
         _ => [],
     }
@@ -268,8 +268,8 @@ priv fn create(home: str, id: str, req: Request) -> Report
         name: req.name.clone(), id: id.clone(), kind: "base", operation: req.operation.clone(),
         revision: "", workspace_path: "$data/workspace", copy_mode: "import", env: paths(data),
     }
-    if req.operation == "replay" {
-        replay(home, req, data, mut report)?
+    if req.operation is "retain" | "replay" {
+        restore_input(home, req, data, mut report)?
         return report
     }
     if req.operation == "fork" || req.operation == "checkpoint" {

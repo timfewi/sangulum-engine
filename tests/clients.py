@@ -565,12 +565,14 @@ class Clients(ClientCase):
             self.wait_for(record, client)
             self.assertEqual(json.loads(record.read_text())["run"]["result"], "success")
             self.assertEqual(pending["result"], "interrupted")
-            for args in (["replay", uid, "--name", "retry"], ["drop", "trial"], ["gc", "--collect"]):
+            for args in (["replay", uid, "--name", "retry"], ["retain", uid, "--name", "held"],
+                         ["drop", "trial"], ["gc", "--collect"]):
                 self.assertEqual(self.call(*args, code=1)["error"]["code"], "busy")
             client.kill()
             client.communicate(timeout=3)
             self.assertEqual(client.returncode, -signal.SIGKILL)
         self.assertEqual(self.call("inspect", "trial")["run"], pending)
+        self.assertEqual(self.call("retain", uid, "--name", "held", code=1)["error"]["code"], "input_unavailable")
         self.assertEqual(self.call("replay", uid, "--name", "retry", code=1)["error"]["code"], "input_unavailable")
         saved = self.call("checkpoint", "trial", "--name", "saved")
         good = self.call("exec", "trial", "--", "true")["run"]["run_id"]
@@ -752,6 +754,50 @@ class Clients(ClientCase):
         self.assertEqual(branch["archive_sha256"], second["archive_sha256"])
         self.assertEqual(branch["source_mode"], "git_archive")
         self.assertEqual(branch["source_limits"], ["export-ignore", "export-subst", "no submodule contents"])
+
+    def test_retain_preserves_an_earlier_input_without_running_it(self):
+        base = self.call(*self.prepare)
+        self.assertNotIn("retained", base)
+        branch = self.call("fork", "base", "--name", "trial")
+        marker = self.root / "invocations"
+        self.env["TEST_LABEL"] = "value-never-exported"
+        run = self.call("exec", "trial", "--clean-env", "--pass-env", "TEST_LABEL", "--timeout", "8",
+                        "--", "sh", "-ec", 'echo ran >> "$1"; touch changed; exit 5', "test", marker, code=5)["run"]
+        uid = run["run_id"]
+        other = self.call("exec", "trial", "--", "touch", "later")["run"]
+        saved = self.call("retain", uid, "--name", "proof", "--brief")
+        self.assertEqual(saved["kind"], "base")
+        self.assertEqual(saved["parent_id"], base["id"])
+        self.assertEqual(saved["source_id"], branch["id"])
+        self.assertEqual(saved["source_run_id"], uid)
+        self.assertIsNone(saved["run"])
+        self.assertNotIn("runs", saved)
+        self.assertNotIn("value-never-exported", json.dumps(saved))
+        self.assertNotIn(str(marker), json.dumps(saved))
+        self.assertEqual(saved["retained"], {
+            "result": "failed", "exit_code": 5, "timed_out": False, "clean_env": True,
+            "pass_env": ["TEST_LABEL"], "timeout_s": 8, "sandboxed": False,
+        })
+        work = Path(saved["workspace_path"])
+        self.assertFalse(work.stat().st_mode & 0o222)
+        self.assertFalse((work / "changed").exists())
+        self.assertFalse((work / "later").exists())
+        self.assertEqual(self.call("retain", uid, "--name", "proof", code=1)["error"]["code"], "exists")
+        self.call("drop", "trial")
+        self.assertEqual(self.call("gc", "--collect")["collected"], [other["run_id"]])
+        self.assertEqual(self.call("gc", "--collect", "--expire", "base", code=1)["error"]["code"], "referenced")
+        self.assertEqual(self.call("inspect", "proof")["retained"], saved["retained"])
+        self.assertEqual(marker.read_text(), "ran\n")
+        replay = self.call("replay", uid, "--name", "retry", code=5)
+        self.assertEqual(replay["replay_status"], "reproduced_failure")
+        self.call("drop", "retry")
+        self.assertIn(uid, self.call("gc", "--collect", "--expire", "proof")["collected"])
+        self.assertEqual(self.call("retain", uid, "--name", "gone", code=1)["error"]["code"], "input_unavailable")
+        self.call("retain", uid, code=2)
+        self.call("retain", "bad", "--name", "invalid", code=2)
+        self.call("retain", uid, "--name", "invalid", "--backend", "directory", code=2)
+        self.call("retain", uid, "--name", "invalid", "--", "true", code=2)
+        self.assertEqual([o["name"] for o in self.call("list")["objects"]], ["base"])
 
     def test_checkpoint_lineage_and_collection(self):
         base = self.call(*self.prepare)
@@ -2368,7 +2414,7 @@ class Admission(ClientCase):
         self.assertGreaterEqual(retained, (12 * 3 + 9) << 20)
         self.assertEqual(retained, self.allocation(self.state))
         self.call(*self.limit_args(disk=(retained >> 20) + 8, job_disk=1))
-        for args in (["fork", "saved", "--name", "full", "--copy", "full"],
+        for args in (["retain", run, "--name", "held"], ["fork", "saved", "--name", "full", "--copy", "full"],
                      ["checkpoint", "trial", "--name", "next"], ["exec", "trial", "--", "touch", "ran"]):
             self.assertIn("disk", self.limited(*args))
         self.call(*self.limit_args(disk=(retained >> 20) + 20, job_disk=1))

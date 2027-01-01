@@ -251,6 +251,9 @@ priv fn render(report: Report) -> str {
     } else if report.operation == "prepare" {
         text.push("\nGit archive ${report.revision}: export attributes apply; submodule contents excluded")
     }
+    if report.retained is .Some(original) {
+        text.push("\nretained input ${report.source_run_id} (${original.result})")
+    }
     if !report.replay_of.is_empty() {
         text.push("\nreplay ${report.replay_of}: ${report.replay_status}")
     }
