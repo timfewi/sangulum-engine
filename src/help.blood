@@ -2,7 +2,7 @@
 namespace sangulum
 
 pub const PROGRAM: str = "sangulum-engine"
-pub const VERSION: str = "0.1.11"
+pub const VERSION: str = "0.1.12"
 
 priv struct Command {
     name: str,

@@ -151,7 +151,7 @@ sangulum-engine fork hello --name example --json
 sangulum-engine exec example --json -- sh -ec '"$SANGULUM_OUTPUT_DIR/program"'
 ```
 
-Blood 0.0.26 looks for the linker of LLVM and also finds the one of the host,
+Blood 0.0.30 looks for the linker of LLVM and also finds the one of the host,
 such as `ld.lld-18` in `/usr/bin` on Ubuntu. Clang from Nix cannot use that one
 and fails with `invalid linker name`. The development shell therefore puts the
 matching linker, such as `ld.lld-21`, next to `clang`. If you use your own
@@ -166,7 +166,7 @@ across invocations. Check `work.status` and `work.reason`. Run tests separately.
 
 On Linux (x86-64-v3 or Arm64 with dot product support), install Nix with
 flakes enabled and Git. The development shell provides
-[Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), Clang and the project
+[Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Clang and the project
 tools and adds `build/` to `PATH`. The directory backend needs no KVM access.
 
 ```sh
@@ -184,5 +184,5 @@ described in [SECURITY.md](SECURITY.md).
 Sangulum Engine is licensed under the [Apache License, Version 2.0](LICENSE).
 
 The [Blood skill](.agents/skills/blood/SKILL.md), examples, and references are
-vendored from [anomalyco/blood v0.0.26](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f948a10ad29dc8060682bf0233d/skills/blood)
+vendored from [anomalyco/blood v0.0.30](https://github.com/anomalyco/blood/tree/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/skills/blood)
 under the [upstream MIT license](.agents/skills/BLOOD-LICENSE.txt).

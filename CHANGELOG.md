@@ -5,6 +5,12 @@ User-visible changes appear here, newest first. For older entries, see
 
 ## Unreleased
 
+## [0.1.12] - 2027-01-01
+
+### Changed
+
+- The package and the supported build cache recipe now use Blood 0.0.30.
+
 ## [0.1.11] - 2026-12-31
 
 ### Changed
