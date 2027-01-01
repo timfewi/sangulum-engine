@@ -71,6 +71,17 @@ priv struct Run {
 }
 
 @derive(std.Json)
+priv struct RetainedRun {
+    result: str,
+    exit_code: Option<u8>,
+    timed_out: bool,
+    clean_env: bool,
+    pass_env: Vec<str>,
+    timeout_s: u64,
+    sandboxed: bool,
+}
+
+@derive(std.Json)
 priv struct Report {
     schema_version: u64 = 1,
     operation: str,
@@ -86,6 +97,8 @@ priv struct Report {
     archive_sha256: str = "",
     source_id: str = "",
     source_run_id: str = "",
+    @std.Json(omit_empty)
+    retained: Option<RetainedRun> = .None,
     replay_of: str = "",
     replay_status: str = "",
     work: Option<Work> = .None,
@@ -106,7 +119,7 @@ priv struct Report {
 }
 
 /// Whether the response to `op` describes a base or a branch with its runs.
-priv fn describes_object(op: str) -> bool { op is "prepare" | "fork" | "exec" | "checkpoint" | "replay" | "inspect" }
+priv fn describes_object(op: str) -> bool { op is "prepare" | "fork" | "exec" | "checkpoint" | "retain" | "replay" | "inspect" }
 
 /// The fields that `--brief` leaves out: they grow with every run or repeat the same paths.
 priv const LEFT_OUT: Vec<str> = ["env", "run_ids", "runs"]
@@ -192,7 +205,7 @@ priv fn valid_name(name: str) -> bool {
 
 priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Request fails { Problem } {
     let op = options.get_cloned(0) ?? ""
-    let verbs: Vec<str> = ["prepare", "fork", "exec", "inspect", "drop", "checkpoint", "list", "replay", "gc", "diff", "export", "capabilities", "kvm-selftest", "kvm-boot", "kvm-disk", "kvm-restore"]
+    let verbs: Vec<str> = ["prepare", "fork", "exec", "inspect", "drop", "checkpoint", "list", "retain", "replay", "gc", "diff", "export", "capabilities", "kvm-selftest", "kvm-boot", "kvm-disk", "kvm-restore"]
     if !verbs.contains(op) {
         if op.is_empty() { fail problem("usage", "missing command, see `$PROGRAM --help`") }
         if op is "affected" | "explain" | "plan" | "verify" {
@@ -247,10 +260,10 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
         if !valid_name(name) {
             fail problem("usage", "invalid or missing name")
         }
-        if op == "replay" && !valid_id(name) {
-            fail problem("usage", "replay requires a run UUID, which `exec` returns as `run_id`")
+        if (op == "replay" || op == "retain") && !valid_id(name) {
+            fail problem("usage", "$op requires a run UUID, which `exec` returns as `run_id`")
         }
-        if op == "fork" || op == "checkpoint" || op == "replay" {
+        if op is "fork" | "checkpoint" | "retain" | "replay" {
             req.base = name
         } else if (op == "diff" || op == "export") && options.len() > 2 && valid_name(options[2]) {
             req.base = name
@@ -293,7 +306,7 @@ priv fn parse(options: Vec<str>, separated: bool, move argv: Vec<str>) -> Reques
             fail problem("usage", "unexpected or incomplete option '$flag'")
         }
         if flag == "--backend" && req.backend.is_empty() && (value == "directory" || vm_backend(value))
-            && op != "diff" && op != "export" && op != "replay" {
+            && op != "diff" && op != "export" && op != "replay" && op != "retain" {
             req.backend = value
         } else if flag == "--name" && req.name.is_empty() && op != "capabilities" {
             req.name = value

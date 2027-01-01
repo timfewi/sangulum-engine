@@ -123,7 +123,7 @@ priv fn load_capture(home: str, id: str) -> Capture needs { std.sys.Fs } fails {
     }
 }
 
-priv fn replay(home: str, req: Request, data: str, mut report: Report)
+priv fn restore_input(home: str, req: Request, data: str, mut report: Report)
     needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc }
     fails { Problem, std.sys.IoError } {
     let id = req.base
@@ -137,20 +137,36 @@ priv fn replay(home: str, req: Request, data: str, mut report: Report)
         fail problem("input_unavailable", "no committed input for run $id; check the ID and retention")
     }
     let _ = parent_name(home, record.parent_id)?
-    report.kind = "branch"
     report.parent_id = record.parent_id.clone()
     report.source_id = record.source_id.clone()
-    report.replay_of = id.clone()
     report.revision = record.revision.clone()
     report.archive_sha256 = record.archive_sha256.clone()
     report.source_mode = record.source_mode.clone()
     report.source_limits = source_limits(record.source_mode)
     if req.slot.is_some() {
         let size = allocation("$input/data")?
-        plan_writes(home, req, size.saturating_add(size).saturating_add(METADATA_BYTES), .Command)?
+        if req.operation == "retain" {
+            plan_writes(home, req, size.saturating_add(METADATA_BYTES))?
+        } else {
+            plan_writes(home, req, size.saturating_add(size).saturating_add(METADATA_BYTES), .Command)?
+        }
     }
     report.copy_mode = copy_tree("$input/data", data, false)?
     require_roots(object_path(home, report.name, report.id))?
+    if req.operation == "retain" {
+        validate_tree(data)?
+        permissions(data, "a-w")?
+        report.source_run_id = id.clone()
+        let run = record.run
+        report.retained = .Some(RetainedRun {
+            result: run.result.clone(), exit_code: run.exit_code, timed_out: run.timed_out,
+            clean_env: run.policy.clean_env, pass_env: run.policy.pass_env.clone(),
+            timeout_s: run.policy.timeout_s, sandboxed: !run.policy.sandbox.is_empty(),
+        })
+        return
+    }
+    report.kind = "branch"
+    report.replay_of = id.clone()
     let argv: Vec<str> = []
     for arg in record.run.argv {
         argv.push(relocate(arg, record.data, data))

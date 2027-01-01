@@ -45,6 +45,9 @@ Edit the branch's `workspace_path` directly. Append `-- COMMAND ...` to
 Git archive attributes, including `export-ignore` and `export-subst`. Use
 `--working-tree` instead to import the files as they are now, with uncommitted
 edits and without ignored files. Submodule contents are excluded either way.
+Keep a particular input for a second client with
+`sangulum-engine retain RUN_ID --name evidence --brief --json` before dropping the
+branch. The read-only base protects that input from collection until you expire it.
 Use `sangulum-engine replay RUN_ID --name fresh --json` to repeat an `exec` from
 its input. `sangulum-engine diff dev saved --json` compares the two workspaces.
 Only `export` writes a patch, and applying it is up to the caller.

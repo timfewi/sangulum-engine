@@ -18,7 +18,7 @@ test "version prints the program name and version" {
     provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
         std.sys.Env.Test.push_arg("--version")
         assert main() == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "sangulum-engine 0.1.12\n" && std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        assert std.sys.Stdio.Capture.stdout_text()? == "sangulum-engine 0.1.13\n" && std.sys.Stdio.Capture.stderr_text()?.is_empty()
     }
     assert shown(["-V"]) == shown(["--version"])
 }
@@ -27,7 +27,7 @@ test "help shows every command that the parser knows, in groups and without colo
     let help = shown(["--help"])
     assert shown([]) == help && shown(["-h"]) == help && shown(["help"]) == help
     assert help.contains("Usage\n  sangulum-engine COMMAND [OPTIONS]\n") && help.contains("\nWork in a fork\n") && !help.contains("\u{1b}")
-    for name in ["prepare", "fork", "exec", "inspect", "drop", "checkpoint", "list", "limits", "replay", "gc", "diff", "export",
+    for name in ["prepare", "fork", "exec", "inspect", "drop", "checkpoint", "list", "limits", "retain", "replay", "gc", "diff", "export",
         "capabilities", "kvm-selftest", "kvm-boot", "kvm-disk", "kvm-restore"] {
         assert help.contains("\n  $name ") && find_command(name).is_some()
         assert shown(["help", name.clone()]) == shown([name.clone(), "--help"])
@@ -79,7 +79,7 @@ test "a call for help never starts a command" {
 }
 
 test "only commands that show a base or branch take --brief, and only with --json" {
-    for name in ["prepare", "fork", "exec", "checkpoint", "replay", "inspect"] { assert shown([name.clone(), "--help"]).contains("\n  --brief ") }
+    for name in ["prepare", "fork", "exec", "checkpoint", "retain", "replay", "inspect"] { assert shown([name.clone(), "--help"]).contains("\n  --brief ") }
     for name in ["drop", "list", "diff", "export", "gc", "limits", "capabilities"] { assert !shown([name.clone(), "--help"]).contains("--brief") }
     let refused: Vec<(Vec<str>, str)> = [
         (["inspect", "trial", "--brief"], "--brief requires --json"),

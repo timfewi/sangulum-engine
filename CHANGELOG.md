@@ -5,6 +5,13 @@ User-visible changes appear here, newest first. For older entries, see
 
 ## Unreleased
 
+## [0.1.13] - 2027-01-01
+
+### Added
+
+- `retain RUN_ID --name BASE` keeps a specific replay input and its parent alive for another client.
+  The new base contains the pre-command files. Retaining it never runs the command.
+
 ## [0.1.12] - 2027-01-01
 
 ### Changed

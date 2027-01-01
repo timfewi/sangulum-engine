@@ -287,7 +287,7 @@ priv fn operate_locked(home: str, req: Request) -> Report
     let name = req.name
     wait_runner(home, name)?
     finish_pending(home, name)?
-    if req.operation == "prepare" || req.operation == "fork" || req.operation == "checkpoint" || req.operation == "replay" {
+    if req.operation is "prepare" | "fork" | "checkpoint" | "retain" | "replay" {
         if std.sys.Fs.exists("$home/names/$name")? {
             fail problem("exists", "name already published: $name, choose another one")
         }

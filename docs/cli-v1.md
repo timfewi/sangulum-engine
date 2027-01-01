@@ -14,7 +14,7 @@ Run inside `nix develop` or supply Git, GNU tar, GNU coreutils (`cp` and
 needs Linux `/proc` and a filesystem with advisory
 locking and atomic renames. Source paths and arguments must be UTF-8.
 
-Before `prepare`, `fork`, `exec`, `replay`, `checkpoint`, `export` and `drop`
+Before `prepare`, `fork`, `exec`, `retain`, `replay`, `checkpoint`, `export` and `drop`
 change anything, they look for the programs they need. If some are missing,
 they fail with `missing_tool`, which names all of them. Only `prepare` and
 `export` need Git, and only `prepare --rev` needs tar. With `--recipe`,
@@ -226,7 +226,7 @@ and, for disk, also subtract `observed_bytes` rounded up to MiB. Active writes
 can therefore count twice. The snapshot is advisory: another client can
 start, or a particular job can need more than the ordinary estimate.
 
-`prepare`, `fork`, `exec`, `checkpoint` and `replay` each take one slot
+`prepare`, `fork`, `exec`, `checkpoint`, `retain` and `replay` each take one slot
 before substantive work. A declared Blood build reserves at least `--jobs`
 CPU units. Each subscriber takes a full reservation, even on a join or cache
 hit. Foreground commands, copy helpers, detached build workers, compilers
@@ -281,7 +281,7 @@ check, `--disk-mib` must cover all three at once:
 Directory copies use the measured source data tree, allowing full fallback
 even for reflinks. Add 64 KiB for metadata before rounding up to MiB:
 
-- `fork` and `checkpoint` reserve the larger of that copy and the job minimum.
+- `fork`, `checkpoint` and `retain` reserve the larger of that copy and the job minimum.
 - `exec` adds the input copy **plus the existing name manifest length** to
   the command estimate, rounding the copy and manifest together. `replay`
   adds two input trees (writable copy and capture) with one metadata allowance.
@@ -323,7 +323,7 @@ Successful operations return 0 and `ok: true`.
 `drop` returns `schema_version`, `operation`, `ok`, `name`, `id` and
 `state: "dropped"`.
 
-For `prepare`, `fork`, `checkpoint`, `exec`, `replay` and `inspect`, use these top-level fields:
+For `prepare`, `fork`, `checkpoint`, `exec`, `retain`, `replay` and `inspect`, use these top-level fields:
 
 | Field                               | Type and meaning                                                                                |
 | ----------------------------------- | ----------------------------------------------------------------------------------------------- |
@@ -340,7 +340,7 @@ For `prepare`, `fork`, `checkpoint`, `exec`, `replay` and `inspect`, use these t
 | `duration_ns`                       | Integer monotonic elapsed time of this operation                                                |
 | `capabilities`                      | Boolean flags: `filesystem_snapshot`, `memory_snapshot`, `process_resume`, `hardware_isolation` |
 
-With `--brief` next to `--json`, these six commands leave out `env`, `run_ids`
+With `--brief` next to `--json`, these seven commands leave out `env`, `run_ids`
 and `runs`. This set is fixed in JSON v1. All other fields and the exit status
 stay the same, and `run` still holds the latest run. The other fields do not
 grow with the number of runs, so use it for a branch with many of them. Call
@@ -748,6 +748,7 @@ sangulum-engine fork tuned --name another --json
 sangulum-engine list --json
 sangulum-engine diff dev another --json
 sangulum-engine export dev another --output change.patch --json
+sangulum-engine retain RUN_ID --name evidence --brief --json
 sangulum-engine replay RUN_ID --name investigation --json
 sangulum-engine gc --dry-run --json
 sangulum-engine gc --collect --json
@@ -798,6 +799,19 @@ and error envelope. All paths in file changes are workspace-relative.
   workspace cwd, null stdin and the private-root policy. There is no inherited
   environment dump. Do not store credentials in captured files, arguments or
   output.
+- `retain RUN_ID --name BASE` copies the input of a completed directory run
+  into a read-only base without executing the command. Use it before dropping
+  the source branch. This works for earlier runs as well as the latest.
+  The new base keeps the original input and its parent base reachable through
+  `gc`. Give each independent consumer its own name. Once the consumer is
+  finished, review `gc --dry-run --expire BASE` before using `--collect`.
+  Keeping the input costs one extra snapshot and retains private roots.
+  Share references only with trusted clients using the same state directory.
+  The result identifies the original branch as `source_id` and the input as
+  `source_run_id`. The optional `retained` object records the original
+  `result`, `exit_code`, `timed_out`, `clean_env`, `pass_env` variable names,
+  `timeout_s` and `sandboxed`. Retention makes no claim about reproducibility.
+  `run` is null. Use the original run ID for a separately authorized replay.
 - `replay RUN_ID --name BRANCH` creates a fresh editable branch from that
   input and reruns the command. It returns the normal branch and new run,
   `replay_of` and `replay_status`: `reproduced_failure`, `reproduced_success`,

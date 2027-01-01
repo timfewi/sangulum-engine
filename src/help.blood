@@ -2,7 +2,7 @@
 namespace sangulum
 
 pub const PROGRAM: str = "sangulum-engine"
-pub const VERSION: str = "0.1.12"
+pub const VERSION: str = "0.1.13"
 
 priv struct Command {
     name: str,
@@ -65,6 +65,10 @@ priv fn commands() -> Vec<(str, Vec<Command>)> {
             Command {
                 name: "checkpoint", summary: "Seal the state of a branch as a new base", usage: "BRANCH --name BASE [--backend TYPE]",
                 options: [("--name BASE", "Name of the new base"), BACKEND], example: "checkpoint trial --name saved --json",
+            },
+            Command {
+                name: "retain", summary: "Keep one run input as a base without executing it", usage: "RUN_ID --name BASE",
+                options: [("--name BASE", "Name of the new base")], example: "retain RUN_ID --name investigation --json",
             },
             Command {
                 name: "replay", summary: "Repeat a recorded run from its input", usage: "RUN_ID --name BRANCH",
