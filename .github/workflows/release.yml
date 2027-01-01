@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: "0.0.26"
+  BLOOD_VERSION: "0.0.30"
 
 defaults:
   run:
@@ -24,10 +24,10 @@ jobs:
         include:
           - runner: ubuntu-24.04
             host: linux-x86_64
-            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+            sha256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
           - runner: ubuntu-24.04-arm
             host: linux-arm64
-            sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+            sha256: db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:

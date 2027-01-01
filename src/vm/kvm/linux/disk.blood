@@ -66,7 +66,7 @@ priv fn fixture_entry(mut archive: Vec<u8>, pos: u64, name: str, kind: u8, data:
     archive.copy_from_str(pos + 512, data, 0, data.len())
 }
 
-priv fn private_file() -> std.os.Fd needs { Kvm } fails { Problem } {
+priv fn private_file() -> std.os.Fd needs { Kvm, std.os.Libc } fails { Problem } {
     let raw = Kvm.memfd(c"sangulum-disk", 1) catch {
         error => fail problem("kvm_unavailable", "memfd_create: ${error.name()}"),
     }
